@@ -36,17 +36,12 @@ unchanged. Local state development uses the existing product verifier and does
 not wait for the live model issues to be resolved. Required live rows must
 still pass before delivery is complete.
 
-The collector release is cancelled and unshipped. Its accepted library work,
-local tooling, provider work, and private evidence remain preserved outside
-this product branch. Collector Units 4, 5, and 6 have no scheduled next action.
-Do not resume them or merge the tooling branches as a product prerequisite.
-
-The previous tooling design's first-use requirements for keyed provider
-operations, runner probes, `collect --compare`, and a workflow dispatcher no
-longer block this route. Retain product retry limits, deadlines, credential
-isolation, publication checks, and explicit authorization for paid calls and
-fixture mutations. Preserve each acceptance transition with existing reads
-and product artifacts, as the delivery plan specifies.
+The collector release is cancelled and unshipped. Its code and evidence remain
+preserved outside this product branch. Units 4, 5, and 6 have no scheduled next
+action. The delivery plan defines the retired tooling prerequisites and the
+retention procedure. Product retry limits, deadlines, credential isolation,
+publication checks, and authorization for paid calls and fixture mutations
+remain required.
 
 ## Goal and scope
 

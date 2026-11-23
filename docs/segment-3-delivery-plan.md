@@ -49,66 +49,59 @@ The product checkout already has `verify`, `verify doctor`, area verification,
 `run`, `inspect`, `replay`, or `--reuse` commands. It has no public `collect`
 command. Run commands from the checkout whose source is under test.
 
-## Close the tooling work before opening new product work
+## Continue from the completed setup
 
-This setup checkpoint was completed on 2026-11-23. The product's default
-verification and GitHub area passed. Retain the procedure for recovery and
-changed inputs. Do not repeat the completed workspace migration or start
-collector work from its historical records.
+The setup checkpoint completed on 2026-11-23:
 
-1. Verify the physical product root, branch, full `HEAD`, index, and worktree.
-   Account for every existing change before editing. Commit only the authorized
-   documentation and product work. Do not reset or discard files.
-2. Recheck authoritative remote `main` and its relation to the product branch.
-   If it moved, inspect and integrate the relevant changes without overwriting
-   product work. Record the resulting full base SHA privately.
-3. Close the collector release as **cancelled, not delivered** in the private
-   execution record. Retain the accepted unit results and full candidate SHA.
-   Remove `Unit 4` as an automatic next action. Treat the old tooling delivery
-   design as the historical plan for that cancelled release.
-4. Inventory live child tasks and deadline tasks belonging to that release.
-   Stop only an identified active child. Disable its outstanding reminders.
-   A stopped task leaves its files intact. Do not restart old coordinators.
-5. Copy the three retained fixture ZIPs from temporary storage into an
-   owner-private evidence directory outside the repository. Preserve the
-   independent target and pin records. Verify byte counts and SHA-256 values
-   against the retained reference before and after copying. Record the new
-   locations privately. A successful copy proves retention, not collector
-   acceptance.
-6. Keep the preservation bundle and worktrees. Record which ones are historical
-   and have no writer. Worktree deletion is not part of this checkpoint.
-7. Update the product plan's stale current-state paragraph. Segment 2 is merged
-   through PR #15, and live acceptance remains open in issue #14. Record this
-   revised delivery route without importing the collector or provider code.
-   Commit the plan and scope updates as one documentation checkpoint.
-8. Establish the product baseline before source edits. Run these commands from
-   the verified product root and retain their output:
+- The product branch was verified against remote `main`. Only the authorized
+  documentation changes were committed.
+- The collector release was closed as **cancelled, not delivered**. Its accepted
+  unit evidence, preservation bundle, and worktrees remain intact. No collector
+  follow-on unit is scheduled. Recorded deadline tasks were disabled or returned
+  not found. The scheduler exposes no global inventory.
+- The three retained fixture ZIPs and independent target records were copied
+  to private durable storage. Byte counts and SHA-256 values matched. This is
+  retention proof, not collector acceptance.
+- Frozen audit files were moved outside the product checkout. Their original
+  bytes and the earlier preservation copy remain available privately. Rules
+  inside those archived files are historical and do not govern Segment 3.
+- Installation, doctor, full local verification, and the GitHub area passed.
+  The baseline evidence remains in private durable storage.
+
+Do not repeat the workspace migration or the closed collector procedure.
+Continue with the Segment 3 design below. Reopening collector work requires a
+new task with a named consumer and a demonstrated gap in existing tools.
+
+The cancelled release's design is retained on the preserved branch as
+`feat/verification-core-coordinator:docs/verification-tooling-design.md`. Read
+the exact historical version with:
 
 ```sh
-git status --short --branch
-git rev-parse HEAD
-bun install --frozen-lockfile
-bun run verify doctor
-bun run verify
-bun run verify --area github
+git show 6cc9673122ac23490c350563e19ad00367248a24:docs/verification-tooling-design.md
 ```
 
-If a baseline check fails, classify that failure before changing product code.
-Fix a prerequisite that blocks the touched behavior. Record an unrelated
-failure separately, but do not report the full baseline as passing.
+That design is historical. Do not copy it into the product branch or use its
+old scheduling instructions as authority for Segment 3.
 
-Exit this checkpoint with one product writer, no active collector job, durable
-fixture copies, and an accurate starting record. Keep the old code available
-without giving it a place on the current schedule. Reopening it requires a new
-task with a named consumer and a demonstrated gap in existing tools.
+### Recheck the baseline only when inputs change
+
+Before a new writer starts, verify the physical root, branch, full `HEAD`, and
+working tree. Read the current private handoff and check remote `main`. If the
+base or product inputs changed, preserve existing work, integrate deliberately,
+and rerun the affected checks. Do not reset or discard files.
+
+If a check fails, classify the failure before changing product code. Fix a
+prerequisite that blocks the touched behavior. Record an unrelated failure
+separately, but do not report the full baseline as passing. The commands for
+the final candidate are listed under product acceptance below.
 
 ## Remove tooling prerequisites without removing product proof
 
-At the setup checkpoint, record this explicit scope change in `PLAN.md` and
-the private execution record. The previous tooling design's requirements to
-build keyed provider operations, runner probes, `collect --compare`, or a
-workflow dispatcher before their first use no longer block this product route.
-Those tools remain outside this delivery.
+The completed setup recorded this scope change in `PLAN.md` and the closed
+delivery history. The previous tooling design's requirements to build keyed
+provider operations, runner probes, `collect --compare`, or a workflow dispatcher
+before their first use no longer block this product route. Those tools remain
+outside this delivery.
 
 Keep the production retry limits, shared deadline, credential isolation,
 publication identity checks, and uncertain-write handling. Retain explicit
@@ -452,10 +445,16 @@ for its findings. Then rerun affected checks. If a core defect remains,
 record a blocked checkpoint and stop dependent work. Do not silently accept
 it or start an indefinite review loop.
 
-Keep the private execution record current after each checkpoint. Record the
-actual model report, exact commands, tested tree, integration result, deadline
-state, and remaining acceptance. Reuse evidence only when the tested tree
-and inputs still match.
+Maintain one current private handoff file outside the repository. Update it
+in place with the product checkout, current head, active work, blockers, next
+action, and evidence pointers. Do not create parallel status snapshots or keep
+updating the cancelled release's dated records. Keep project scope and design
+in the repository documents.
+
+Retain actual commands, model reports, tested trees, integration results, and
+deadline outcomes with the evidence they describe. Link them from the handoff
+instead of copying their contents into another ledger. Reuse evidence only
+when the tested tree and inputs still match.
 
 Use these failure decisions without reopening the overall scope:
 

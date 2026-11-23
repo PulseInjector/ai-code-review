@@ -40,6 +40,8 @@ For the pull request command, the Action, and the model configuration, read
   and the GitHub Action contract.
 - [docs/segment-2-design.md](docs/segment-2-design.md): Segment 2 design
   record.
+- [docs/segment-3-delivery-plan.md](docs/segment-3-delivery-plan.md): current
+  Segment 3 development, verification, and delivery procedure.
 
 This README is the initial entry point. Segment 5 completes the onboarding
 documentation. Current progress is in [PLAN.md](PLAN.md#current-state).

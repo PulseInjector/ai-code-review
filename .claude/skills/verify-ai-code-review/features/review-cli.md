@@ -1,6 +1,6 @@
 # Review CLI
 
-The review CLI has three command forms. The legacy local form reviews two Git revisions and writes a Markdown report for the fixed revision range. The `review` subcommand reviews a pull request and writes a handoff package. The `publish` subcommand consumes a handoff package inside Actions. The legacy form is what the verification CLI journeys drive.
+The review CLI has three command forms. The legacy local form reviews two Git revisions and writes a Markdown report for the fixed revision range. The `review` subcommand reviews a pull request and writes a handoff package. The `publish` subcommand consumes a handoff package inside Actions.
 
 ## Sub-features
 
@@ -34,4 +34,4 @@ Preconditions:
 - The help text names the subcommands as `bun run src/cli.ts review ...` while the legacy line uses `bun run review -- ...`; both spellings invoke the same entry point.
 - `--out` must be a new directory outside the target repository.
 - The uncommitted edit must not appear in the snapshot, and Git refs and status must remain unchanged by review.
-- The verification CLI journeys cover only the legacy local form. The PR and publish dispatch paths are covered by `bun test src/cli.test.ts src/pr-review.test.ts src/publish.test.ts` and need an Actions context for a full live run.
+- The CLI and snapshot verification areas drive the legacy local form. `bun run verify --area github` covers PR review and publish dispatch through injected adapters. A full live workflow run requires an Actions context.
