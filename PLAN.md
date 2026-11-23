@@ -19,16 +19,34 @@ verified finding. The guarded case published none. The incomplete-material
 case reported partial coverage. `bun run smoke:review` reruns the three live
 cases.
 
-Segment 2, GitHub PR feedback, is implemented on the
-`feat/segment-2-pr-review` integration branch. Its implementation design is
-[docs/segment-2-design.md](docs/segment-2-design.md), and the branch contains
-the implementation and deterministic checks for checkpoints 1 through 7.
-The GitHub area verification passes. Live workflow evidence is incomplete:
-the latest diagnostic run used no model key, failed review, and reached a
-publish permission denial. It did not prove the normal live review and publish
-path. Follow-up evidence is tracked in issue #14. The stage-two integration
-pull request is the next delivery step; do not treat the incomplete live row
-as a passed acceptance result.
+Segment 2, GitHub PR feedback, merged through pull request #15 on 2026-11-22.
+Its implementation design is
+[docs/segment-2-design.md](docs/segment-2-design.md). The deterministic GitHub
+verification passes. Later pinned live runs reached the provider and published
+failure notes, but did not prove a successful review. Issue #14 tracks the
+remaining live acceptance. Do not treat the merged implementation or a
+published failure note as passed live review acceptance.
+
+## Segment 3 delivery route
+
+Follow [the Segment 3 delivery plan](docs/segment-3-delivery-plan.md) from the
+existing product branch. Complete and approve `docs/segment-3-design.md` before
+source implementation. The feature scope and acceptance rows below remain
+unchanged. Local state development uses the existing product verifier and does
+not wait for the live model issues to be resolved. Required live rows must
+still pass before delivery is complete.
+
+The collector release is cancelled and unshipped. Its accepted library work,
+local tooling, provider work, and private evidence remain preserved outside
+this product branch. Collector Units 4, 5, and 6 have no scheduled next action.
+Do not resume them or merge the tooling branches as a product prerequisite.
+
+The previous tooling design's first-use requirements for keyed provider
+operations, runner probes, `collect --compare`, and a workflow dispatcher no
+longer block this route. Retain product retry limits, deadlines, credential
+isolation, publication checks, and explicit authorization for paid calls and
+fixture mutations. Preserve each acceptance transition with existing reads
+and product artifacts, as the delivery plan specifies.
 
 ## Goal and scope
 
