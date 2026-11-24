@@ -31,6 +31,8 @@ For the pull request command, the Action, and the model configuration, read
 
 ## Documentation
 
+- [Newcomer guide](docs/newcomer-guide.md): a three-hour route through the
+  product, failure investigation, architecture, and the start of Segment 3.
 - [AGENTS.md](AGENTS.md): repository rules and the segment design standard.
 - [PLAN.md](PLAN.md): scope, segment order, and acceptance. Segment 3 is
   [incremental review and fix follow-up](PLAN.md#segment-3-incremental-review-and-fix-follow-up).
@@ -43,5 +45,6 @@ For the pull request command, the Action, and the model configuration, read
 - [docs/segment-3-delivery-plan.md](docs/segment-3-delivery-plan.md): current
   Segment 3 development, verification, and delivery procedure.
 
-This README is the initial entry point. Segment 5 completes the onboarding
-documentation. Current progress is in [PLAN.md](PLAN.md#current-state).
+This README is the initial entry point. The newcomer guide covers the current
+Segment 3 handoff. Segment 5 still includes the independent onboarding trial.
+Current progress is in [PLAN.md](PLAN.md#current-state).
