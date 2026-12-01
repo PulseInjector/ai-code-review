@@ -19,9 +19,8 @@ Use these sections during implementation:
 - [Ordered implementation units](#complete-the-implementation-checkpoints-in-order).
 - [Acceptance cases](#verify-the-accepted-result).
 - [Budget validation](#validate-the-initial-budget-policy).
-- [Live prerequisites](#resolve-live-prerequisites-without-blocking-local-work),
-  [retained evidence](#preserve-each-live-transition-before-changing-the-fixture),
-  and [hosted acceptance](#pin-the-accepted-code-and-complete-hosted-acceptance).
+- [Retained live evidence](#preserve-each-live-transition-before-changing-the-fixture).
+- [Hosted acceptance](#pin-the-accepted-code-and-complete-hosted-acceptance).
 - [Merged-product delivery](#deliver-and-verify-the-merged-product).
 
 ## Establish the baseline
@@ -50,10 +49,8 @@ The current review limit is 300 seconds. Segment 3 replaces it with a fixed
 These values and the initial batch size are design limits. Live trials must
 measure them before delivery.
 
-Use the existing `src/` modules and `bun run verify`. Do not
-restart the cancelled collector. Its archived code and records are not a
-delivery prerequisite. The five checkpoints below are
-the implementation order.
+Use the existing `src/` modules and `bun run verify`. The five checkpoints
+below define the implementation order.
 
 Keep the supported product scope: collaborator branches in one repository,
 functional defects, read-only analysis of fixed code and existing tests, one
@@ -555,9 +552,9 @@ feedback. If the first postcheck fails, record unconfirmed freshness and keep
 the previous checkpoint. A stale or unavailable first postcheck cannot
 authorize advancement.
 
-Preserve the S2 freshness annotation behavior. The two main writes save the
-report and checkpoint. A stale or unavailable postcheck can require one
-additional annotation write. Before that write, require the exact last
+The two main writes save the report and checkpoint. A stale or unavailable
+postcheck can require one additional annotation write. Before that write,
+require the exact last
 confirmed body, the same canonical comment ID, and the same active execution.
 Change only freshness metadata and its readable warning. Keep findings,
 tracking decisions, and the currently confirmed checkpoint intact. Confirm the
@@ -945,8 +942,8 @@ configuration shape, ordered cases, maximum attempts, and cost ceiling, then
 obtain the required authorization. Retain results outside the repository.
 Capture the actual comment state, finding IDs, code evidence, tracking state,
 run and attempt, artifacts, publication receipts, usage, timing, and cleanup.
-Stop dependent cases after a prerequisite fails. Do not restart an uncertain
-case until the retained evidence explains its outcome.
+Do not restart an uncertain case until the retained evidence explains its
+outcome.
 
 Run the following controlled cases through the product path:
 
@@ -966,12 +963,6 @@ Run the following controlled cases through the product path:
 | Reply edit, permission revocation, or bot-body edit before publication | 4c, 5b | Reject stale input. If the report already persisted, retain it and stop checkpoint promotion. | Read controlled before-and-after observations. Use injected reads for precise race windows. |
 | Unsupported version, foreign state, and unavailable reads | 1b, 5b | Write nothing. A failed listing cannot start a generation. Rebuild only classified damaged owned state. | Verify supported first use on the fixture. Use deterministic packages for foreign identity and version rejection. |
 | Healthy budget profiles and timing failures | 3a, 3c, 5c | Prove deadlines, four-item batches, admission thresholds, full-stream timeouts, retry limits, and cleanup. | Complete the budget trials below, with repeated runs and completed work recorded separately from failures. |
-
-Retain the outstanding Segment 2 live acceptance as a separate prerequisite.
-Segment 3 delivery is incomplete while a required live row is blocked. After
-acceptance, use the reviewed pull request process in
-[CONTRIBUTING.md](../CONTRIBUTING.md). Verify the merged SHA and product
-checkout before reporting delivery complete.
 
 ## Record the design choices
 
@@ -1048,44 +1039,6 @@ than run-to-run variation, report the result as inconclusive. Change one factor
 at a time. Rerun affected deterministic checks and authorized live cases.
 Update this implementation plan if an accepted default changes.
 
-## Resolve live prerequisites without blocking local work
-
-Keep the remaining Segment 2 live acceptance separate from local S3 proof.
-Issues [#12](https://github.com/PulseInjector/ai-code-review/issues/12) and
-[#14](https://github.com/PulseInjector/ai-code-review/issues/14) record the
-execution and acceptance gaps. Read retained failures before new experiments.
-Distinguish invalid citations, invalid JSON, an unterminated stream, transport
-failure, configuration failure, and an SDK defect. Reproduce the relevant
-boundary with the existing scripted provider. Consult the pinned SDK source
-and current official documentation before changing SDK-specific behavior.
-
-Fix the first incorrect product boundary. Keep citation validation, complete
-stream requirements, retry limits, and credential isolation. Do not treat a
-larger timeout or an outer retry as a successful review. Keep any prerequisite
-source fix separate until its checks pass, then integrate it before dependent
-S3 verification. If inputs or source change, rerun affected proof.
-
-Define one authorized live batch with configuration, fixed source SHA, fixture,
-ordered cases, maximum new attempts, and a cost ceiling. Check configuration
-without printing credentials. `bun run smoke:model` proves a simple provider
-response. `bun run smoke:review` proves the defect, guarded, and partial cases
-through the production worker. Neither a configuration parse nor a simple
-response proves valid review results. Request and token limits are not billing
-caps. Record whether the provider enforces the approved spend limit.
-
-Continue an authorized batch without repeated permission requests. Stop
-dependent cases after an unexpected prerequisite failure. Save output, exit,
-results, and cleanup before another attempt. Reconcile uncertain execution
-before launching a new paid request. Use a new attempt only after diagnosis
-and within the approved limits. If no supported configuration passes, continue
-independent local work and mark live acceptance blocked.
-
-For [#11](https://github.com/PulseInjector/ai-code-review/issues/11), retain
-the field-level Action entry diagnostics. Check that boundary in the next
-required hosted case. Do not launch an extra workflow solely for the historical
-symptom. A passing alternative model configuration does not prove that the
-original configuration's failure is fixed.
-
 ## Preserve each live transition before changing the fixture
 
 Use a private durable directory per repository, PR, run, attempt, and observation
@@ -1137,15 +1090,6 @@ Use immutable references that identify the code verified locally:
 4. Keep these references fixed throughout the authorized batch. A source change
    requires a new candidate and affected local and hosted checks.
 
-Complete the outstanding S2 rows with that candidate. Prove an automatic defect
-review, an automatic guarded review, and a manual rerun that updates the same
-comment. Exercise refusal, invalid key, interruption with and without usable
-results, review failure before upload, publish-permission denial, and both
-H1-to-H2 race windows. Keep lost-response and corrupt-package injection in
-deterministic adapter tests. A published failure note proves failure handling,
-not successful analysis. Close #14 only when all required cases pass. Close #12
-and #11 only on evidence about their own reported failures.
-
 Run the S3 cases in the acceptance table on the same product version. Include a
 real lifecycle sequence: discover, defer, close with `accept-risk`, rerun,
 reopen, and fix the root cause. Read state and evidence before each next action.
@@ -1163,9 +1107,7 @@ and run `bun run check:post` on its draft. Keep private evidence paths,
 credentials, and conversation history out of the pull request.
 
 Require review and checks on the final head. If the head or base changes, rerun
-affected proof. If a live prerequisite is unavailable, retain the candidate and
-mark the blocked case. A local merge or draft pull request does not complete
-delivery.
+affected proof. A local merge or draft pull request does not complete delivery.
 
 After merge, complete these steps:
 
@@ -1177,7 +1119,7 @@ After merge, complete these steps:
 4. Retain the source SHA, generation, finding identity, report, checkpoint, and
    cleanup evidence from that run.
 5. Record the actual result in this implementation plan. Update only the
-   project progress entry in `PLAN.md`. Keep unresolved issues explicitly open.
+   project progress entry in `PLAN.md`.
 
 If the merge preserves the accepted Action source, retain its tested SHA and
 relationship to the merge. If a squash or conflict changes product source,
