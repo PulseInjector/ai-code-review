@@ -554,8 +554,8 @@ authorize advancement.
 
 The two main writes save the report and checkpoint. A stale or unavailable
 postcheck can require one additional annotation write. Before that write,
-require the exact last
-confirmed body, the same canonical comment ID, and the same active execution.
+require the exact last confirmed body, the same canonical comment ID, and the
+same active execution.
 Change only freshness metadata and its readable warning. Keep findings,
 tracking decisions, and the currently confirmed checkpoint intact. Confirm the
 annotation response or read it back exactly. Never annotate a different or
@@ -1073,8 +1073,7 @@ Maintain one private case index with `planned`, `running`, `passed`, `failed`,
 `blocked`, or `interrupted` status. Record source SHA, fixture, run, attempt,
 result, and evidence pointers. Maintain a private handoff across sessions with
 current checkout, head, blockers, and next action. Reuse evidence only when the
-tested source and inputs still match. No general evidence collector or extra
-verification service is required.
+tested source and inputs still match.
 
 ## Pin the accepted code and complete hosted acceptance
 
