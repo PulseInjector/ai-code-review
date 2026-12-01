@@ -67,9 +67,7 @@ The Action separates model credentials from permission to write comments. The Se
 
 The current PR comment stores a compact summary and the last usable report. Full findings, citations, and traces stay in run artifacts. The Segment 2 design chose this split because comment state must survive after the seven-day artifact retention period. It accepts compact state and a bounded summary to preserve a usable report after later failures.
 
-The comment parser in `src/comment.ts` accepts schema version 1. Segment 3 plans to evolve that state so the same finding keeps its number across reviews. It will add migration, incremental scope selection, old-finding rechecks, author dispositions, and recovery after damaged or deleted state. These are planned behaviors. The corresponding Segment 3 code and design document do not exist yet.
-
-The checkpoint rule appears intended to prevent skipped changes after a partial review or a stale comment write. This is an inference from the plan's acceptance case. A complete review A, a partial review B, and a later review C must still cover A-to-C changes. The exact Segment 3 types and module interfaces remain to be settled in `docs/segment-3-design.md`.
+The comment parser in `src/comment.ts` accepts schema version 1. Segment 3 source implementation has not started. Its proposed format, behavior, module contracts, and acceptance live in [the Segment 3 implementation plan](segment-3-design.md).
 
 ## Find the owning code
 
@@ -85,4 +83,4 @@ The checkpoint rule appears intended to prevent skipped changes after a partial 
 - `src/comment.ts` parses and renders the current compact comment state.
 - `src/verification/` drives public CLI journeys and saves deterministic evidence.
 
-Start a change at the boundary that owns its input and invariant. The Segment 3 plan keeps old comment parsing in the comment boundary and scope selection in preparation. It keeps code verdicts in review and author dispositions in parsed feedback. Successful publication owns checkpoint advancement. Treat this ownership as the planned target until the Segment 3 design settles the interfaces.
+Start a change at the boundary that owns its input and invariant. For Segment 3, use the module ownership and contracts in [the implementation plan](segment-3-design.md). That plan defines how comment input, feedback, code assessment, tracking state, and checkpoint publication interact.

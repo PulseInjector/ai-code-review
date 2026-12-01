@@ -70,8 +70,6 @@ git status --short --branch
 git rev-parse HEAD
 ```
 
-The recorded starting branch is `feat/segment-3`. Recheck the branch and commit because the checkout can change after this guide was written. Read [the repository rules](../AGENTS.md), [the contributing workflow](../CONTRIBUTING.md), [the product plan](../PLAN.md#segment-3-incremental-review-and-fix-follow-up), and [the Segment 3 delivery plan](segment-3-delivery-plan.md).
+The recorded starting branch is `feat/segment-3`. Recheck the branch and commit because the checkout can change after this guide was written. Read [the repository rules](../AGENTS.md), [the contributing workflow](../CONTRIBUTING.md), and [the Segment 3 implementation plan](segment-3-design.md).
 
-The first change is a design document, not a source patch. Inspect `src/comment.ts` to confirm that published state still uses schema version 1. Then write `docs/segment-3-design.md`. Use the baseline, proposed behavior, caller-visible flow, data contracts, ownership, and trust boundaries required by `AGENTS.md`. Also document failure and recovery behavior, acceptance evidence, tradeoffs, and checkpoint order.
-
-The delivery plan starts implementation only after design review and approval. Its first checkpoint adds versioned state and stable finding identity across review, handoff, rendering, and publication. Keep unresolved product preferences visible for the owner. Do not begin the later scope, recheck, feedback, or recovery checkpoints before their dependencies pass.
+Inspect `src/comment.ts` and compare its state format with the implementation plan. Review and approve that plan before source changes. Keep all Segment 3 implementation decisions and acceptance updates in that document. Follow its checkpoint order and required checks.
