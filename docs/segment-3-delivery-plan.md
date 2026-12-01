@@ -1,150 +1,115 @@
 # Deliver Segment 3 from the current product baseline
 
-Start product development on `feat/segment-3`. Use the existing product tests
-and verification command. Remove collector Units 4, 5, and 6 from the current
-delivery schedule. Preserve their completed prerequisites without treating the
-collector as delivered.
+Implement Segment 3 on `feat/segment-3` with the existing product tests and
+verification command. Start with the design and obtain approval before source
+implementation, as required by [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-This is the revised execution plan, dated 2026-11-23. The tooling closeout and
-product baseline checks are complete. Product source implementation has not
-started. Continue with the Segment 3 design below, then obtain its approval
-before implementation, as required by [CONTRIBUTING.md](../CONTRIBUTING.md).
+This plan was revised on 2026-11-28 for the unreleased product. Setup and
+baseline checks are complete. Segment 3 source implementation has not started.
+The collector project was cancelled and requires no further work for this
+delivery.
 
 ## Define the result before starting work
 
-Finish with a product that preserves finding numbers across reviews, selects
-the correct incremental range, rechecks old findings, handles author replies,
-and recovers from partial work or damaged state. Prove these behaviors through
-the production review and publish paths. Merge the reviewed product, then use
-that merged revision from the product checkout.
+Deliver stable finding numbers, correct incremental ranges, per-finding
+rechecks, author replies, and recovery from partial work or damaged state.
+Verify these behaviors through the production review and publish paths. After
+review and acceptance, merge the changes and use the merged revision from the
+product checkout.
 
-Keep the feature scope and all acceptance rows in
-[PLAN.md](../PLAN.md#segment-3-incremental-review-and-fix-follow-up). Separate
-local proof from live model and GitHub proof. Do not declare complete delivery
-while a required live row remains blocked.
+Use the scope and acceptance criteria in
+[PLAN.md](../PLAN.md#segment-3-incremental-review-and-fix-follow-up). Record
+local verification separately from live model and GitHub acceptance.
 
-The final state has four requirements:
+Delivery is complete when:
 
 - Segment 3 works through the public product commands and pinned workflow.
-- Every required product acceptance row has passing evidence. A blocked row
-  keeps the delivery incomplete.
-- The retired tooling work has a durable disposition and no scheduled next unit.
-- The product checkout contains and successfully uses the merged product changes.
+- Evidence shows that every required acceptance case passes. Any blocked case
+  leaves delivery incomplete.
+- The product checkout contains and successfully uses the merged product
+  changes.
 
-## Use the product checkout as the development base
+## Use the current product baseline
 
-The verified starting state on 2026-11-23 is:
+Continue on the product branch. Setup passed on 2026-11-23, including
+installation, `verify doctor`, full local verification, and GitHub-area
+checks. Those results apply to that baseline. If inputs have changed, rerun
+the affected checks before implementation.
 
-| Item | Verified state | Treatment |
-| --- | --- | --- |
-| Product branch | `feat/segment-3`, clean before this document | Continue product work here. |
-| Local and remote `main` | `944c1bdb3d8ae5e0c6262e1f4c741875ebc70381` | Recheck the remote before implementation. |
-| Collector branch | `feat/verification-core-coordinator` at `6cc9673122ac23490c350563e19ad00367248a24` | Preserve as an unshipped candidate. |
-| Accepted local tooling base | `4a6116c2f78711b8cc8d7deac94690e88c54ada1` | Preserve separately. Do not make its integration a Segment 3 prerequisite. |
-| Provider work | `feat/verification-tooling` and `preserve/provider-wip` | Preserve the unaccepted work. Do not merge its history into the product. |
-| Completed fixture | `PulseInjector/java-review`, run `44999307280`, attempt `1` | Retain its existing failed-run evidence. Do not use it as successful review proof. |
+The cancelled collector's code and evidence remain archived outside this
+branch. Its historical branch, scheduling, and retention records do not govern
+Segment 3. Do not repeat the completed archive work or make it a delivery
+condition.
 
-The product checkout already has `verify`, `verify doctor`, area verification,
-`smoke:model`, and `smoke:review`. It does not have the core branch's `plan`,
-`run`, `inspect`, `replay`, or `--reuse` commands. It has no public `collect`
-command. Run commands from the checkout whose source is under test.
-
-## Continue from the completed setup
-
-The setup checkpoint completed on 2026-11-23:
-
-- The product branch was verified against remote `main`. Only the authorized
-  documentation changes were committed.
-- The collector release was closed as **cancelled, not delivered**. Its accepted
-  unit evidence, preservation bundle, and worktrees remain intact. No collector
-  follow-on unit is scheduled. Recorded deadline tasks were disabled or returned
-  not found. The scheduler exposes no global inventory.
-- The three retained fixture ZIPs and independent target records were copied
-  to private durable storage. Byte counts and SHA-256 values matched. This is
-  retention proof, not collector acceptance.
-- Frozen audit files were moved outside the product checkout. Their original
-  bytes and the earlier preservation copy remain available privately. Rules
-  inside those archived files are historical and do not govern Segment 3.
-- Installation, doctor, full local verification, and the GitHub area passed.
-  The baseline evidence remains in private durable storage.
-
-Do not repeat the workspace migration or the closed collector procedure.
-Continue with the Segment 3 design below. Reopening collector work requires a
-new task with a named consumer and a demonstrated gap in existing tools.
-
-The cancelled release's design is retained on the preserved branch as
-`feat/verification-core-coordinator:docs/verification-tooling-design.md`. Read
-the exact historical version with:
-
-```sh
-git show 6cc9673122ac23490c350563e19ad00367248a24:docs/verification-tooling-design.md
-```
-
-That design is historical. Do not copy it into the product branch or use its
-old scheduling instructions as authority for Segment 3.
+Use the product's existing `verify`, `verify doctor`, area verification,
+`smoke:model`, and `smoke:review` commands. Do not add a second verification
+framework without a demonstrated product gap.
 
 ### Recheck the baseline only when inputs change
 
-Before a new writer starts, verify the physical root, branch, full `HEAD`, and
-working tree. Read the current private handoff and check remote `main`. If the
-base or product inputs changed, preserve existing work, integrate deliberately,
-and rerun the affected checks. Do not reset or discard files.
+Before an agent starts to edit, verify the checkout path, branch, full `HEAD`,
+and working tree. Read the current private handoff if one exists and check
+remote `main`. If the base or product inputs changed, preserve existing work
+before integration, then rerun affected checks. Do not reset or discard files.
 
-If a check fails, classify the failure before changing product code. Fix a
-prerequisite that blocks the touched behavior. Record an unrelated failure
-separately, but do not report the full baseline as passing. The commands for
-the final candidate are listed under product acceptance below.
+If a check fails, identify the failure type before changing product code. Fix
+failures that block the behavior under development. Record unrelated failures
+separately and leave the baseline marked as failed. Use the commands under
+"Run the complete product acceptance" for the final candidate.
 
-## Remove tooling prerequisites without removing product proof
-
-The completed setup recorded this scope change in `PLAN.md` and the closed
-delivery history. The previous tooling design's requirements to build keyed
-provider operations, runner probes, `collect --compare`, or a workflow dispatcher
-before their first use no longer block this product route. Those tools remain
-outside this delivery.
+## Keep product proof focused
 
 Keep the production retry limits, shared deadline, credential isolation,
 publication identity checks, and uncertain-write handling. Retain explicit
-authorization for paid calls and fixture mutations. Do not replace the retired
-collector with an attestation service, a generic manifest system, a new retry
-engine, or a second verification command framework.
+authorization for paid calls and fixture mutations.
 
 Use the product's existing result files, manifests, publish records, and
-timestamped reads. Add a product field only when a specific acceptance row
-cannot otherwise be proved. Do not add a general capture script by default.
+timestamped reads. Add a product field only if existing records cannot verify
+a specific acceptance criterion. Do not add a general capture script by
+default.
 
 ## Settle the product design before implementing the state change
 
-Write `docs/segment-3-design.md` and review it before source implementation.
-Follow the boundaries in [AGENTS.md](../AGENTS.md). The design must settle:
+Write `docs/segment-3-design.md` and obtain approval before source
+implementation. Follow [AGENTS.md](../AGENTS.md) and define:
 
-- The new comment state, finding identity, generation, migration from version 1,
-  and rebuild behavior when migration fails.
-- Ownership of scope selection, recheck results, author dispositions, and the
-  checkpoint update that becomes valid only after a matching publication.
+- The current comment state, finding identity, generation, first-run behavior,
+  rejection of unsupported versions, and recovery from damaged or deleted
+  state.
+- The modules responsible for scope selection, recheck results, author
+  dispositions, and checkpoint advancement after a successful publication
+  against the matching snapshot.
 - Data passed between the parent, worker, result validator, handoff, renderer,
-  and publisher. Untrusted comments and model text enter through their parsers.
-- One total deadline for preparation, discovery, recheck batches, verification,
-  cleanup, and process termination.
-- The deterministic and live proof required for each acceptance row.
+  and publisher. Untrusted comments and model text enter through their
+  parsers.
+- The versioned budget policy, profile selection, deadline ownership, unused
+  time transfer, and admission checks for requests and verification batches.
+- Separate review and publication deadlines, including cleanup, forced
+  termination, and artifact writes.
+- The deterministic checks and live evidence required for each acceptance
+  case.
 
-Design the final interfaces together. During implementation, internal type
-changes and targeted failing tests may span adjacent modules in the same
-bounded task. Do not keep duplicate execution paths to make every intermediate
-edit compile. Support old stored comment state through the required migration
-boundary. That compatibility is a product requirement and must remain tested.
+Design the final interfaces together. A bounded implementation task may change
+types and targeted failing tests across adjacent modules. Do not keep parallel
+execution paths just to make every intermediate edit compile.
 
-An implementation task can have a known broken intermediate tree. An accepted
-checkpoint cannot. Before accepting a checkpoint, require its focused checks,
-typecheck, and diff check to pass. Do not publish incomplete state, merge a
-broken candidate, or use live fixtures to debug an unfinished local interface.
+The product is unreleased. Replace development contracts and fixtures
+together. Do not add a version-1 converter, legacy finding identities, or
+fields solely for compatibility. Keep schema versions and validation. If a
+stored version is unsupported, report an error and leave the comment
+unchanged. With authorization, remove obsolete development comments from test
+fixtures before acceptance. Do not add a reset command.
+
+Intermediate edits may temporarily fail checks within a bounded task. Before
+accepting an implementation checkpoint, require its focused tests,
+`bun run typecheck`, and `git diff --check` to pass. Do not publish incomplete
+state, merge a broken candidate, or use live fixtures to debug an unfinished
+local interface.
 
 ## Implement five product checkpoints in order
 
-Each checkpoint produces a connected behavior through the product flow.
-Use the existing modules and test drivers. New test files must join the
-product's default test script. No checkpoint requires the retired catalog or
-receipt system.
+Each checkpoint connects a behavior to the production flow. Use existing
+modules and test drivers. Add new test files to the default test script.
 
 ### 1. Preserve state and finding identity across publication
 
@@ -152,14 +117,15 @@ Add the state owner and connect it to comment parsing, review results, handoff,
 rendering, and publication. Include repository and PR identity, generation,
 finding numbers, the last attempt, and the last complete checkpoint.
 
-Migrate an existing version-1 comment explicitly. Reject foreign state.
-Rebuild safely when migration cannot preserve valid state. Keep finding
-numbers stable across repeated unchanged findings and unrelated edits. A
-failed or stale publication must preserve the previous valid checkpoint.
+Start directly with the Segment 3 format. Reject foreign state and unsupported
+versions without writing. A first review starts a generation with no checkpoint
+and uses the full PR range. Keep finding numbers stable across repeated
+unchanged findings and unrelated edits. A failed or stale publication must
+preserve the previous valid checkpoint.
 
-Prove a version-1 comment can enter the public review and publish path and
-produce the expected new state. Prove a migration failure cannot advance the
-checkpoint or silently discard unresolved findings.
+Test initialization and reuse of valid Segment 3 state through the public
+review and publish paths. Check that unsupported versions cause no writes,
+foreign state is rejected, and failed publication preserves valid state.
 
 ### 2. Select scope from the last complete published checkpoint
 
@@ -169,8 +135,8 @@ and base conditions hold. Otherwise select the full PR range and record why.
 
 Exercise complete A, partial B, and then C. Assert that C includes A-to-C
 changes. Test a changed base, a non-ancestor checkpoint, missing history, and
-failed or stale publication. Advance the checkpoint only after complete
-required work and a matching successful publication.
+failed or stale publication. Advance the checkpoint only after all required
+work completes and publication succeeds against the matching snapshot.
 
 ### 3. Recheck every old finding within one budget
 
@@ -178,20 +144,56 @@ Extend production prompts, schemas, validation, and the worker flow for old
 findings. Keep new-candidate verdicts separate from old-finding rechecks.
 Require current code evidence before assigning `addressed`.
 
-Apply the ordering, batch size, phase allocations, and 300-second total from
-`PLAN.md`. Missing, omitted, interrupted, and unstarted rechecks become
-`unknown`. Preserve their prior evidence. A rename or missing rediscovery is
-not proof that the root cause is fixed.
+Implement the budget policy in
+[Segment 3 step 5](../PLAN.md#segment-3-incremental-review-and-fix-follow-up).
+Replace the inherited 300-second review limit with the 600-second review
+profiles. Keep publication within its separate 120-second budget. Use the
+policy's request and batch deadlines rather than independent retry timers.
 
-Prove missing-ID handling, a cancelled batch, later batches that cannot start,
-unused time passed to later work, settled usage, host shutdown, and process
-group termination. Use fake clocks, the production SDK adapter with scripted
-responses, and real child-process cleanup tests.
+Freeze and record the effective policy at command start. Connect it to the
+CLI, preparation, parent timers, worker, request policy, batch scheduler, and
+publisher. Update runtime schemas, workflow renderers, and tests together.
+Raise the review job timeout to 15 minutes and retain the 4-minute publish job
+timeout. The outer workflow limits must leave room for setup and artifact
+transfers without extending either command's deadline.
+
+Apply the profile reservations, old-finding order, four-item batch limit, and
+admission thresholds from `PLAN.md`. With old and new work, recheck old
+findings before discovery and new-candidate verification. Use remaining
+analysis time afterward only for old batches that have not started. Do not
+restart failed or timed-out batches automatically. Missing, omitted,
+interrupted, and unstarted rechecks become `unknown` at final assembly.
+Preserve their prior evidence. A rename or failure to rediscover an issue does
+not prove that its root cause is fixed.
+
+Use fake clocks and the production SDK adapter with scripted responses to
+verify the following behaviors:
+
+- All three review profiles fit the total budget. Preparation stays capped,
+  unused time passes to later work, and later reservations remain available.
+- Incomplete discovery or changed review inputs prevent selection of the
+  rechecks-only profile, even when the head is unchanged.
+- Logical requests share one deadline across retries and full response
+  streams. Early response headers do not count as completion. Backoff and
+  provider-required delays cannot extend the deadline.
+- Admission stops new batches and model sends at their respective thresholds.
+  Every operation obeys the earliest applicable deadline.
+- Missing IDs, cancelled batches, and batches that cannot start retain old
+  findings and prevent checkpoint advancement. Unverified new candidates
+  remain visible in coverage.
+- Analysis stops before cleanup. Real child-process tests prove host shutdown
+  or forced process-group termination, with time left for parent result writes.
+- Both publication writes, read-back confirmation, and evidence writes share
+  the publication budget. A lost response near its end remains uncertain.
+
+Keep deterministic deadline proof separate from the live duration evidence
+described under product acceptance below.
 
 When retry admission, phase deadlines, or SDK hook ordering change, follow
 [verify-request-policy](../.agents/skills/verify-request-policy/SKILL.md).
-Update the model where its mapped behavior changed. The existing model checks
-one serialized call. It does not prove the new multi-batch scheduler.
+Update the formal model if the behavior it represents changes. The existing
+model checks one serialized call. It does not prove the new multi-batch
+scheduler.
 
 ### 4. Apply author replies without changing code verdicts
 
@@ -199,9 +201,10 @@ Add `src/feedback.ts` and connect authenticated permission reads, reply parsing,
 edit deduplication, state updates, and rendering. Support the reply grammar in
 `PLAN.md`. Keep author disposition separate from the model's code verdict.
 
-Test authorized, unauthorized, malformed, repeated, and edited replies.
-Use comment ID and update time for deduplication. Reject a reply to an old
-generation after a rebuild. A `defer` reply must never mark code addressed.
+Test authorized, unauthorized, malformed, repeated, and edited replies. Use
+comment ID and update time for deduplication. Reject a reply to an old
+generation after a rebuild. A `defer` reply must never set `codeVerdict` to
+`addressed`.
 
 ### 5. Bound state growth and finish recovery behavior
 
@@ -212,17 +215,22 @@ the failure. Never write truncated state or advance its checkpoint.
 
 Exercise size growth, damaged state, deleted state, generation changes, and
 repeated recovery. Connect the complete multi-round flow through the public
-dispatcher. Remove temporary internal APIs and test fixtures that only served
-the migration. Keep the real old-state migration and regression fixtures.
+dispatcher. Remove obsolete internal APIs and development fixtures when their
+callers move to the target contracts. Keep current-state regression fixtures.
+A rebuilt generation can establish its first checkpoint in the same run after
+a complete full review and successful publication against the matching
+snapshot. Partial, failed, stale, or unconfirmed publication cannot establish
+a checkpoint. A rebuild does not require an extra successful round.
 
 ## Resolve the live execution blocker alongside local product work
 
-Local state implementation can proceed while live execution is unresolved.
-Run a separate, bounded investigation for issues
+Local state implementation can proceed while live execution is unresolved. Run
+a separate, bounded investigation for issues
 [#12](https://github.com/PulseInjector/ai-code-review/issues/12) and
-[#14](https://github.com/PulseInjector/ai-code-review/issues/14). Isolate its
-source changes from the active product writer. Integrate verified fixes before
-the affected product checkpoint or final acceptance.
+[#14](https://github.com/PulseInjector/ai-code-review/issues/14). Keep that
+investigation's source changes separate from the active product edits.
+Integrate verified fixes before the affected product checkpoint or final
+acceptance.
 
 1. Read the retained failure records first. Distinguish invalid citations or
    JSON from missing stream termination, transport failure, configuration
@@ -246,32 +254,35 @@ the affected product checkpoint or final acceptance.
    another attempt. If execution becomes uncertain, reconcile the saved
    evidence before another paid launch. Do not automatically restart a batch.
 
-Prepare one live-batch specification with the configuration, fixture, ordered
-cases, maximum new attempts, and cost ceiling. Obtain the operator's explicit
-authorization for that batch. Continue its approved cases without repeated
-permission requests. Stop dependent cases after an unexpected prerequisite
-failure. A retry needs an understood failure and remaining authorization.
+Prepare a specification for one live test batch. Include its configuration,
+fixture, ordered cases, maximum number of new attempts, and cost ceiling.
+Obtain the operator's explicit authorization for that batch. Continue its
+approved cases without repeated permission requests. Stop dependent cases
+after an unexpected prerequisite failure. Retry only after identifying the
+failure and confirming that the retry remains within the approved limits.
 Request, token, and time limits do not establish a billing cap. Record whether
 the provider enforces the approved spend limit.
 
-For [#11](https://github.com/PulseInjector/ai-code-review/issues/11), retain the
-known field-aware diagnostics. Later runs passed the Action entry, so do not
-launch another workflow solely to chase the old symptom. Check the entry in
-the next required hosted acceptance. If it fails, capture the exact rejected
-field and stop dependent cases. If it passes, record non-reproduction without
-inventing the old root cause.
+For [#11](https://github.com/PulseInjector/ai-code-review/issues/11), retain
+the existing diagnostics that identify rejected fields. Later runs passed the
+Action entry, so do not launch another workflow solely to chase the old
+symptom. Check the entry in the next required hosted acceptance. If it fails,
+capture the exact rejected field and stop dependent cases. If it passes,
+record that the failure did not recur. Do not invent a cause for the
+historical failure.
 
-A working alternative configuration does not prove that the original #12
-configuration is repaired. Name the supported configuration and leave the old
-failure's scope explicit. If no configuration passes, continue independent
-local product work and mark live acceptance blocked. Do not declare delivery,
-cycle through unbounded model experiments, or resume collector development.
+If an alternative configuration works, report which configuration passed. That
+result does not establish that the configuration from #12 is repaired. State
+which part of the original failure remains unresolved. If no configuration
+passes, continue independent local product work and mark live acceptance
+blocked. Do not declare delivery, cycle through unbounded model experiments,
+or resume collector development.
 
 ## Preserve each live transition with existing tools
 
 Use one private directory per repository, PR, run, attempt, and observation
-time. Keep it outside the repository and temporary storage. Before changing
-the same fixture again, retain:
+time. Keep it in durable storage outside the repository. Before changing the
+same fixture again, retain these records:
 
 - Exact run and attempt metadata, immutable caller and Action references when
   available, and the observed job outcomes.
@@ -284,36 +295,40 @@ the same fixture again, retain:
 - The expected result, observed result, source files that establish each fact,
   and any unavailable evidence with its reason.
 
-Use authenticated reads and the existing product parsers. List artifacts at
-the run scope, then select the exact attempt-specific names and validate their
-internal identities. Do not use an assumed attempt-artifact endpoint or a
-latest-run selector. Preserve the full comment string from JSON. A text
-extraction command can append a newline and break canonical state parsing.
+Use authenticated reads and the existing product parsers. List artifacts for
+the run, select the exact attempt-specific names, and validate their internal
+identities. Do not use an assumed attempt-artifact endpoint or a latest-run
+selector. Preserve the full comment string from JSON. A text extraction
+command can append a newline and break canonical state parsing.
 
 The publish artifact already contains `intendedBody`, `writeIntents`, and
 available prior-comment bytes. The current comment also identifies its
-published run. Keep intended writes, confirmed publication, current state,
-and failed reads distinct. A recorded write intent alone proves no publication.
+published run. Keep intended writes, confirmed publication, current state, and
+failed reads distinct. A write intent records a planned write. It does not
+prove that the write succeeded.
 
 Download only selected artifacts. Preserve bounded raw ZIPs privately without
 executing their contents. The frozen core ZIP decoder can inspect retained
 data read-only when needed. Record its revision and do not treat its source
 checks as proof about modified product code. Do not add that decoder as a
 product prerequisite. Do not import arbitrary paths or commands from an
-artifact. Redact credentials and signed URLs before saving diagnostics.
-Record a refused or incomplete read as unavailable, never as absence.
+artifact. Redact credentials and signed URLs before saving diagnostics. If a
+read is refused or incomplete, record the data as unavailable. Do not record
+it as absent.
 
 Keep one private case index beside the retained files. For each case, record
 its expected result, source SHA, fixture identity, attempt, observed result,
 evidence paths, and status. Use `planned`, `running`, `passed`, `failed`,
-`blocked`, or `interrupted`. Before another mutation, verify that the preceding
-case has its required files or a recorded missing-evidence reason. This index
-is a record for the coordinator, not a new execution service or reusable receipt.
+`blocked`, or `interrupted`. Before another mutation, verify that the
+preceding case has its required files or a recorded missing-evidence reason.
+Use this index to coordinate the cases. Do not turn it into an execution
+service or reuse it as proof for later runs.
 
-The current fixture's service retention expires on 2026-11-29. Keep the durable
-copies even after expiry. Do not call a retained copy fresh download proof.
-For later acceptance, use the current approved product revision and preserve
-each transition before the next push, reply, rerun, or state mutation.
+The current fixture's service retention expires on 2026-11-29. Keep the
+durable copies even after expiry. Do not describe an archived copy as evidence
+of a new download. For later acceptance, use the current approved product
+revision and preserve each transition before the next push, reply, rerun, or
+state mutation.
 
 ## Run the complete product acceptance
 
@@ -324,26 +339,30 @@ Run these commands from the final product candidate after all source changes:
 ```sh
 bun install --frozen-lockfile
 bun run verify doctor
-bun run typecheck
 bun run verify
 bun run verify --area github
 bun run scripts/check-request-policy-model.ts
 git diff --check
 ```
 
-Require the request-policy check when the mapped retry, deadline, or hook
-behavior changed. Require applicable scheduler tests regardless of model
-scope. The default verifier already includes SDK and Java smoke checks.
-Read the retained summaries and cleanup results. Do not infer success from a
-generic process exit or a test count alone.
+Run the request-policy check if retry admission, deadlines, or hook behavior
+represented in the formal model changed. Run applicable scheduler tests even
+when the formal model does not cover that behavior. The default verifier
+already includes type checking and SDK and Java smoke checks. The GitHub area
+drives additional product journeys and still runs separately on the final
+candidate. During development, use `bun run typecheck` for fast feedback. A
+full `bun run verify` already includes it. Read the retained summaries and
+cleanup results. Do not infer success from a generic process exit or a test
+count alone.
 
 During development, use the existing comment, contracts, handoff, publication,
 context, PR-review, worker, request-policy, and scripted-provider tests for
 the touched behavior. Run new state and feedback tests as soon as they exist.
-At each checkpoint, run typecheck and inspect the actual diff. Rerun affected
-checks after the last edit or after integration changes the tested tree.
+At each implementation checkpoint, run `bun run typecheck` and inspect the
+diff. Rerun affected checks after the last edit or after integration changes
+the tested tree.
 
-Use these initial focused sets and extend them for any additional owner changed:
+Start with these focused test sets. Add tests for any other module you change:
 
 | Checkpoint | Focused test files after the new tests exist |
 | --- | --- |
@@ -353,9 +372,52 @@ Use these initial focused sets and extend them for any additional owner changed:
 | Feedback | `src/feedback.test.ts`, `src/github.test.ts`, `src/state.test.ts`, `src/comment.test.ts`, `src/publish.test.ts` |
 | Recovery and end-to-end flow | `src/state.test.ts`, `src/comment.test.ts`, `src/pr-review.test.ts`, `src/publish.test.ts`, `src/cli.test.ts`, `src/action-entry.test.ts`, `scripts/workflows.test.ts` |
 
-Run each set with `bun --no-env-file test` followed by its listed files.
-These sets are a starting point, not permission to omit tests for a changed
-boundary. Record focused coverage separately from the final full-suite result.
+Run each set with `bun --no-env-file test` followed by its listed files. Test
+every changed boundary, including those not listed in the table. Record
+focused coverage separately from the final full-suite result.
+
+### Validate the initial budget policy
+
+The initial durations and batch size are design choices, not measured
+throughput or completion guarantees. Before live trials, record which result
+would change a limit and how run-to-run variation will affect that decision.
+Use the existing review path and artifacts rather than a separate benchmark
+pipeline. Obtain the required authorization before any paid batch.
+
+Cover small, medium, and large PRs within the supported material limits. Define
+their changed-file and patch sizes before the trial. Include no old findings,
+one four-item batch, and multiple old batches. Exercise all three profiles.
+Keep retry, interruption, invalid-result, and unavailable-provider cases
+separate from healthy runs.
+
+For each case, retain the planned and completed work, effective policy, source
+and model versions, run count, duration range, token usage, and stop reasons.
+Record preparation, discovery, each verification batch, cleanup, and
+publication separately. Distinguish model wait, tool reads, retry delays, and workflow
+overhead. Track required-work completion, `unknown` results, missing IDs,
+unverified candidates, and adjudicated review quality. A shorter run that
+skips work, fails, or returns more `unknown` results is not a speed improvement.
+
+Use these observations to decide what to change:
+
+- Requests repeatedly reach their limit while producing useful output:
+  evaluate the request limit and the input size.
+- Batches spend most of their time reading code: inspect material preparation
+  and batch size before increasing model wait time.
+- Old findings remain unprocessed while later stages finish early: inspect
+  reservations and the final pass over unstarted batches before raising
+  the total.
+- Healthy, useful work exhausts every reservation: evaluate a larger total
+  against the added latency, token usage, and quality benefit.
+- Errors, retry delays, or provider unavailability dominate: diagnose those
+  failures rather than treating a longer budget as a performance improvement.
+
+Keep repeated-run results with each conclusion. If the difference between
+configurations is smaller than their run-to-run variation, report the
+comparison as inconclusive. Record the limiting operation and supporting
+timing or trace evidence. Change one factor at a time, then rerun affected
+deterministic checks and the authorized live cases. Update the policy and
+`PLAN.md` when accepted defaults change.
 
 ### Bind the hosted test to the code that passed locally
 
@@ -379,9 +441,10 @@ references through the reviewed repository route before claiming final use.
 
 ### Complete Segment 2's outstanding live rows
 
-Use the final approved supported revision and record its full pins. If the
-target differs from issue #14's historical pins, state the new target
-explicitly. Do not claim to have rerun an old revision.
+Use the final approved product revision and supported configuration. Record
+the full Action and workflow commit SHAs. If the target differs from issue
+#14's historical pins, state the new target explicitly. Do not claim to have
+rerun an old revision.
 
 1. Prove an automatic defect review, an automatic guarded review, and a manual
    rerun that updates the same canonical comment.
@@ -393,10 +456,10 @@ explicitly. Do not claim to have rerun an old revision.
    for every case. A published failure note proves failure handling, not a
    successful defect or guarded review.
 
-Close #14 only after its entire required matrix is covered. Close #12 only
-when its stated failure and supported configuration have a tested resolution.
-Resolve #11 from its own evidence. A non-reproduced historical defect can
-remain open with a documented limitation.
+Close #14 only after all its required cases have passing evidence. Close #12
+only when its stated failure and supported configuration have a tested
+resolution. Resolve #11 from its own evidence. A non-reproduced historical
+defect can remain open with a documented limitation.
 
 ### Complete all Segment 3 rows on the product path
 
@@ -421,80 +484,55 @@ required code rechecks. A scripted result does not prove a provider-backed
 `addressed` verdict. Do not add a public command for arbitrary state mutation
 to make an acceptance case convenient.
 
-## Apply one execution policy across the work
+## Keep delivery work and evidence consistent
 
-Use one coordinator for the product delivery. Use the current model aliases
-and resolve available options before delegation. Use Astra only when the
-product design has a specific unresolved contract. Use Sol xhigh for complex
-state, identity, scope, and scheduling work. Use Sonnet extra high for bounded
-composition or documentation work.
+Keep dependent checkpoints serial. A bounded provider investigation may run
+separately, but it must not share a writer or mutate the same fixture
+concurrently. Before each agent starts to edit, verify the checkout, branch,
+and full base SHA. Select agent models, time limits, and review rounds for the
+current task rather than fixing them in the product plan.
 
-Keep dependent checkpoints serial. A bounded provider investigation can use
-an isolated checkout. It must not share a writer or mutate the same fixture
-concurrently. Verify the actual checkout, branch, and full base SHA before
-each writer starts. Worktree creation alone does not bind a T3 thread.
+Maintain one current private handoff outside the repository when work spans
+sessions. Record the product checkout, current head, active work, blockers,
+next action, and evidence pointers. Keep product scope and design in the
+repository documents. Preserve actual commands, tested trees, model results,
+integration results, and interrupted work with their evidence. Reuse evidence
+only when the tested tree and inputs still match.
 
-Limit every delegation to 60 minutes. Freeze scope at 50 minutes and reserve
-the remaining time for verification and handoff. Bind the deadline to the
-exact child task and verify the mechanism. Do not create another top-level
-conversation for reminders. At cutoff, preserve the full base SHA, candidate
-SHA, dirty files, and last command result. Resume the preserved work if needed.
-
-After each candidate, allow at most one critical review and one repair round
-for its findings. Then rerun affected checks. If a core defect remains,
-record a blocked checkpoint and stop dependent work. Do not silently accept
-it or start an indefinite review loop.
-
-Maintain one current private handoff file outside the repository. Update it
-in place with the product checkout, current head, active work, blockers, next
-action, and evidence pointers. Do not create parallel status snapshots or keep
-updating the cancelled release's dated records. Keep project scope and design
-in the repository documents.
-
-Retain actual commands, model reports, tested trees, integration results, and
-deadline outcomes with the evidence they describe. Link them from the handoff
-instead of copying their contents into another ledger. Reuse evidence only
-when the tested tree and inputs still match.
-
-Use these failure decisions without reopening the overall scope:
-
-- A local product assertion fails: repair its owning behavior and rerun the
-  affected set. Do not start dependent implementation on an unaccepted base.
-- A provider or fixture prerequisite fails: stop dependent live cases, retain
-  evidence, and continue independent local work. Keep delivery incomplete.
-- A child reaches its deadline: preserve its tree and last output. Resume
-  that work with a bounded brief instead of replacing it with an empty task.
-- A core defect remains after the permitted repair: retain the candidate and
-  name the blocker. Do not remove the failed assertion or expand the tooling
-  program to avoid the defect.
-- A merged change differs from the accepted tree: rerun affected checks and
-  update hosted pins before claiming the merged result is verified.
+If a local product assertion fails, fix the product behavior and rerun the
+affected checks before starting dependent implementation. If a provider or
+fixture fails, stop dependent live cases and continue independent local work.
+Retain failed or interrupted candidates and their last results. Do not remove
+failed assertions, broaden the tooling scope, or claim delivery while
+acceptance is blocked. If the merged source differs from the accepted tree,
+rerun affected checks and update the Action and workflow references before
+reporting the merged result as verified.
 
 ## Close the delivery on the merged product
 
 After the final candidate passes the required acceptance, prepare one Segment
-3 implementation PR against authoritative `main`. Complete prerequisite
-product fixes first. Follow the repository template and validate the draft
-with `bun run check:post`. Keep local evidence paths, credentials, private
-execution history, and conversation links out of the PR.
+3 implementation PR targeting `main` in the product repository. Complete
+prerequisite product fixes first. Follow the repository template and validate
+the draft with `bun run check:post`. Keep local evidence paths, credentials,
+private execution history, and conversation links out of the PR.
 
 Require review and checks on the exact head before merging. If the head or
 base changes, rerun the affected proof. If a required live prerequisite is
-unavailable, retain the candidate and report the blocked row. Do not call a
-draft, a local merge, or a locally tested branch delivered.
+unavailable, retain the candidate and report the blocked row. A draft PR,
+local merge, or locally tested branch does not complete delivery.
 
 After merge:
 
 1. Resolve the actual merged SHA and verify the reviewed changes are present.
 2. Integrate that merged baseline into the product checkout without discarding
    local work. Confirm the recorded product `HEAD` contains the merged SHA.
-3. Run the product verifier there without receipt reuse. Run the documented
-   product review and publish flow on the approved fixture for the merged pins.
+3. Run the product verifier from that checkout. Run the documented review and
+   publish flow on the approved fixture with the merged version's Action and
+   workflow references.
 4. Check the resulting source SHA, state generation, finding identity,
    publication, and cleanup. Keep the merged-revision evidence privately.
 5. Update `PLAN.md`, the Segment 3 design, and issue dispositions with the
    actual outcomes. Leave any unresolved historical issue explicitly open.
 
-End with the merged product in use, the acceptance evidence retained, and
-the collector release recorded as cancelled and unshipped. No remaining
-product task depends on returning to the old tooling conversation.
+End with the merged product in use and the required acceptance evidence
+retained. Cancelled tooling remains outside this delivery.
