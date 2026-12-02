@@ -1,3 +1,4 @@
+import { coreOf } from "./state"
 import { createHash } from "node:crypto"
 import { lstat, mkdir, realpath } from "node:fs/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
@@ -10,7 +11,7 @@ import { loadModelConfiguration } from "./runtime/worker-process"
 import type { DiscoveryWorker } from "./discovery"
 import { BudgetExhaustedError, withinDeadline, withinStage } from "./budget"
 import {
-  phaseCheckpointSchema, prReviewResultSchema, recoverableFailureCodes, reduceTerminalReview,
+  prOutcomeSchema, phaseCheckpointSchema, prReviewResultSchema, recoverableFailureCodes, reduceTerminalReview,
   type Execution, type Failure, type PhaseCheckpoint, type PrOutcome, type PrReviewResult, type PullRequestIdentity,
 } from "./pr-contracts"
 import { deriveReviewStatus, deriveKeepPublication, type Candidate, type ReviewResult, type Verification } from "./contracts"
@@ -89,7 +90,7 @@ export type PrReviewDependencies = {
   runWorker?: DiscoveryWorker
 }
 
-export type PreviousCommentBackup = { receipt: z.infer<typeof backupReceiptSchema>; body: string | null }
+export type PreviousCommentBackup = { receipt: z.infer<typeof backupReceiptSchema>; body: string | null; stateInput: PrHandoffInput["stateInput"] }
 
 export type ReviewCommandOutcome = {
   outcome: PrOutcome
@@ -122,7 +123,7 @@ function boundedBackupBody(body: string): string {
 async function readPreviousReportBackup(input: { identity: PullRequestIdentity; github: GitHubReader; budget: ExecutionBudget }): Promise<PreviousCommentBackup> {
   try {
     const observation = await withinStage(input.budget, "prepare-init", () => input.github.readProductComment({ identity: input.identity, budget: input.budget }))
-    if (observation.kind === "absent") return { receipt: { kind: "absent" }, body: null }
+    if (observation.kind === "absent") return { receipt: { kind: "absent" }, body: null, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: observation.feedbackDigest } }
     const bounded = boundedBackupBody(observation.canonical.body)
     return {
       receipt: backupReceiptSchema.parse({
@@ -132,10 +133,13 @@ async function readPreviousReportBackup(input: { identity: PullRequestIdentity; 
         updatedAt: observation.canonical.updatedAt,
       }),
       body: bounded,
+      stateInput: observation.kind === "valid" ? { receipt: { kind: "captured", commentId: observation.canonical.id,
+        bodyDigest: sha256(observation.canonical.body), updatedAt: observation.canonical.updatedAt },
+        prior: coreOf(observation.state), feedbackDigest: observation.feedbackDigest } : null,
     }
   } catch (error) {
     const code = error instanceof GitHubError ? error.code : error instanceof BudgetExhaustedError ? "prepare-timeout" : "github-unavailable"
-    return { receipt: backupReceiptSchema.parse({ kind: "unavailable", code }), body: null }
+    return { receipt: backupReceiptSchema.parse({ kind: "unavailable", code }), body: null, stateInput: null }
   }
 }
 
@@ -321,7 +325,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   let modelRecord: { providerId: string; modelId: string } | null = null
   let captured: PullRequestCapture | null = null
   let configSource: FixedRepository["configSource"] | null = null
-  let backup: PreviousCommentBackup = { receipt: { kind: "absent" }, body: null }
+  let backup: PreviousCommentBackup = { receipt: { kind: "absent" }, body: null, stateInput: null }
   const failureOutcome = async (failure: Failure, runDirectory: string, replayRan: boolean): Promise<ReviewCommandOutcome> => {
     const outcome: PrOutcome = { kind: "failed", failure, snapshot: null }
     return finalize({
@@ -340,8 +344,8 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
     }, runDirectory, 1)
   }
 
-  async function finalize(input: Omit<PrHandoffInput, "productCommit">, runDirectory: string, requestedExitCode: 0 | 1): Promise<ReviewCommandOutcome> {
-    const written = await writePrHandoff({ ...input, productCommit, out }, { budget: deps.budget })
+  async function finalize(input: Omit<PrHandoffInput, "productCommit" | "stateInput">, runDirectory: string, requestedExitCode: 0 | 1): Promise<ReviewCommandOutcome> {
+    const written = await writePrHandoff({ ...input, stateInput: backup.stateInput, productCommit, out }, { budget: deps.budget })
     let outcome = written.outcome
     if (input.identity !== null && written.handoffDirectory === null && outcome.kind === "skipped") {
       outcome = { kind: "failed", failure: { code: "artifact-write", stage: "handoff", message: "the handoff package could not be committed" }, snapshot: outcome.snapshot }
@@ -395,6 +399,11 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
     }, out, 0)
   }
 
+  if (backup.stateInput === null) return failureOutcome({
+    code: backup.receipt.kind === "unavailable" ? backup.receipt.code : "comment-state-invalid",
+    stage: "capture", message: "The captured product state is unavailable or invalid; analysis cannot safely begin.",
+  }, out, false)
+
   // Start removal even when preparation has expired. Only the wait is bounded, and a late
   // completion or failure must not hold up model analysis or consume the final write reserve.
   let disposal: Promise<Failure | null> | undefined
@@ -446,7 +455,14 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         },
         finalizeReplay: async (preparedRun, signal) => {
           signal.throwIfAborted()
-          const outcome = reducePrRun(preparedRun, deps.execution, disposeFailure)
+          let outcome = reducePrRun(preparedRun, deps.execution, disposeFailure)
+          const due = backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "open") ?? []
+          if (due.length > 0 && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
+            const result = outcome.kind === "reviewed" ? outcome.result : preparedRun.artifacts.result
+            outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result, status: "partial",
+              coverage: { ...result.coverage, notes: [...result.coverage.notes,
+                `Old findings require rechecks: ${due.map(({ id }) => id).join(", ")}. Rechecks begin in checkpoint 3.`].slice(0, 128) } } })
+          }
           terminalOutcome = outcome
           if (outcome.kind === "reviewed") return outcome.result
           const result = preparedRun.artifacts.result

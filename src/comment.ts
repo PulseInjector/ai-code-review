@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
-import { z } from "zod"
-import { relativePathSchema, snapshotSchema, type CodeReference } from "./contracts"
-import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, type Sha256 } from "./identity"
-import { actionsExecutionSchema, failureSchema, identitySchema, skipReasonSchema, type ActionsExecution, type PullRequestIdentity } from "./pr-contracts"
+import { canonicalJson, runUrl } from "./canonical-json"
+export { canonicalJson, compareExecutions, runUrl } from "./canonical-json"
+import type { CodeReference } from "./contracts"
+import { digestSchema, gitShaSchema, type Sha256 } from "./identity"
+import type { PullRequestIdentity } from "./pr-contracts"
 
 export const PRODUCT_MARKER = "ai-code-review:v1"
 export const PRODUCT_BOT_POLICY = Object.freeze({ id: "41898282", login: "github-actions[bot]", type: "Bot" })
@@ -12,110 +13,8 @@ export const ENCODED_STATE_BYTE_LIMIT = 21_846
 export const VISIBLE_BYTE_LIMIT = 32_000
 export const COMMENT_BYTE_LIMIT = 60_000
 
-const boundedLocationSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("inline"), side: z.enum(["merge-base", "head"]), path: relativePathSchema, startLine: z.int().positive(), endLine: z.int().positive() }),
-  z.strictObject({ kind: z.literal("artifact"), referenceDigest: digestSchema }),
-])
-const issueSummarySchema = z.strictObject({
-  ordinal: z.int().min(1).max(5), trigger: z.string().max(240), consequence: z.string().max(240),
-  rootCause: z.string().max(240), verification: z.string().max(240), location: boundedLocationSchema, summarized: z.boolean(),
-})
-const reportSummarySchema = z.strictObject({
-  status: z.enum(["complete", "partial"]), snapshot: snapshotSchema, execution: actionsExecutionSchema,
-  resultDigest: digestSchema, completedAt: instantSchema, issues: z.array(issueSummarySchema).max(5),
-  coverage: z.strictObject({ included: z.int().nonnegative(), omitted: z.int().nonnegative(), unverified: z.int().min(0).max(8), unpublished: z.int().min(0).max(8) }),
-  usage: z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("known"), inputTokens: z.int().nonnegative(), outputTokens: z.int().nonnegative() }),
-    z.strictObject({ kind: z.literal("unknown") }),
-  ]),
-  durationMs: z.int().nonnegative(), summarized: z.boolean(),
-})
-const freshnessSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("current") }),
-  z.strictObject({ kind: z.literal("stale"), observedBase: gitShaSchema, observedHead: gitShaSchema, reason: z.enum(["base-changed", "head-changed", "base-and-head-changed", "closed", "draft", "fork"]) }),
-  z.strictObject({ kind: z.literal("unconfirmed"), reason: z.literal("postcheck-unavailable") }),
-  z.strictObject({ kind: z.literal("not-reviewed") }),
-])
-const publishedRunFields = { execution: actionsExecutionSchema, freshness: freshnessSchema }
-const lastPublishedRunSchema = z.discriminatedUnion("status", [
-  z.strictObject({ ...publishedRunFields, status: z.enum(["complete", "partial"]), snapshot: snapshotSchema, resultDigest: digestSchema }),
-  z.strictObject({ ...publishedRunFields, status: z.literal("failed"), snapshot: snapshotSchema.nullable(), resultDigest: digestSchema.nullable(), failure: failureSchema }),
-  z.strictObject({ ...publishedRunFields, status: z.literal("skipped"), snapshot: snapshotSchema.nullable(), resultDigest: digestSchema, skipReason: skipReasonSchema }),
-])
-const commentStateObjectSchema = z.strictObject({
-  schemaVersion: z.literal(1), identity: identitySchema, lastReport: reportSummarySchema.nullable(), lastPublishedRun: lastPublishedRunSchema,
-  duplicateCommentIds: z.array(commentIdSchema).max(20), additionalDuplicateCount: z.int().nonnegative(),
-})
-
-export function runUrl(identity: PullRequestIdentity, execution: ActionsExecution): string {
-  return `https://github.com/${identity.repository}/actions/runs/${execution.workflowRunId}/attempts/${execution.attempt}`
-}
-
-function compareInstants(left: string, right: string): number {
-  const seconds = (value: string) => Date.parse(value.replace(/\.\d+(?=Z|[+-])/u, ""))
-  const time = seconds(left) - seconds(right)
-  if (time !== 0) return Math.sign(time)
-  const leftFraction = /\.(\d+)/u.exec(left)?.[1] ?? ""
-  const rightFraction = /\.(\d+)/u.exec(right)?.[1] ?? ""
-  const length = Math.max(leftFraction.length, rightFraction.length)
-  const a = leftFraction.padEnd(length, "0")
-  const b = rightFraction.padEnd(length, "0")
-  return a < b ? -1 : a > b ? 1 : 0
-}
-
-export function compareExecutions(left: ActionsExecution, right: ActionsExecution): number {
-  if (left.workflowRunId === right.workflowRunId) return Math.sign(left.attempt - right.attempt)
-  const time = compareInstants(left.triggeredAt, right.triggeredAt)
-  if (time !== 0) return Math.sign(time)
-  return BigInt(left.workflowRunId) < BigInt(right.workflowRunId) ? -1 : 1
-}
-
-export const commentStateSchema = commentStateObjectSchema.superRefine((state, ctx) => {
-  const invalid = (message: string) => ctx.addIssue({ code: "custom", message })
-  const publication = state.lastPublishedRun
-  const reports = state.lastReport === null ? [] : [state.lastReport]
-  for (const value of [publication, ...reports]) {
-    if (compareInstants(value.execution.startedAt, value.execution.triggeredAt) < 0) invalid("execution cannot start before its trigger")
-    if (value.execution.runUrl !== runUrl(state.identity, value.execution)) invalid("run URL must equal the fixed repository, run, and attempt route")
-    if (value.snapshot !== null && !Object.values(value.snapshot).every((sha) => gitShaSchema.safeParse(sha).success)) invalid("comment snapshots require GitHub commit SHAs")
-  }
-  if ((publication.status === "complete" || publication.status === "partial") &&
-    (state.lastReport === null || compareExecutions(state.lastReport.execution, publication.execution) !== 0)) invalid("usable publication requires its matching report")
-  if (state.lastReport !== null) {
-    if (compareInstants(state.lastReport.completedAt, state.lastReport.execution.startedAt) < 0) invalid("report completion cannot precede execution start")
-    if (compareExecutions(state.lastReport.execution, publication.execution) > 0) invalid("lastReport cannot be newer than lastPublishedRun")
-    for (const [index, issue] of state.lastReport.issues.entries()) {
-      if (issue.ordinal !== index + 1) invalid("issue ordinals must be continuous")
-      if (issue.location.kind === "inline" && issue.location.endLine < issue.location.startLine) invalid("citation line range is inverted")
-    }
-    if (compareExecutions(state.lastReport.execution, publication.execution) === 0 &&
-      (state.lastReport.resultDigest !== publication.resultDigest || state.lastReport.status !== publication.status ||
-        canonicalJson(state.lastReport.snapshot) !== canonicalJson(publication.snapshot) ||
-        canonicalJson(state.lastReport.execution) !== canonicalJson(publication.execution))) invalid("same publication report must match status, snapshot, and digest")
-  }
-  if (new Set(state.duplicateCommentIds).size !== state.duplicateCommentIds.length) invalid("duplicate comment IDs must be unique")
-})
-export type CommentState = z.infer<typeof commentStateSchema>
-export type ReportSummary = z.infer<typeof reportSummarySchema>
-export type CommentFreshness = z.infer<typeof freshnessSchema>
-
-export function canonicalJson(value: unknown): string {
-  const encode = (item: unknown): string | undefined => {
-    if (Array.isArray(item)) return `[${item.map((child) => encode(child) ?? "null").join(",")}]`
-    if (item !== null && typeof item === "object") {
-      const fields: string[] = []
-      for (const [key, child] of Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-        const encoded = encode(child)
-        if (encoded !== undefined) fields.push(`${JSON.stringify(key)}:${encoded}`)
-      }
-      return `{${fields.join(",")}}`
-    }
-    return JSON.stringify(item)
-  }
-  const encoded = encode(value)
-  if (encoded === undefined) throw new Error("comment state is not JSON")
-  return encoded
-}
+export { commentStateSchema, type CommentState, type ReportSummary, type CommentFreshness } from "./state"
+import { commentStateSchema, type CommentState } from "./state"
 
 export function markerLine(identity: PullRequestIdentity): string {
   return `<!-- ${PRODUCT_MARKER} repo=${identity.repositoryId} pr=${identity.pr} -->`
@@ -170,7 +69,7 @@ export function referenceDigest(reference: CodeReference): Sha256 {
 }
 
 function visibleBody(state: CommentState): string {
-  const published = state.lastPublishedRun
+  const published = state.lastAttempt
   const lines = [markerLine(state.identity), "", "## AI code review", "", `Repository: ${sanitizeCommentText(state.identity.repository)}. PR ${state.identity.pr}.`, ""]
   if (published.status === "failed") {
     lines.push("Review failed. This run has no usable report.", `Failure: ${sanitizeCommentText(published.failure.message)}`)
@@ -188,7 +87,7 @@ function visibleBody(state: CommentState): string {
   if (report !== null) {
     if (published.status === "failed" || published.status === "skipped") lines.push("", "### Last usable report", "", `Retained ${report.status} report. Covered base: ${report.snapshot.baseSha}. Covered head: ${report.snapshot.headSha}.`, `[Report run ${report.execution.workflowRunId}, attempt ${report.execution.attempt}](${runUrl(state.identity, report.execution)})`)
     for (const issue of report.issues) {
-      lines.push("", `### ${issue.ordinal}. Finding${issue.summarized ? " (summarized)" : ""}`, `Trigger: ${sanitizeCommentText(issue.trigger) || "…"}`, `Consequence: ${sanitizeCommentText(issue.consequence) || "…"}`, `Root cause: ${sanitizeCommentText(issue.rootCause) || "…"}`, `Verification: ${sanitizeCommentText(issue.verification) || "…"}`)
+      lines.push("", `### ${issue.ordinal}. Finding${issue.findingId === null ? "" : ` ${issue.findingId}`}${issue.summarized ? " (summarized)" : ""}`, `Trigger: ${sanitizeCommentText(issue.trigger) || "…"}`, `Consequence: ${sanitizeCommentText(issue.consequence) || "…"}`, `Root cause: ${sanitizeCommentText(issue.rootCause) || "…"}`, `Verification: ${sanitizeCommentText(issue.verification) || "…"}`)
       const location = issue.location
       if (location.kind === "artifact") lines.push(`Citation: [full citation in run artifacts](${runUrl(state.identity, report.execution)}) (SHA-256 ${location.referenceDigest}).`)
       else {
@@ -200,6 +99,10 @@ function visibleBody(state: CommentState): string {
     lines.push("", `Coverage: ${report.coverage.included} included, ${report.coverage.omitted} omitted, ${report.coverage.unverified} unverified, ${report.coverage.unpublished} unpublished.`, report.usage.kind === "known" ? `Usage: ${report.usage.inputTokens} input tokens, ${report.usage.outputTokens} output tokens.` : "Usage: unknown.", `Duration: ${report.durationMs} ms.`)
     if (report.summarized) lines.push("", `Summarized. [Full report and evidence in run artifacts](${runUrl(state.identity, report.execution)}).`)
   }
+  if (state.findings.length > 0) {
+    lines.push("", `Active findings: ${state.findings.filter(({ tracking }) => tracking.state === "open").length}. Closed findings: ${state.findings.filter(({ tracking }) => tracking.state === "closed").length}.`)
+    for (const finding of state.findings) lines.push(`- ${finding.id}: tracking ${finding.tracking.state}; code ${finding.code.kind}${finding.code.kind === "unknown" ? ` (${finding.code.notRun ? "not-run" : "model uncertainty"}: ${sanitizeCommentText(finding.code.reason)})` : ""}.`)
+  }
   return lines.join("\n")
 }
 
@@ -207,13 +110,13 @@ export function renderComment(state: CommentState, references: ReadonlyMap<numbe
   const bounded = commentStateSchema.parse(state)
   // A later stale annotation must fit without changing the already published report summary.
   const fits = () => {
-    const stale: CommentState = { ...bounded, lastPublishedRun: { ...bounded.lastPublishedRun, freshness: {
+    const stale: CommentState = { ...bounded, lastAttempt: { ...bounded.lastAttempt, freshness: {
       kind: "stale", observedBase: gitShaSchema.parse("f".repeat(40)), observedHead: gitShaSchema.parse("f".repeat(40)), reason: "base-and-head-changed",
     } } }
     return [bounded, stale].every((candidate) => Buffer.byteLength(canonicalJson(candidate)) <= STATE_BYTE_LIMIT && Buffer.byteLength(visibleBody(candidate)) <= VISIBLE_BYTE_LIMIT)
   }
   const report = bounded.lastReport
-  if (report !== null && (bounded.lastPublishedRun.status === "complete" || bounded.lastPublishedRun.status === "partial")) {
+  if (report !== null && (bounded.lastAttempt.status === "complete" || bounded.lastAttempt.status === "partial")) {
     for (const limit of [240, 120, 60, 0]) {
       for (const issue of [...report.issues].reverse()) {
         for (const field of ["verification", "rootCause", "trigger", "consequence"] as const) {

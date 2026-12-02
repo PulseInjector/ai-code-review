@@ -1,3 +1,4 @@
+import { hashJson } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -11,7 +12,7 @@ import {
   repositoryIdSchema, repositoryNameSchema, runIdSchema, type GitSha, type Sha256,
 } from "./identity"
 import {
-  actionsExecutionSchema, localExecutionSchema, type ActionsExecution, type Execution,
+  identitySchema, actionsExecutionSchema, localExecutionSchema, type ActionsExecution, type Execution,
   type Failure, type PullRequestIdentity, type Trigger,
 } from "./pr-contracts"
 import { BudgetExhaustedError, systemClock, withinDeadline, withinStage, type Clock, type ExecutionBudget, type Stage } from "./budget"
@@ -166,9 +167,9 @@ export type ProductComment = {
   updatedAt: string
 }
 export type CommentObservation =
-  | { kind: "absent"; duplicateIds: []; humanMarkerIds: string[] }
-  | { kind: "valid"; canonical: ProductComment; state: CommentState; duplicateIds: string[]; humanMarkerIds: string[] }
-  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[] }
+  | { kind: "absent"; duplicateIds: []; humanMarkerIds: string[]; feedbackDigest: Sha256 }
+  | { kind: "valid"; canonical: ProductComment; state: CommentState; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 }
+  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 }
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
@@ -551,7 +552,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         : pull.draft ? { kind: "skip", reason: "draft" }
         : { kind: "review" }
       return {
-        identity: { repositoryId: repositoryRecord.id, repository, pr: number },
+        identity: identitySchema.parse({ repositoryId: repositoryRecord.id, repository, pr: number }),
         baseSha: pull.base.sha,
         headSha: pull.head.sha,
         observedAt: clock.wallTime(),
@@ -702,14 +703,17 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
           url = `${commentsPath}?per_page=${COMMENT_PAGE_SIZE}&page=${page}`
         } else url = null
       }
+      const feedbackDigest = hashJson(candidates.filter((comment) => comment.authorId !== PRODUCT_BOT_POLICY.id || comment.authorLogin !== PRODUCT_BOT_POLICY.login || comment.authorType !== PRODUCT_BOT_POLICY.type)
+        .map(({ id, updatedAt, body, authorId }) => ({ id, updatedAt, bodyDigest: hashJson(body), authorId }))
+        .sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1))
       const scanned = scanProductComments(candidates, identity)
-      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds }
+      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
       const { authorType: _, ...canonical } = scanned.canonical
       const duplicateIds = scanned.duplicates.map(({ id }) => id)
       try {
-        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds }
+        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
       } catch {
-        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds }
+        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
       }
     },
 

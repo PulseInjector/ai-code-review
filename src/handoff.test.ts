@@ -1,3 +1,5 @@
+import { buildStateProposal, commentReceiptSchema } from "./state"
+import { hashJson } from "./canonical-json"
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
@@ -6,7 +8,7 @@ import { join } from "node:path"
 import { createBudget, systemClock } from "./budget"
 import { GitHubError, type GitHubReader } from "./github"
 import { digestSchema, gitShaSchema, runIdSchema } from "./identity"
-import { actionsExecutionSchema, identitySchema, prOutcomeSchema, type PullRequestIdentity } from "./pr-contracts"
+import { localExecutionSchema, actionsExecutionSchema, identitySchema, prOutcomeSchema, type PullRequestIdentity } from "./pr-contracts"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import {
   admitHandoff, backupReceiptSchema, HANDOFF_MANIFEST_BYTE_LIMIT, HANDOFF_RESULT_BYTE_LIMIT, modelRecordSchema,
@@ -52,16 +54,23 @@ const reviewedResult = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 const rawResultFile = (outcome: Record<string, unknown> = { kind: "reviewed", result: reviewedResult() }) => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
   outcome,
-  backup: { kind: "captured", commentId: "9".repeat(20), bodyDigest: hex64("1"), updatedAt: instant },
+  backup: { kind: "absent" },
+  proposal: outcome.kind === "reviewed" ? buildStateProposal({ identity: identitySchema.parse(identity), execution: actionsExecutionSchema.parse(rawActionsExecution), inputReceipt: { kind: "absent" }, prior: null,
+    feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")), result: reviewedOutcome(outcome) }) : null,
   completedAt: instant,
 })
+function reviewedOutcome(outcome: unknown) {
+  const parsed = prOutcomeSchema.parse(outcome)
+  if (parsed.kind !== "reviewed") throw new Error("fixture requires a reviewed result")
+  return parsed.result
+}
 const rawManifest = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -72,12 +81,20 @@ const rawManifest = {
   config: { kind: "base-blob", path: "review.config.json", sourceSha: sha, sourceDigest: hex64("e"), effectiveDigest: hex64("f") },
   model: { providerId: "openai", modelId: "gpt-test" },
   result: { name: "review-result.json", bytes: 2_048, sha256: hex64("0") },
+  proposalDigest: hashJson(rawResultFile().proposal),
   artifactName: `ai-code-review-handoff-${runId}-1000000`,
   replayArtifactName: `ai-code-review-replay-${runId}-1000000`,
   completedAt: instant,
 }
-const parsedResult = (outcome?: Record<string, unknown>, overrides: Record<string, unknown> = {}) =>
-  reviewResultFileSchema.parse({ ...rawResultFile(outcome), ...overrides })
+const parsedResult = (outcome?: Record<string, unknown>, overrides: Record<string, unknown> = {}) => {
+  const raw = { ...rawResultFile(outcome), ...overrides }
+  const actual = prOutcomeSchema.parse(raw.outcome)
+  const ex = raw.execution.kind === "actions" ? actionsExecutionSchema.parse(raw.execution) : localExecutionSchema.parse(raw.execution)
+  raw.proposal = actual.kind === "reviewed" ? buildStateProposal({ identity: identitySchema.parse(raw.identity), execution: ex,
+    inputReceipt: backupReceiptSchema.parse(raw.backup).kind === "captured" ? commentReceiptSchema.parse(raw.backup) : { kind: "absent" },
+    prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")), result: actual.result }) : null
+  return reviewResultFileSchema.parse(raw)
+}
 const parsedManifest = (overrides: Record<string, unknown> = {}) =>
   runManifestFileSchema.parse({ ...rawManifest, ...overrides })
 const codes = (violations: ReturnType<typeof validateHandoffRecords>) => violations.map(({ code }) => code)
@@ -94,7 +111,7 @@ test("the canonical serialization round trips byte for byte", () => {
 
 test("a canonical multibyte result file serializes to pinned exact bytes", () => {
   const file = reviewResultFileSchema.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     identity,
     execution: rawActionsExecution,
     captured: null,
@@ -104,11 +121,12 @@ test("a canonical multibyte result file serializes to pinned exact bytes", () =>
       snapshot: null,
     },
     backup: { kind: "absent" },
+    proposal: null,
     completedAt: instant,
   })
   const bytes = serializeHandoffFile(file)
   expect(bytes).toBe(`{
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "identity": {
     "repositoryId": "123456789",
     "repository": "PulseInjector/java-review",
@@ -140,14 +158,15 @@ test("a canonical multibyte result file serializes to pinned exact bytes", () =>
   "backup": {
     "kind": "absent"
   },
+  "proposal": null,
   "completedAt": "2026-11-21T10:00:00.000Z"
 }
 `)
-  expect(Buffer.byteLength(bytes, "utf8")).toBe(892)
+  expect(Buffer.byteLength(bytes, "utf8")).toBe(912)
 })
 
 const maxIdentity = { repositoryId: "9".repeat(20), repository: `${"o".repeat(39)}/${"n".repeat(100)}`, pr: 2_147_483_647 }
-const maxExecution = { ...rawActionsExecution, triggeredAt: maxInstant, startedAt: maxInstant }
+const maxExecution = { ...rawActionsExecution, runUrl: `https://github.com/${maxIdentity.repository}/actions/runs/${runId}`, triggeredAt: maxInstant, startedAt: maxInstant }
 const maxCaptured = { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: maxInstant }
 
 test("a maximum reviewed result file stays inside the 512 KiB result cap with a real receipt", () => {
@@ -169,7 +188,10 @@ test("a maximum reviewed result file stays inside the 512 KiB result cap with a 
     identity: maxIdentity,
     execution: maxExecution,
     captured: maxCaptured,
-    backup: { kind: "captured", commentId: "9".repeat(20), bodyDigest: hex64("1"), updatedAt: maxInstant },
+    backup: { kind: "absent" },
+    proposal: buildStateProposal({ identity: identitySchema.parse(maxIdentity), execution: actionsExecutionSchema.parse(maxExecution),
+      inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")),
+      result: reviewedOutcome({ kind: "reviewed", result: reviewedResult({ issues }) }) }),
     completedAt: maxInstant,
   })
   const text = serializeHandoffFile(file)
@@ -182,12 +204,13 @@ test("a maximum reviewed result file stays inside the 512 KiB result cap with a 
     execution: maxExecution,
     captured: maxCaptured,
     result: { name: "review-result.json", bytes, sha256: createHash("sha256").update(text).digest("hex") },
+    proposalDigest: file.proposal === null ? null : hashJson(file.proposal),
     completedAt: maxInstant,
   })
   expect(validateHandoffRecords(file, manifest)).toEqual([])
 })
 
-test("a maximum multibyte reviewed result stays inside the 512 KiB result cap", () => {
+test("a maximum multibyte result plus its proposal can exceed the bounded package cap", () => {
   const maxReference = { side: "head", path: "p".repeat(1_024), startLine: 1, endLine: 1, excerpt: "あ".repeat(500) }
   const issues = Array.from({ length: 5 }, (_, index) => {
     const id = `C-${index}-${"i".repeat(60)}`
@@ -209,8 +232,7 @@ test("a maximum multibyte reviewed result stays inside the 512 KiB result cap", 
     completedAt: maxInstant,
   })
   const bytes = Buffer.byteLength(serializeHandoffFile(file), "utf8")
-  expect(bytes).toBeGreaterThan(400_000)
-  expect(bytes).toBeLessThanOrEqual(HANDOFF_RESULT_BYTE_LIMIT)
+  expect(bytes).toBeGreaterThan(HANDOFF_RESULT_BYTE_LIMIT)
 })
 
 test("a schema-valid result can serialize beyond the 512 KiB result cap", () => {
@@ -252,7 +274,7 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
 })
 
 test("the wire schemas reject unknown versions, extra fields, and oversized receipts", () => {
-  expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 2 })).toThrow()
+  expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 1 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), extra: true })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 0 })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, result: { ...rawManifest.result, bytes: HANDOFF_RESULT_BYTE_LIMIT + 1 } })).toThrow()
@@ -327,21 +349,21 @@ test("artifact names derive from the exact workflow run ID and attempt", () => {
 
 test("local manifests keep null artifact names", () => {
   const localResult = parsedResult({ kind: "reviewed", result: reviewedResult({ runId: rawLocalExecution.reviewRunId }) }, { execution: rawLocalExecution })
-  const localManifest = parsedManifest({ execution: rawLocalExecution, artifactName: null, replayArtifactName: null })
+  const localManifest = parsedManifest({ proposalDigest: hashJson(localResult.proposal), execution: rawLocalExecution, artifactName: null, replayArtifactName: null })
   expect(validateHandoffRecords(localResult, localManifest)).toEqual([])
   expect(codes(validateHandoffRecords(localResult, parsedManifest({ execution: rawLocalExecution })))).toContain("artifact-invalid")
 })
 
 test("a local manifest may carry a null model record", () => {
   const localResult = parsedResult({ kind: "reviewed", result: reviewedResult({ runId: rawLocalExecution.reviewRunId }) }, { execution: rawLocalExecution })
-  const localManifest = parsedManifest({ execution: rawLocalExecution, artifactName: null, replayArtifactName: null, model: null })
+  const localManifest = parsedManifest({ proposalDigest: hashJson(localResult.proposal), execution: rawLocalExecution, artifactName: null, replayArtifactName: null, model: null })
   expect(validateHandoffRecords(localResult, localManifest)).toEqual([])
 })
 
 test("a skipped run may capture base and head without a merge base", () => {
   const withoutMergeBase = { ...rawManifest.captured, mergeBaseSha: null }
   const skipped = parsedResult({ kind: "skipped", reason: "draft", snapshot: null }, { captured: withoutMergeBase })
-  expect(validateHandoffRecords(skipped, parsedManifest({ captured: withoutMergeBase }))).toEqual([])
+  expect(validateHandoffRecords(skipped, parsedManifest({ proposalDigest: null, captured: withoutMergeBase }))).toEqual([])
 })
 
 test("an early failure may have no capture", () => {
@@ -350,7 +372,7 @@ test("an early failure may have no capture", () => {
     failure: { code: "github-not-found", stage: "capture", message: "the pull request is gone" },
     snapshot: null,
   }, { captured: null })
-  expect(validateHandoffRecords(early, parsedManifest({ captured: null }))).toEqual([])
+  expect(validateHandoffRecords(early, parsedManifest({ proposalDigest: null, captured: null }))).toEqual([])
 })
 
 test("a failed outcome never invents a merge base its capture does not hold", () => {
@@ -397,6 +419,7 @@ async function validHandoffInput(overrides: Partial<PrHandoffInput> = {}): Promi
     outcome,
     backup: backupReceiptSchema.parse({ kind: "absent" }),
     backupBody: null,
+    stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) },
     configSource: { kind: "base-blob", path: "review.config.json", sha: fixedSha, digest: sourceDigest },
     model: { providerId: "openai", modelId: "gpt-test" },
     artifactName: `ai-code-review-handoff-${runId}-1000000`,
@@ -643,7 +666,7 @@ test("the replay export applies its allowlist and records exact bytes omitted by
     expect(omissions.omittedTraceBytes).toBe(expectedOmittedBytes)
     expect(await readFile(join(written.replayExportDirectory, "result.json"), "utf8")).toBe("{\"status\":\"complete\"}\n")
     await expect(readFile(join(written.replayExportDirectory, "sessions.json"))).rejects.toThrow()
-    await expect(readFile(join(written.replayExportDirectory, "requests.json"))).rejects.toThrow()
+    expect(await readFile(join(written.replayExportDirectory, "requests.json"), "utf8")).toBe("must not be exported\n")
     await expect(readFile(join(written.replayExportDirectory, "runtime", "worker.json"))).rejects.toThrow()
     const sourceOmissions = JSON.parse(await readFile(join(replay, "artifact-omissions.json"), "utf8"))
     expect(sourceOmissions.omittedTraceBytes).toBe(expectedOmittedBytes)

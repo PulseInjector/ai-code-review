@@ -430,7 +430,7 @@ test("a missing captured object fails preparation as snapshot-fetch and invents 
   expect(outcome.handoffDirectory).toBe(join(out, "handoff"))
 })
 
-test("a previous owned comment backs up bounded bytes and a read failure degrades to unavailable", async () => {
+test("invalid or unavailable prior state stops analysis while preserving bounded backup bytes", async () => {
   const execution = await localExecution()
   const body = `${marker}\nPrevious report text.`
   const present = apiFetch({
@@ -446,7 +446,7 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(presentOutcome.outcome.kind).toBe("reviewed")
+  expect(presentOutcome.outcome.kind).toBe("failed")
   const presentHandoff = await readHandoff(join(root, "backup-present"))
   expect(JSON.parse(JSON.stringify(presentHandoff.result.backup))).toEqual({
     kind: "captured",
@@ -480,7 +480,7 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(truncatedOutcome.outcome.kind).toBe("reviewed")
+  expect(truncatedOutcome.outcome.kind).toBe("failed")
   const truncatedBody = (JSON.parse(await readFile(join(root, "backup-truncated", "replay", "previous-comment.json"), "utf8")) as { body: string }).body
   expect(Buffer.byteLength(truncatedBody, "utf8")).toBeLessThanOrEqual(60_000)
   // The character straddling the cap is dropped whole, so the cut stays clean.
@@ -513,7 +513,7 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(crossOriginOutcome.outcome.kind).toBe("reviewed")
+  expect(crossOriginOutcome.outcome.kind).toBe("failed")
   expect((await readHandoff(join(root, "backup-cross-origin"))).result.backup).toEqual({ kind: "unavailable", code: "comment-list-limit" })
 
   const unavailable = apiFetch({
@@ -529,9 +529,9 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(unavailableOutcome.outcome.kind).toBe("reviewed")
+  expect(unavailableOutcome.outcome.kind).toBe("failed")
   expect((await readHandoff(join(root, "backup-unavailable"))).result.backup).toEqual({ kind: "unavailable", code: "github-unavailable" })
-  expect(unavailableOutcome.exitCode).toBe(0)
+  expect(unavailableOutcome.exitCode).toBe(1)
   expect(unavailable.requests.filter((url) => url === COMMENTS_URL)).toHaveLength(3)
 })
 

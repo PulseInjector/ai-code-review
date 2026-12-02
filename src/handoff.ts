@@ -1,3 +1,5 @@
+import { buildStateProposal, stateProposalSchema, stateCoreSchema, commentReceiptSchema, type StateProposal } from "./state"
+import { canonicalJson, hashJson } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { constants, renameSync } from "node:fs"
 import { open, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
@@ -63,12 +65,13 @@ export const capturedSnapshotSchema = z.strictObject({
 })
 
 export const reviewResultFileSchema = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(2),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
   outcome: prOutcomeSchema,
   backup: backupReceiptSchema,
+  proposal: stateProposalSchema.nullable(),
   completedAt: instantSchema,
 })
 
@@ -79,7 +82,7 @@ export const resultReceiptSchema = z.strictObject({
 })
 
 export const runManifestFileSchema = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(2),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -87,6 +90,7 @@ export const runManifestFileSchema = z.strictObject({
   config: configRecordSchema.nullable(),
   model: modelRecordSchema.nullable(),
   result: resultReceiptSchema,
+  proposalDigest: digestSchema.nullable(),
   artifactName: z.string().regex(/^ai-code-review-handoff-[1-9][0-9]{0,19}-[1-9][0-9]{0,6}$/).nullable(),
   replayArtifactName: z.string().regex(/^ai-code-review-replay-[1-9][0-9]{0,19}-[1-9][0-9]{0,6}$/).nullable(),
   completedAt: instantSchema,
@@ -103,6 +107,7 @@ export type PrHandoffInput = {
   outcome: PrOutcome
   backup: z.infer<typeof backupReceiptSchema>
   backupBody: string | null
+  stateInput: { receipt: z.infer<typeof commentReceiptSchema>; prior: z.infer<typeof stateCoreSchema> | null; feedbackDigest: Sha256 } | null
   configSource: FixedRepository["configSource"] | null
   model: { providerId: string; modelId: string } | null
   artifactName: string | null
@@ -125,6 +130,8 @@ export type AdmittedRun = {
   captured: { baseSha: GitSha; headSha: GitSha; mergeBaseSha: GitSha | null } | null
   outcome: PrOutcome
   resultDigest: Sha256
+  artifactDigest: Sha256
+  proposal: StateProposal | null
   completedAt: string
 }
 export type Admission =
@@ -177,6 +184,19 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
   if (!sameRecord(result.identity, manifest.identity)) fail("identity-mismatch", "result and manifest identities differ")
   if (!sameRecord(result.execution, manifest.execution)) fail("attempt-mismatch", "result and manifest executions differ")
   if (!sameRecord(result.captured, manifest.captured)) fail("artifact-invalid", "result and manifest captures differ")
+  if (manifest.proposalDigest !== (result.proposal === null ? null : hashJson(result.proposal))) fail("artifact-invalid", "proposal digest differs from the manifest")
+  if (result.outcome.kind === "reviewed") {
+    const proposal = result.proposal
+    if (proposal === null) fail("artifact-invalid", "a reviewed handoff requires its immutable state proposal")
+    else {
+      if (canonicalJson(proposal.identity) !== canonicalJson(result.identity) || canonicalJson(proposal.execution) !== canonicalJson(result.execution)) fail("identity-mismatch", "proposal identity and execution differ")
+      if (result.backup.kind === "unavailable" || canonicalJson(proposal.inputReceipt) !== canonicalJson(result.backup)) fail("artifact-invalid", "proposal receipt differs from the captured comment")
+      const reduced = buildStateProposal({ identity: result.identity, execution: result.execution,
+        inputReceipt: proposal.inputReceipt, prior: proposal.prior, feedbackDigest: proposal.feedbackDigest,
+        reviewFingerprint: proposal.reviewFingerprint, result: result.outcome.result })
+      if (canonicalJson(reduced) !== canonicalJson(proposal)) fail("artifact-invalid", "the proposal does not equal the publisher reduction")
+    }
+  } else if (result.proposal !== null) fail("artifact-invalid", "failed and skipped analysis cannot apply state proposals")
   if (result.completedAt !== manifest.completedAt) fail("artifact-invalid", "result and manifest completion times differ")
   if (manifest.execution.kind === "local") {
     if (manifest.artifactName !== null) fail("artifact-invalid", "a local manifest must have a null artifact name")
@@ -236,7 +256,7 @@ const REPLAY_MANIFEST_RESERVE = 4 * 1024
 const REPLAY_FILES = [
   "result.json", "manifest.json", "report.md", "input.json", "candidates.json", "verifications.json",
   "sessions.json", "tool-trace.json", "timing.json", "usage.json", "cleanup.json", "configuration.json",
-  "prompts.json", "versions.json", "previous-comment.json",
+  "prompts.json", "versions.json", "previous-comment.json", "state-proposal.json", "requests.json", "coverage.json",
 ] as const
 const OMITTIONS_FILE = "artifact-omissions.json"
 
@@ -252,14 +272,16 @@ function publishFailure(code: Failure["code"], message: string): Failure {
 
 function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultFile {
   if (input.identity === null) throw new Error("a handoff needs a captured repository identity")
+  const stateInput = input.stateInput
+  if (outcome.kind === "reviewed" && stateInput === null) throw new Error("a reviewed handoff requires available captured state")
+  const proposal = outcome.kind === "reviewed" && stateInput !== null ? buildStateProposal({
+    identity: input.identity, execution: input.execution, ...stateInput,
+    inputReceipt: stateInput.receipt,
+    reviewFingerprint: hashJson({ versions: outcome.result.versions, model: input.model }), result: outcome.result,
+  }) : null
   return reviewResultFileSchema.parse({
-    schemaVersion: 1,
-    identity: input.identity,
-    execution: input.execution,
-    captured: input.captured,
-    outcome,
-    backup: input.backup,
-    completedAt: input.completedAt,
+    schemaVersion: 2, identity: input.identity, execution: input.execution, captured: input.captured,
+    outcome, backup: input.backup, proposal, completedAt: input.completedAt,
   })
 }
 
@@ -429,7 +451,7 @@ async function exportReplay(input: PrHandoffInput, out: string, assertActive: ()
   const replayDirectory = resolve(input.replayDirectory ?? join(out, "replay"))
   if (input.replayDirectory === null) {
     assertActive()
-    await mkdir(replayDirectory, { mode: 0o700 })
+    await mkdir(replayDirectory, { recursive: true, mode: 0o700 })
   }
   const replayInfo = await lstat(replayDirectory)
   if (!replayInfo.isDirectory() || replayInfo.isSymbolicLink()) throw new Error("the replay path is not a regular directory")
@@ -505,6 +527,12 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       omittedTraceBytes: 0,
     }
   }
+  if (input.outcome.kind === "reviewed") {
+    const proposal = resultFileFor(input, input.outcome).proposal
+    const directory = input.replayDirectory ?? join(input.out, "replay")
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    await writeFile(join(directory, "state-proposal.json"), `${JSON.stringify(proposal, null, 2)}\n`, { mode: 0o600 })
+  }
   let replay: ReplayExportResult = { directory: null, incomplete: true, omittedBytes: 0 }
   try {
     replay = await exportReplay(input, input.out, assertActive)
@@ -537,7 +565,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       const programHash = await hashProductSources()
       assertActive()
       const manifest = runManifestFileSchema.parse({
-        schemaVersion: 1,
+        schemaVersion: 2,
         identity: input.identity,
         execution: input.execution,
         captured: input.captured,
@@ -552,6 +580,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
         config: configRecordFor(input, outcome),
         model: input.model,
         result: { name: HANDOFF_RESULT_FILE_NAME, bytes: resultBytes.byteLength, sha256: sha256(resultBytes) },
+        proposalDigest: resultFile.proposal === null ? null : hashJson(resultFile.proposal),
         artifactName: input.execution.kind === "actions" ? `ai-code-review-handoff-${input.execution.workflowRunId}-${input.execution.attempt}` : null,
         replayArtifactName: input.execution.kind === "actions" ? `ai-code-review-replay-${input.execution.workflowRunId}-${input.execution.attempt}` : null,
         completedAt: input.completedAt,
@@ -867,7 +896,9 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
     execution: actionsExecution.data,
     captured,
     outcome: result.outcome,
-    resultDigest,
+    resultDigest: result.proposal?.resultDigest ?? resultDigest,
+    artifactDigest: resultDigest,
+    proposal: result.proposal,
     completedAt: result.completedAt,
   }
   try {

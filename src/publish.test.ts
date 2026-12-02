@@ -1,17 +1,19 @@
+import { buildStateProposal, coreOf } from "./state"
+import { hashJson, hashText } from "./canonical-json"
 import { afterEach, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createBudget, systemClock } from "./budget"
-import { canonicalJson, commentStateSchema, markerLine, parseStateBlock, renderCommentBody, runUrl, scanProductComments, type CommentState } from "./comment"
+import { canonicalJson, commentStateSchema, compareExecutions, markerLine, parseStateBlock, renderCommentBody, runUrl, scanProductComments, type CommentState } from "./comment"
 import { dispatchCommand, parseCommand } from "./cli"
 import { createGitHubPublisher, GitHubError, type FetchLike, type CommentObservation, type GitHubPublisher, type ProductComment, type PullRequestCapture, type WorkflowObservation } from "./github"
 import { writePrHandoff, type AdmittedRun, type Admission, type ExpectedPublication } from "./handoff"
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha } from "./identity"
 import { actionsExecutionSchema, identitySchema, prOutcomeSchema, type ActionsExecution, type PrOutcome } from "./pr-contracts"
 import { hashProductSources, hashPromptTemplates, readProductIdentity } from "./product-identity"
-import { decidePublish, publishReview, type PublishDependencies } from "./publish"
+import { decidePublish as decidePublication, publishReview, type PublishDependencies } from "./publish"
 
 const time = "2026-11-21T10:00:00Z"
 const identity = identitySchema.parse({ repositoryId: "123", repository: "owner/repo", pr: 17 })
@@ -22,7 +24,7 @@ const nextHead = gitShaSchema.parse("e".repeat(40))
 const productCommit = gitShaSchema.parse("f".repeat(40))
 const digest = digestSchema.parse("d".repeat(64))
 const snapshot = { baseSha: base, headSha: head, mergeBaseSha: mergeBase }
-const absent: CommentObservation = { kind: "absent", duplicateIds: [], humanMarkerIds: [] }
+const absent: CommentObservation = { kind: "absent", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] }
 function execution(id = "1234", attempt = 1, triggeredAt = time): ActionsExecution {
   return actionsExecutionSchema.parse({ kind: "actions", workflowRunId: id, attempt, reviewRunId: `gh-${id}-${attempt}`, trigger: { kind: "manual" },
     triggeredAt, startedAt: triggeredAt, runUrl: `https://github.com/owner/repo/actions/runs/${id}` })
@@ -34,13 +36,25 @@ function reviewed(ex: ActionsExecution = execution(), status: "complete" | "part
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 25 } })
 }
 function runFor(ex = execution(), outcome = reviewed(ex)): AdmittedRun {
-  return { identity, execution: ex, captured: { baseSha: base, headSha: head, mergeBaseSha: mergeBase }, outcome, resultDigest: digest, completedAt: ex.startedAt }
+  return { identity, execution: ex, captured: { baseSha: base, headSha: head, mergeBaseSha: mergeBase }, outcome, proposal: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex,
+    inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: outcome.result }) : null,
+    resultDigest: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex, inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: outcome.result }).resultDigest : digest, artifactDigest: digest, completedAt: ex.startedAt }
 }
 function capture(overrides: Partial<PullRequestCapture> = {}): PullRequestCapture {
   return { identity, baseSha: base, headSha: head, observedAt: time, eligibility: { kind: "review" }, ...overrides }
 }
 function pureInput(run = runFor()): { expected: ExpectedPublication; admitted: Admission; current: PullRequestCapture; previous: CommentObservation } {
   return { expected: { identity, execution: run.execution, reviewJobResult: "success", productCommit, programHash: digest }, admitted: { kind: "valid", run }, current: capture(), previous: absent }
+}
+function decidePublish(input: Parameters<typeof decidePublication>[0]) {
+  const run = input.admitted.kind === "valid" ? input.admitted.run : null
+  if (run?.outcome.kind === "reviewed" && input.previous.kind === "valid" &&
+    compareExecutions(input.previous.state.lastAttempt.execution, run.execution) < 0) {
+    run.proposal = buildStateProposal({ identity, execution: run.execution,
+      inputReceipt: { kind: "captured", commentId: input.previous.canonical.id, updatedAt: input.previous.canonical.updatedAt, bodyDigest: hashText(input.previous.canonical.body) },
+      prior: coreOf(input.previous.state), feedbackDigest: input.previous.feedbackDigest, reviewFingerprint: digest, result: run.outcome.result })
+  }
+  return decidePublication(input)
 }
 function stateFor(run = runFor()): CommentState {
   const decision = decidePublish(pureInput(run))
@@ -51,7 +65,7 @@ function comment(state: CommentState, id = "501"): ProductComment {
   return { id: commentIdSchema.parse(id), authorId: "41898282", authorLogin: "github-actions[bot]", body: renderCommentBody(state), createdAt: time, updatedAt: time }
 }
 function observation(state: CommentState, id = "501", duplicateIds: string[] = []): Extract<CommentObservation, { kind: "valid" }> {
-  return { kind: "valid", canonical: comment(state, id), state, duplicateIds, humanMarkerIds: [] }
+  return { kind: "valid", canonical: comment(state, id), state, duplicateIds, feedbackDigest: hashJson([]), humanMarkerIds: [] }
 }
 
 test("review and publication entry times may differ without changing workflow provenance", () => {
@@ -62,7 +76,7 @@ test("review and publication entry times may differ without changing workflow pr
 
 test("rejected packages and wrong identity take precedence over damaged comment state", () => {
   const input = pureInput()
-  input.previous = { kind: "invalid", canonical: comment(stateFor()), reason: "damaged", duplicateIds: [], humanMarkerIds: [] }
+  input.previous = { kind: "invalid", canonical: comment(stateFor()), reason: "damaged", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] }
   input.admitted = { kind: "rejected", failure: { code: "artifact-invalid", stage: "publish", message: "corrupt" } }
   expect(decidePublish(input)).toMatchObject({ kind: "reject", failure: { code: "artifact-invalid" } })
   input.current.identity = identitySchema.parse({ ...identity, pr: 18 })
@@ -72,7 +86,7 @@ test("rejected packages and wrong identity take precedence over damaged comment 
 test("invalid canonical state blocks writes before stale or older decisions", () => {
   const input = pureInput()
   input.current.headSha = nextHead
-  input.previous = { kind: "invalid", canonical: comment(stateFor()), reason: "damaged", duplicateIds: [], humanMarkerIds: [] }
+  input.previous = { kind: "invalid", canonical: comment(stateFor()), reason: "damaged", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] }
   expect(decidePublish(input)).toMatchObject({ kind: "reject", failure: { code: "comment-state-invalid" } })
 })
 
@@ -97,12 +111,12 @@ test("cross-run publication order uses trigger time and BigInt ID for ties", () 
   expect(decidePublish(newerTime).kind).toBe("write")
 })
 
-test("equal publication and digest shortcut precedes stale checks and conflicting bytes reject", () => {
+test("an exact report replay remains eligible for its checkpoint and conflicting digests reject", () => {
   const input = pureInput()
   input.previous = observation(stateFor())
-  input.current.headSha = nextHead
-  expect(decidePublish(input)).toMatchObject({ kind: "retain", reason: "already-published" })
-  if (input.admitted.kind === "valid") input.admitted.run.resultDigest = digestSchema.parse("e".repeat(64))
+  input.current.headSha = head
+  expect(decidePublish(input).kind).toBe("write")
+  if (input.admitted.kind === "valid") input.admitted.run.artifactDigest = digestSchema.parse("e".repeat(64))
   expect(decidePublish(input)).toMatchObject({ kind: "reject", failure: { code: "artifact-invalid" } })
 })
 
@@ -131,7 +145,7 @@ test.each(["draft", "closed", "fork", "no-changes"] as const)("a matching %s ski
   expect(decision.kind).toBe("write")
   if (decision.kind !== "write") return
   expect(decision.state.lastReport).toEqual(older.lastReport)
-  expect(decision.state.lastPublishedRun).toMatchObject({ status: "skipped", skipReason: reason, freshness: { kind: "not-reviewed" } })
+  expect(decision.state.lastAttempt).toMatchObject({ status: "skipped", skipReason: reason, freshness: { kind: "not-reviewed" } })
   expect(decision.body).toContain("Last usable report")
   input.current.eligibility = reason === "draft" ? { kind: "review" } : { kind: "skip", reason: "draft" }
   expect(decidePublish(input)).toMatchObject({ kind: "retain", reason: "stale-before-write" })
@@ -148,7 +162,7 @@ test("complete and partial replace the last report while failure preserves it", 
     if (decision.kind === "write") {
       expect(String(decision.state.lastReport?.execution.workflowRunId)).toBe("1235")
       expect(decision.state.lastReport?.status).toBe(status)
-      expect(decision.state.lastPublishedRun.status).toBe(status)
+      expect(decision.state.lastAttempt.status).toBe(status)
     }
   }
   const input = pureInput(runFor(execution("1235"), { kind: "failed", snapshot, failure: { code: "model-auth", stage: "initialization", message: "rejected" } }))
@@ -166,7 +180,7 @@ test.each(["success", "failure", "cancelled", "skipped"] as const)("a missing ar
   const decision = decidePublish(input)
   expect(decision.kind).toBe("write-failure-note")
   if (decision.kind !== "write-failure-note") return
-  expect(decision.state.lastPublishedRun).toMatchObject({ status: "failed", snapshot: null, resultDigest: null, freshness: { kind: "not-reviewed" } })
+  expect(decision.state.lastAttempt).toMatchObject({ status: "failed", snapshot: null, resultDigest: null, freshness: { kind: "not-reviewed" } })
   expect(decision.state.lastReport).toEqual(input.previous.state.lastReport)
   expect(decision.body).toContain(`No validated review artifact exists&#46; Review job outcome&#58; ${job}&#46;`)
 })
@@ -210,14 +224,14 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   let packageDirectory = join(directory, "missing")
   if (outcomeKind !== "missing") {
     const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
-      backup: { kind: "absent" }, backupBody: null, configSource: { kind: "product-default", digest }, model: { providerId: "fake", modelId: "fake" },
+      backup: { kind: "absent" }, backupBody: null, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest }, model: { providerId: "fake", modelId: "fake" },
       artifactName: null, replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
     if (written.handoffDirectory === null) throw new Error(`handoff fixture failed: ${canonicalJson(written)}`)
     packageDirectory = written.handoffDirectory
   }
   const initialWorkflow: WorkflowObservation = { repositoryId: identity.repositoryId, runId: ex.workflowRunId, currentAttempt: ex.attempt, createdAt: time, attemptStartedAt: time, status: "in_progress", event: "workflow_dispatch" }
   const control = {
-    comments: [] as ProductComment[], captures: [capture()] as PullRequestCapture[], captureCalls: 0, listCalls: 0, workflowCalls: 0,
+    feedbackDigest: hashJson([]), comments: [] as ProductComment[], captures: [capture()] as PullRequestCapture[], captureCalls: 0, listCalls: 0, workflowCalls: 0,
     writes: [] as WriteInput[], workflow: initialWorkflow, missing: outcomeKind === "missing", listHidden: 0,
     onList: null as null | (() => void), onCapture: null as null | ((call: number) => void),
     onWrite: null as null | ((input: WriteInput, persist: () => ProductComment) => Promise<WriteResponse>),
@@ -238,11 +252,11 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
       control.onList?.()
       if (control.listHidden-- > 0) return absent
       const scanned = scanProductComments(control.comments.map((entry) => ({ ...entry, authorType: "Bot" })), identity)
-      if (scanned.canonical === null) return absent
+      if (scanned.canonical === null) return { ...absent, feedbackDigest: control.feedbackDigest }
       const canonical = scanned.canonical
       const duplicateIds = scanned.duplicates.map(({ id }) => id)
-      try { return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds } }
-      catch { return { kind: "invalid", canonical, reason: "damaged", duplicateIds, humanMarkerIds: scanned.humanMarkerIds } }
+      try { return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, feedbackDigest: control.feedbackDigest, humanMarkerIds: scanned.humanMarkerIds } }
+      catch { return { kind: "invalid", canonical, reason: "damaged", duplicateIds, feedbackDigest: control.feedbackDigest, humanMarkerIds: scanned.humanMarkerIds } }
     },
     async writeComment(input) {
       control.writes.push(input)
@@ -256,7 +270,25 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   }
   const deps: PublishDependencies = { github, execution: { ...ex, startedAt: "2026-11-21T10:01:00Z" }, productCommit, programHash, progress: () => {}, budget: createBudget(systemClock, 120_000) }
   const command = { kind: "publish", repository: identity.repository, pr: identity.pr, packageDirectory, reviewJobResult: "success" } satisfies Parameters<typeof publishReview>[0]
+  const originalPackageBytes = outcomeKind === "missing" ? null : await readFile(join(packageDirectory, "review-result.json"), "utf8")
+  let reviewCaptured = false
   const publish = async () => {
+    if (!reviewCaptured && originalPackageBytes !== null && await readFile(join(packageDirectory, "review-result.json"), "utf8") === originalPackageBytes) {
+      reviewCaptured = true
+      const scanned = scanProductComments(control.comments.map((entry) => ({ ...entry, authorType: "Bot" })), identity)
+      const priorComment = scanned.canonical
+      let prior = null
+      try { prior = priorComment === null ? null : coreOf(parseStateBlock(priorComment.body, identity)) } catch {}
+      const receipt = priorComment === null || prior === null ? { kind: "absent" as const } : {
+        kind: "captured" as const, commentId: priorComment.id, updatedAt: priorComment.updatedAt, bodyDigest: hashText(priorComment.body),
+      }
+      for (const child of ["handoff", "replay", "replay-export"]) await rm(join(directory, child), { recursive: true, force: true })
+      const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
+        backup: receipt, backupBody: priorComment?.body ?? null, stateInput: { receipt, prior, feedbackDigest: control.feedbackDigest },
+        configSource: { kind: "product-default", digest }, model: { providerId: "fake", modelId: "fake" }, artifactName: null,
+        replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
+      if (written.handoffDirectory === null) throw new Error("fixture could not freeze review state")
+    }
     const result = await publishReview(command, deps)
     temporaryPaths.push(result.evidenceDirectory)
     return result
@@ -269,16 +301,22 @@ test("publication creates one canonical comment and an identical rerun performs 
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "published", commentId: "501", freshness: { kind: "current" } })
   expect(result.exitCode).toBe(0)
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null])
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501"])
   const again = await f.publish()
   expect(again.publication).toEqual({ kind: "retained", reason: "already-published" })
-  expect(f.control.writes).toHaveLength(1)
+  expect(f.control.writes).toHaveLength(2)
   expect(f.control.comments).toHaveLength(1)
   const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
   expect(evidence.observedCommentId).toBe("501")
   expect(evidence.intendedBodyDigest).toBe(createHash("sha256").update(f.control.comments[0]!.body).digest("hex"))
   expect(evidence.precheck.headSha).toBe(head)
   expect(evidence.postcheck.headSha).toBe(head)
+  expect(evidence.reportConfirmed).toBe(true)
+  expect(evidence.checkpointConfirmed).toBe(true)
+  expect(evidence.reportReceipt.reportBodyDigest).toBe(hashText(f.control.writes[0]!.body))
+  expect(evidence.checkpointReceipt.bodyDigest).toBe(hashText(f.control.writes[1]!.body))
+  expect(parseStateBlock(f.control.writes[0]!.body).lastCompleteSnapshot).toBeNull()
+  expect(parseStateBlock(f.control.writes[1]!.body).lastCompleteSnapshot?.reportBodyDigest).toBe(hashText(f.control.writes[0]!.body))
 })
 
 test("a committed POST with a lost response retains the original comment ID", async () => {
@@ -287,13 +325,13 @@ test("a committed POST with a lost response retains the original comment ID", as
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "published", commentId: "501" })
   expect(f.control.comments).toHaveLength(1)
-  expect(f.control.writes).toHaveLength(1)
+  expect(f.control.writes).toHaveLength(2)
   const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
   expect(evidence.uncertainCreateFound).toBe(true)
-  expect(evidence.relistAttempts).toBe(1)
+  expect(evidence.relistAttempts).toBe(2)
   const again = await f.publish()
   expect(again.publication).toEqual({ kind: "retained", reason: "already-published" })
-  expect(f.control.writes).toHaveLength(1)
+  expect(f.control.writes).toHaveLength(2)
 })
 
 test("an uncertain POST is never repeated after three complete absence reads", async () => {
@@ -303,23 +341,23 @@ test("an uncertain POST is never repeated after three complete absence reads", a
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" }, commentId: null })
   expect(result.exitCode).toBe(1)
   expect(f.control.writes).toHaveLength(1)
-  expect(f.control.listCalls).toBe(4)
+  expect(f.control.listCalls).toBe(5)
   expect(f.control.comments).toHaveLength(0)
 }, 10_000)
 
 test("delayed list visibility adopts the original POST on the second read", async () => {
   const f = await fixture()
-  f.control.onWrite = async (_input, persist) => { persist(); f.control.listHidden = 1; return unknownWrite }
+  f.control.onWrite = async (_input, persist) => { const saved = persist(); if (f.control.writes.length === 1) { f.control.listHidden = 1; return unknownWrite }; return { kind: "confirmed", comment: saved } }
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "published", commentId: "501" })
-  expect(f.control.writes).toHaveLength(1)
-  expect(f.control.listCalls).toBe(3)
+  expect(f.control.writes).toHaveLength(2)
+  expect(f.control.listCalls).toBe(5)
 })
 
 test("a failed reconciliation read never permits another POST", async () => {
   const f = await fixture()
   f.control.onWrite = async (_input, persist) => { persist(); return unknownWrite }
-  f.control.onList = () => { if (f.control.listCalls === 2) throw new GitHubError("listing unavailable", "github-unavailable") }
+  f.control.onList = () => { if (f.control.listCalls === 3) throw new GitHubError("listing unavailable", "github-unavailable") }
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "github-unavailable" } })
   expect(f.control.writes).toHaveLength(1)
@@ -334,7 +372,7 @@ test("an H2 post-write race annotates the H1 report in the original comment", as
   expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501"])
   const state = parseStateBlock(f.control.comments[0]!.body)
   expect(state.lastReport?.snapshot.headSha).toBe(head)
-  expect(state.lastPublishedRun).toMatchObject({ snapshot: { headSha: head }, freshness: { kind: "stale", observedHead: nextHead } })
+  expect(state.lastAttempt).toMatchObject({ snapshot: { headSha: head }, freshness: { kind: "stale", observedHead: nextHead } })
   expect(f.control.comments[0]!.body).toContain(`Observed head: ${nextHead}`)
   expect(f.control.comments[0]!.body).toContain(`Covered head: ${head}`)
 })
@@ -365,18 +403,15 @@ test("a stale pre-write capture leaves the existing body byte-identical", async 
   expect(f.control.comments[0]!.body).toBe(old.body)
 })
 
-test("uncertain annotation recovery checks exact body rather than only run and result digest", async () => {
+test("an uncertain uncommitted annotation fails without another mutation", async () => {
   const f = await fixture()
   f.control.captures = [capture(), capture(), capture({ headSha: nextHead })]
-  f.control.onWrite = async (_input, persist) => {
-    if (f.control.writes.length === 2) return unknownWrite
-    return { kind: "confirmed", comment: persist() }
-  }
+  f.control.onWrite = async (_input, persist) => f.control.writes.length === 2 ? unknownWrite : { kind: "confirmed", comment: persist() }
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "published", freshness: { kind: "stale" } })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501", "501"])
-  expect(f.control.writes[2]!.body).toBe(f.control.writes[1]!.body)
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness).toMatchObject({ kind: "stale" })
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501"])
+  expect(parseStateBlock(f.control.comments[0]!.body).lastCompleteSnapshot).toBeNull()
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness.kind).toBe("current")
 })
 
 test("a committed annotation with a lost response needs no repeat PATCH", async () => {
@@ -394,9 +429,9 @@ test("a newer publication stops an old stale annotation", async () => {
   const f = await fixture()
   f.control.captures = [capture(), capture(), capture({ headSha: nextHead })]
   const newer = comment(stateFor(runFor(execution("1235"))))
-  f.control.onList = () => { if (f.control.listCalls === 2) f.control.comments = [newer] }
+  f.control.onList = () => { if (f.control.listCalls === 3) f.control.comments = [newer] }
   const result = await f.publish()
-  expect(result.publication).toEqual({ kind: "retained", reason: "older-publication" })
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
   expect(f.control.writes).toHaveLength(1)
   expect(f.control.comments[0]!.body).toBe(newer.body)
 })
@@ -408,7 +443,7 @@ test("an unavailable postcheck writes an unconfirmed warning and fails the publi
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "postcheck-unavailable" }, commentId: "501" })
   expect(result.exitCode).toBe(1)
   expect(f.control.writes).toHaveLength(2)
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness).toEqual({ kind: "unconfirmed", reason: "postcheck-unavailable" })
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness).toEqual({ kind: "unconfirmed", reason: "postcheck-unavailable" })
 })
 
 test("an unavailable warning write keeps the confirmed ID and failure evidence", async () => {
@@ -421,7 +456,7 @@ test("an unavailable warning write keeps the confirmed ID and failure evidence",
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "postcheck-unavailable" }, commentId: "501" })
   expect(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8")).toContain("postcheck-unavailable")
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness).toEqual({ kind: "current" })
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness).toEqual({ kind: "current" })
 })
 
 test("a committed PATCH with a lost response keeps the known target ID", async () => {
@@ -429,60 +464,52 @@ test("a committed PATCH with a lost response keeps the known target ID", async (
   f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
   f.control.onWrite = async (_input, persist) => { persist(); return unknownWrite }
   expect((await f.publish()).publication).toMatchObject({ kind: "published", commentId: "501" })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["501"])
-})
-
-test("an absent read after a committed unknown PATCH never authorizes a new comment", async () => {
-  const f = await fixture()
-  f.control.comments = [comment(stateFor(runFor(execution("1233"))), "9")]
-  f.control.onWrite = async (_input, persist) => {
-    persist()
-    f.control.listHidden = 1
-    return unknownWrite
-  }
-  const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" }, commentId: "9" })
-  expect(result.exitCode).toBe(1)
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["9"])
-  expect(f.control.comments.map(({ id }) => String(id))).toEqual(["9"])
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.execution.workflowRunId).toBe(execution().workflowRunId)
-  f.control.onWrite = null
-  expect((await f.publish()).publication).toEqual({ kind: "retained", reason: "already-published" })
-  expect(f.control.writes).toHaveLength(1)
-})
-
-test("an uncommitted unknown PATCH is repeated only after reading the older canonical state", async () => {
-  const f = await fixture()
-  f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
-  let listedAfterWrite = false
-  f.control.onList = () => { if (f.control.writes.length > 0) listedAfterWrite = true }
-  f.control.onWrite = async (_input, persist) => {
-    if (f.control.writes.length === 1) return unknownWrite
-    expect(listedAfterWrite).toBe(true)
-    return { kind: "confirmed", comment: persist() }
-  }
-  expect((await f.publish()).publication).toMatchObject({ kind: "published", commentId: "501" })
   expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["501", "501"])
 })
 
-test("a 404 PATCH takes a fresh list and creates once after canonical deletion", async () => {
+test("temporary absence after an uncertain PATCH never authorizes another create", async () => {
   const f = await fixture()
-  f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
+  f.control.comments = [comment(stateFor(runFor(execution("1233"))), "9")]
   f.control.onWrite = async (_input, persist) => {
-    if (f.control.writes.length === 1) { f.control.comments = []; throw new GitHubError("deleted", "github-not-found", 404) }
-    return { kind: "confirmed", comment: persist() }
+    const saved = persist()
+    if (f.control.writes.length === 1) { f.control.listHidden = 1; return unknownWrite }
+    return { kind: "confirmed", comment: saved }
   }
-  expect((await f.publish()).publication).toMatchObject({ kind: "published", commentId: "501" })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["501", null])
+  expect((await f.publish()).publication).toMatchObject({ kind: "published", commentId: "9" })
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["9", "9"])
+  expect(f.control.comments.map(({ id }) => String(id))).toEqual(["9"])
+  expect((await f.publish()).publication).toEqual({ kind: "retained", reason: "already-published" })
+  expect(f.control.writes).toHaveLength(2)
 })
 
-test("write retries share one three-write limit", async () => {
+test("an uncommitted uncertain PATCH retains old state without retrying the mutation", async () => {
+  const f = await fixture()
+  const original = comment(stateFor(runFor(execution("1233"))))
+  f.control.comments = [original]
+  f.control.onWrite = async () => unknownWrite
+  const result = await f.publish()
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
+  expect(f.control.writes).toHaveLength(1)
+  expect(f.control.comments[0]!.body).toBe(original.body)
+  expect(f.control.listCalls).toBe(5)
+})
+
+test("deletion at a PATCH boundary requires a new review rather than a replacement create", async () => {
+  const f = await fixture()
+  f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
+  f.control.onWrite = async () => { f.control.comments = []; throw new GitHubError("deleted", "github-not-found", 404) }
+  expect((await f.publish()).publication).toMatchObject({ kind: "failed", failure: { code: "github-not-found" } })
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["501"])
+  expect(f.control.comments).toEqual([])
+})
+
+test("an uncertain report uses bounded reads without consuming checkpoint or annotation mutations", async () => {
   const f = await fixture()
   f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
   f.control.onWrite = async () => unknownWrite
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
-  expect(f.control.writes).toHaveLength(3)
+  expect(f.control.writes).toHaveLength(1)
 })
 
 test("wrong and inactive attempts reject without mutation", async () => {
@@ -525,7 +552,7 @@ test("duplicates keep the lowest canonical ID and a damaged duplicate never bloc
   f.control.comments = [comment(old, "100"), { ...comment(old, "11"), body: `${markerLine(identity)}\nbroken` }, canonical]
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "published", commentId: "9" })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["9"])
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual(["9", "9"])
   const state = parseStateBlock(f.control.comments.find(({ id }) => id === "9")!.body)
   expect(state.duplicateCommentIds.map(String)).toEqual(["11", "100"])
   expect(f.control.comments.find(({ id }) => id === "11")!.body).toBe(`${markerLine(identity)}\nbroken`)
@@ -538,7 +565,7 @@ test("a missing artifact publishes a bounded failure note with a null analyzed s
   expect(result.publication).toMatchObject({ kind: "published", commentId: "501" })
   expect(result.exitCode).toBe(1)
   const state = parseStateBlock(f.control.comments[0]!.body)
-  expect(state.lastPublishedRun).toMatchObject({ status: "failed", snapshot: null, failure: { code: "artifact-missing" } })
+  expect(state.lastAttempt).toMatchObject({ status: "failed", snapshot: null, failure: { code: "artifact-missing" } })
   expect(String(state.lastReport?.execution.workflowRunId)).toBe("1233")
 })
 
@@ -620,20 +647,20 @@ test("an already published H1 still receives a stale annotation after an H2 push
   f.control.captures = [capture({ headSha: nextHead })]
   const result = await f.publish()
   expect(result.publication).toEqual({ kind: "retained", reason: "already-published" })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501"])
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness).toMatchObject({ kind: "stale", observedHead: nextHead })
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501", "501"])
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness).toMatchObject({ kind: "stale", observedHead: nextHead })
 })
 
 test("a recovered postcheck can replace an unconfirmed warning for the same publication", async () => {
   const f = await fixture()
   f.control.onCapture = (call) => { if (call === 3) throw new GitHubError("unavailable", "github-unavailable") }
   expect((await f.publish()).exitCode).toBe(1)
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness.kind).toBe("unconfirmed")
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness.kind).toBe("unconfirmed")
   f.control.onCapture = null
   const result = await f.publish()
   expect(result.publication).toEqual({ kind: "retained", reason: "already-published" })
   expect(result.exitCode).toBe(0)
-  expect(parseStateBlock(f.control.comments[0]!.body).lastPublishedRun.freshness.kind).toBe("current")
+  expect(parseStateBlock(f.control.comments[0]!.body).lastAttempt.freshness.kind).toBe("current")
 })
 
 test("publication evidence records separate report and annotation write intents after an uncertain POST", async () => {
@@ -650,18 +677,17 @@ test("publication evidence records separate report and annotation write intents 
   expect(evidence.intendedBodyDigest).toBe(createHash("sha256").update(f.control.writes[1]!.body).digest("hex"))
 })
 
-test("unknown initial and annotation PATCH writes share the three-write allowance", async () => {
+test("report, checkpoint and stale annotation share the three-mutation allowance", async () => {
   const f = await fixture()
-  f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
-  f.control.captures = [capture(), capture(), capture(), capture({ headSha: nextHead })]
-  f.control.onWrite = async (_input, persist) => {
-    if (f.control.writes.length === 1 || f.control.writes.length === 3) return unknownWrite
-    return { kind: "confirmed", comment: persist() }
-  }
+  f.control.captures = [capture(), capture(), capture(), capture(), capture({ headSha: nextHead })]
+  f.control.onWrite = async (_input, persist) => { const saved = persist(); return f.control.writes.length === 3 ? unknownWrite : { kind: "confirmed", comment: saved } }
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
+  expect(result.publication).toMatchObject({ kind: "published", freshness: { kind: "stale" } })
   expect(f.control.writes).toHaveLength(3)
-  expect(f.control.writes[2]!.body).toContain("Stale review")
+  const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
+  expect(evidence.writeIntents.map((intent: { kind: string }) => intent.kind)).toEqual(["report", "checkpoint", "annotation"])
+  expect(evidence.checkpointConfirmed).toBe(true)
+  expect(parseStateBlock(f.control.comments[0]!.body).lastCompleteSnapshot?.snapshot.headSha).toBe(head)
 })
 
 test("failed canonical state is saved as bounded diagnostic bytes without a replacement write", async () => {
@@ -708,7 +734,7 @@ test("the Actions summary reports canonical, duplicate, and human marker IDs", a
   const originalRead = f.deps.github.readProductComment
   f.deps.github.readProductComment = async (input) => {
     const observed = await originalRead(input)
-    return { ...observed, humanMarkerIds: ["404"] }
+    return { ...observed, feedbackDigest: hashJson([]), humanMarkerIds: ["404"] }
   }
   f.control.comments = [comment(stateFor(runFor(execution("1233"))), "9"), comment(stateFor(runFor(execution("1233"))), "10")]
   try {
@@ -733,6 +759,11 @@ test("paginated HTTP reconciliation recovers the bot comment committed before a 
     const url = String(input)
     const method = init?.method ?? "GET"
     calls.push({ url, method })
+    if (method === "PATCH" && url === `${api}/issues/comments/501`) {
+      rawComments[0]!.body = JSON.parse(String(init?.body)).body
+      return Response.json({ id: 501, body: rawComments[0]!.body, created_at: time, updated_at: time,
+        user: { id: 41898282, login: "github-actions[bot]", type: "Bot" }, issue_url: `${api}/issues/17` })
+    }
     if (method === "POST" && url === `${api}/issues/17/comments`) {
       const body = JSON.parse(String(init?.body)).body
       rawComments.push({ id: 501, body })
@@ -748,15 +779,13 @@ test("paginated HTTP reconciliation recovers the bot comment committed before a 
   }
   const adapter = createGitHubPublisher({ GITHUB_TOKEN: "test-only-token" }, { fetch: fetchImpl })
   f.deps.github = { ...f.deps.github, readProductComment: adapter.readProductComment, writeComment: adapter.writeComment }
+  f.control.feedbackDigest = (await adapter.readProductComment({ identity, budget: f.deps.budget })).feedbackDigest
   const result = await f.publish()
   expect(result.publication).toMatchObject({ kind: "published", commentId: "501" })
   expect(rawComments).toHaveLength(1)
   expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1)
-  expect(calls.filter(({ method }) => method === "PATCH")).toHaveLength(0)
-  expect(calls.filter(({ method }) => method === "GET").map(({ url }) => url)).toEqual([
-    `${api}/issues/17/comments?per_page=100&page=1`, `${api}/issues/17/comments?per_page=100&page=2`,
-    `${api}/issues/17/comments?per_page=100&page=1`, `${api}/issues/17/comments?per_page=100&page=2`,
-  ])
+  expect(calls.filter(({ method }) => method === "PATCH")).toHaveLength(1)
+  expect(calls.filter(({ method }) => method === "GET").every(({ url }) => /page=[12]$/u.test(url))).toBe(true)
   expect(parseStateBlock(rawComments[0]!.body).lastReport?.snapshot.headSha).toBe(head)
   expect((await f.publish()).publication).toEqual({ kind: "retained", reason: "already-published" })
   expect(rawComments).toHaveLength(1)
@@ -767,7 +796,7 @@ test("an older H1 run cannot replace a newer usable H2 publication", async () =>
   const f = await fixture()
   const newer = stateFor(runFor(execution("1235")))
   newer.lastReport!.snapshot.headSha = nextHead
-  newer.lastPublishedRun.snapshot!.headSha = nextHead
+  newer.lastAttempt.snapshot!.headSha = nextHead
   const original = comment(newer)
   f.control.comments = [original]
   f.control.captures = [capture({ headSha: nextHead })]
@@ -801,20 +830,18 @@ test("a usable partial caused by timeout publishes its report and exits one", as
   expect(parseStateBlock(f.control.comments[0]!.body).lastReport?.status).toBe("partial")
 })
 
-test("adoption by run identity PATCHes the intended body without another POST", async () => {
+test("run identity alone cannot adopt or overwrite changed visible report bytes", async () => {
   const f = await fixture()
   f.control.onWrite = async (_input, persist) => {
     const saved = persist()
-    if (f.control.writes.length === 1) {
-      f.control.comments[0] = { ...saved, body: saved.body.replace("## AI code review", "## AI code review\nExtra visible detail") }
-      return unknownWrite
-    }
-    return { kind: "confirmed", comment: saved }
+    f.control.comments[0] = { ...saved, body: saved.body.replace("## AI code review", "## AI code review\nOutside edit") }
+    return unknownWrite
   }
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "published", commentId: "501" })
-  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null, "501"])
-  expect(f.control.comments[0]!.body).toBe(f.control.writes[0]!.body)
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
+  expect(f.control.writes.map(({ existingId }) => existingId)).toEqual([null])
+  expect(f.control.comments[0]!.body).toContain("Outside edit")
+  expect(parseStateBlock(f.control.comments[0]!.body).lastCompleteSnapshot).toBeNull()
 })
 
 test("a newer publication stops recovery of an uncertain older PATCH", async () => {
@@ -822,9 +849,9 @@ test("a newer publication stops recovery of an uncertain older PATCH", async () 
   f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
   const newer = comment(stateFor(runFor(execution("1235"))))
   f.control.onWrite = async () => unknownWrite
-  f.control.onList = () => { if (f.control.listCalls === 2) f.control.comments = [newer] }
+  f.control.onList = () => { if (f.control.listCalls === 3) f.control.comments = [newer] }
   const result = await f.publish()
-  expect(result.publication).toEqual({ kind: "retained", reason: "older-publication" })
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-write-unknown" } })
   expect(f.control.writes).toHaveLength(1)
   expect(f.control.comments[0]!.body).toBe(newer.body)
 })
@@ -848,21 +875,100 @@ test("a write barrier permits an H2 push after the final precheck and produces a
   expect(f.control.writes).toHaveLength(2)
   const finalState = parseStateBlock(f.control.comments[0]!.body)
   expect(finalState.lastReport?.snapshot.headSha).toBe(head)
-  expect(finalState.lastPublishedRun.freshness).toMatchObject({ kind: "stale", observedHead: nextHead })
+  expect(finalState.lastAttempt.freshness).toMatchObject({ kind: "stale", observedHead: nextHead })
 })
 
-test("a committed third write with a lost response is confirmed by its subsequent read", async () => {
+test("a lost checkpoint response is confirmed by its exact read-back", async () => {
   const f = await fixture()
-  f.control.comments = [comment(stateFor(runFor(execution("1233"))))]
-  f.control.captures = [capture(), capture(), capture(), capture({ headSha: nextHead })]
+  f.control.onWrite = async (_input, persist) => { const saved = persist(); return f.control.writes.length === 2 ? unknownWrite : { kind: "confirmed", comment: saved } }
+  const result = await f.publish()
+  expect(result.publication).toMatchObject({ kind: "published" })
+  expect(f.control.writes).toHaveLength(2)
+  const saved = parseStateBlock(f.control.comments[0]!.body)
+  expect(saved.lastCompleteSnapshot?.reportBodyDigest).toBe(hashText(f.control.writes[0]!.body))
+  expect((await f.publish()).publication).toEqual({ kind: "retained", reason: "already-published" })
+  expect(f.control.writes).toHaveLength(2)
+})
+
+test("a rejected checkpoint leaves the confirmed report, generation and finding IDs intact for replay", async () => {
+  const f = await fixture("findings")
   f.control.onWrite = async (_input, persist) => {
-    if (f.control.writes.length === 1) return unknownWrite
+    if (f.control.writes.length === 2) throw new GitHubError("checkpoint rejected", "github-forbidden", 403)
+    return { kind: "confirmed", comment: persist() }
+  }
+  const first = await f.publish()
+  expect(first.exitCode).toBe(1)
+  const firstBody = f.control.comments[0]!.body
+  const firstState = parseStateBlock(firstBody)
+  expect(firstState.findings).toHaveLength(1)
+  expect(firstState.nextFindingNumber).toBe(2)
+  expect(firstState.lastCompleteSnapshot).toBeNull()
+  const firstId = firstState.findings[0]!.id
+  f.control.onWrite = null
+  const replay = await f.publish()
+  expect(replay.exitCode).toBe(0)
+  expect(f.control.writes).toHaveLength(3)
+  const final = parseStateBlock(f.control.comments[0]!.body)
+  expect(final.generation).toBe(firstState.generation)
+  expect(final.findings.map(({ id }) => id)).toEqual([firstId])
+  expect(final.nextFindingNumber).toBe(2)
+  expect(final.lastCompleteSnapshot?.reportBodyDigest).toBe(hashText(firstBody))
+})
+
+test("a lost uncommitted checkpoint remains unconfirmed and never overwrites the first report", async () => {
+  const f = await fixture()
+  f.control.onWrite = async (_input, persist) => f.control.writes.length === 2 ? unknownWrite : { kind: "confirmed", comment: persist() }
+  const result = await f.publish()
+  expect(result.exitCode).toBe(1)
+  expect(f.control.writes).toHaveLength(2)
+  expect(f.control.comments[0]!.body).toBe(f.control.writes[0]!.body)
+  const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
+  expect(evidence.reportConfirmed).toBe(true)
+  expect(evidence.checkpointConfirmed).toBe(false)
+  expect(evidence.checkpointReceipt).toBeNull()
+})
+
+test("feedback changed before the first write rejects the proposal without a mutation", async () => {
+  const f = await fixture()
+  f.control.onList = () => { if (f.control.listCalls === 2) f.control.feedbackDigest = hashJson(["edited human comment"]) }
+  const result = await f.publish()
+  expect(result.exitCode).toBe(1)
+  expect(f.control.writes).toHaveLength(0)
+})
+
+test("feedback changed after the report stops checkpoint promotion", async () => {
+  const f = await fixture()
+  f.control.onWrite = async (_input, persist) => {
     const saved = persist()
-    return f.control.writes.length === 3 ? unknownWrite : { kind: "confirmed", comment: saved }
+    f.control.feedbackDigest = hashJson(["new reply"])
+    return { kind: "confirmed", comment: saved }
   }
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "published", freshness: { kind: "stale", observedHead: nextHead } })
-  expect(f.control.writes).toHaveLength(3)
+  expect(result.exitCode).toBe(1)
+  expect(f.control.writes).toHaveLength(1)
+  expect(parseStateBlock(f.control.comments[0]!.body).lastCompleteSnapshot).toBeNull()
+})
+
+test("old findings without recheck results keep partial publication and the previous checkpoint", async () => {
+  const f = await fixture("partial")
+  const oldRun = runFor(execution("1233"))
+  if (oldRun.outcome.kind !== "reviewed") throw new Error("fixture requires a report")
+  oldRun.outcome.result.issues.push({
+    candidate: { id: "C-old", changeLocation: { side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" },
+      trigger: "Empty collection", consequence: "Caller fails", rootCause: "Returns null", citations: [{ side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" }] },
+    verification: { candidateId: "C-old", decision: "keep", reason: "Caller iterates", evidence: [{ side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" }] },
+  })
+  oldRun.proposal = buildStateProposal({ identity, execution: oldRun.execution, inputReceipt: { kind: "absent" }, prior: null,
+    feedbackDigest: hashJson([]), reviewFingerprint: digest, result: oldRun.outcome.result })
+  const prior = stateFor(oldRun)
+  f.control.comments = [comment(prior)]
+  expect((await f.publish()).publication).toMatchObject({ kind: "published" })
+  expect(f.control.writes).toHaveLength(1)
+  const after = parseStateBlock(f.control.comments[0]!.body)
+  expect(after.generation).toBe(prior.generation)
+  expect(after.findings[0]!.id).toBe(prior.findings[0]!.id)
+  expect(after.findings[0]!.code).toMatchObject({ kind: "unknown", notRun: true })
+  expect(after.lastCompleteSnapshot).toEqual(prior.lastCompleteSnapshot)
 })
 
 test("an uncaptured skip cannot claim that current SHAs match its capture", () => {
@@ -892,7 +998,7 @@ test.each(["failed", "skipped"] as const)("a %s publication cannot shrink a reta
   const f = await fixture(kind, "x".repeat(1_931))
   const prior = stateFor(runFor(execution("1233")))
   prior.lastReport!.issues = Array.from({ length: 5 }, (_, index) => ({
-    ordinal: index + 1, trigger: "界".repeat(240), consequence: "界".repeat(240), rootCause: "界".repeat(240), verification: "界".repeat(240),
+    ordinal: index + 1, findingId: null, trigger: "界".repeat(240), consequence: "界".repeat(240), rootCause: "界".repeat(240), verification: "界".repeat(240),
     location: { kind: "inline", side: "head", path: "src/Example.java", startLine: 1, endLine: 1 }, summarized: false,
   }))
   const original = comment(prior, "9")

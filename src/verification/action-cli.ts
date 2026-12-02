@@ -30,7 +30,7 @@ try {
   await run("frozen-install", [process.execPath, "--no-env-file", "install", "--offline", "--frozen-lockfile", "--ignore-scripts"])
   await run("command-step", [process.execPath, "--no-env-file", "test",
     "src/action.test.ts", "src/action-entry.test.ts", "src/cli.test.ts", "src/pr-review.test.ts",
-    "src/handoff.test.ts", "src/publish.test.ts", "src/comment.test.ts", "src/github.test.ts",
+    "src/state.test.ts", "src/handoff.test.ts", "src/publish.test.ts", "src/comment.test.ts", "src/github.test.ts",
     "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"])
 } finally {
   await rm(evidence, { recursive: true, force: true })

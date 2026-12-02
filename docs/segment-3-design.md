@@ -527,6 +527,11 @@ bun test src/state.test.ts src/contracts.test.ts src/comment.test.ts src/pr-cont
 bun run verify --area github
 ```
 
+The implementation stores the canonical review-result digest separately from the handoff
+file digest. The report and checkpoint use the result digest. `lastAttempt.artifactDigest`
+binds replay to the exact handoff bytes. This separation avoids a self-reference between
+the handoff, its proposal, and its own byte digest.
+
 Retain encoded state, proposal and write receipts, injected API call records, and the
 GitHub-area summary. This checkpoint passes when the table's results hold through the
 production path and the common checks pass. Nonempty due work remains partial until

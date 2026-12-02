@@ -5,9 +5,9 @@ The PR review command reviews a GitHub pull request by owner/name and number, ca
 ## Sub-features
 
 - `pr-review-grammar` parses the review subcommand with canonical PR text and a relative config path.
-- `pr-review-skip` skips without model work for draft, closed, fork, and unchanged PRs while still writing a handoff.
+- `pr-review-skip` skips without model work for draft, closed, fork, and unchanged PRs with no due findings while still writing a handoff.
 - `pr-review-handoff` commits exactly `review-result.json` and `run-manifest.json` through a staging rename with byte caps.
-- `pr-review-replay` exports the allowlisted replay copy with a 64 MiB cap and exact omission records.
+- `pr-review-replay` exports the allowlisted replay copy with a 64 MiB cap and exact omission records. The export includes state proposals and request records.
 
 ## How to get to it (user POV)
 
@@ -34,4 +34,4 @@ Preconditions:
 - `runDirectory` is `<out>/replay` on the successful path but `<out>` on a pre-replay failure.
 - A captured-but-skipped or captured-but-failed run still writes a handoff. `handoffDirectory` is `null` when identity was never captured or the package could not be committed; a skipped run whose handoff cannot be committed converts to an `artifact-write` failure with exit `1`.
 - `artifactName` is `null` for local execution and `ai-code-review-handoff-<runId>-<attempt>` only under Actions.
-- `previous-comment.json` is a bounded diagnostic backup, never authority for publication and never inserted into prompts.
+- `previous-comment.json` is a bounded diagnostic backup, never authority for publication and never inserted into prompts. The schema version 2 handoff binds an immutable state proposal to the exact captured comment receipt and complete human-comment digest. Invalid or unavailable prior state stops before model analysis.

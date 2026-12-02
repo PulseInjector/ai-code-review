@@ -1,3 +1,5 @@
+import { hashJson } from "./canonical-json"
+import { initializeState } from "./state"
 import { expect, test } from "bun:test"
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
@@ -472,7 +474,7 @@ test("product comments scan every page before absence and enforce the bot author
   const pageUrl = commentsPageUrl
 
   const absent = listFetch({ [pageUrl(1)]: () => jsonResponse([humanComment(1, "looks fine"), humanComment(2, marker())]) })
-  expect(await reader({ fetchImpl: absent.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], humanMarkerIds: ["2"] })
+  expect(await reader({ fetchImpl: absent.fetchImpl }).readProductComment({ identity, budget: budget() })).toMatchObject({ kind: "absent", duplicateIds: [], humanMarkerIds: ["2"] })
   expect(absent.requests()).toBe(1)
 
   const reported: string[] = []
@@ -485,7 +487,7 @@ test("product comments scan every page before absence and enforce the bot author
   expect(reported).toEqual(["7", "7", "7"])
 
   const wrongPull = listFetch({ [pageUrl(1)]: () => jsonResponse([botComment(7, marker(123456789, 18))]) })
-  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], humanMarkerIds: [] })
+  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] })
 
   const firstPage = Array.from({ length: 100 }, (_, index) => humanComment(index + 1, "discussion"))
   const found = listFetch({
@@ -1043,9 +1045,9 @@ test("fixed citation reads fetch once and charge repeated references only once",
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ schemaVersion: 1, identity, lastReport: null,
-    lastPublishedRun: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
-      freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 2, identity, lastReport: null,
+    lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
+      freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },
     duplicateCommentIds: [], additionalDuplicateCount: 0 }))
 }
