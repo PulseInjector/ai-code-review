@@ -35,15 +35,15 @@ For the pull request command, the Action, and the model configuration, read
   product, failure investigation, architecture, and the start of Segment 3.
 - [AGENTS.md](AGENTS.md): repository rules and the segment design standard.
 - [PLAN.md](PLAN.md): scope, segment order, and acceptance. Segment 3 is
-  [incremental review and fix follow-up](PLAN.md#segment-3-incremental-review-and-fix-follow-up).
+  [incremental review and finding follow-up](PLAN.md#segment-3-incremental-review-and-finding-follow-up).
 - [CONTRIBUTING.md](CONTRIBUTING.md): branch, design, check, and pull request
   workflow.
 - [ENVIRONMENT.md](ENVIRONMENT.md): toolchain, commands, model configuration,
   and the GitHub Action contract.
 - [docs/segment-2-design.md](docs/segment-2-design.md): Segment 2 design
   record.
-- [Segment 3 implementation plan](docs/segment-3-design.md): the single plan
-  for Segment 3 design, implementation, verification, and delivery.
+- [Segment 3 design](docs/segment-3-design.md): detailed contracts and
+  implementation checkpoints with acceptance commands and required evidence.
 
 This README is the initial entry point. The newcomer guide covers the current
 Segment 3 handoff. Segment 5 still includes the independent onboarding trial.

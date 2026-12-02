@@ -27,10 +27,6 @@ the provider, but published only failure notes. Issue #14 tracks the remaining
 live acceptance. Neither the merged implementation nor a published failure
 note proves that a live review succeeded.
 
-## Segment 3 delivery route
-
-Follow [the Segment 3 implementation plan](docs/segment-3-design.md).
-
 ## Goal and scope
 
 Ship a GitHub PR review product that developers can inspect and add to a
@@ -327,7 +323,7 @@ the same review entry.
    The cleanup grace fits inside 300 seconds. If the absolute deadline
    passes, the parent kills the process group, and unsettled usage is marked
    unknown. Segment 2 retains this baseline. Segment 3 reuses deadline
-   enforcement with the budget policy defined in its step 5.
+   enforcement with [the budget policy in its design](docs/segment-3-design.md#budget-policy).
    Source: `packages/core/src/session/runner/llm.ts:256`.
 
 7. **Keep replay records in the run artifacts.** Each run writes
@@ -492,9 +488,18 @@ commands gain no "write arbitrary state" entry point.
 
 ## Segment 3: incremental review and finding follow-up
 
-The design and acceptance criteria are in
-[docs/segment-3-design.md](docs/segment-3-design.md). Source implementation has
-not started.
+Segment 3 adds stable finding identities, rechecks, author feedback, and
+confirmed checkpoint publication. Its implementation order is state and
+publication, scope selection, shared budgets and rechecks, feedback and
+matching, then capacity and recovery.
+
+Each checkpoint includes its local checks and required evidence. The final
+checkpoint adds seven live workflow calls for the A/B finding lifecycle.
+The batch allows one diagnosed infrastructure replacement and at most eight
+calls. The design defines the detailed contracts and pass conditions.
+
+See [the Segment 3 design](docs/segment-3-design.md). Source implementation
+has not started.
 
 ## Segment 4: compare quality and tune prompts and models
 
@@ -712,9 +717,10 @@ dependencies, and acceptance criteria. Each segment design describes its
 implementation. Each pull request records its discussion, checks, review
 outcome, and status. Link to those records rather than duplicating them here.
 
-For Segment 3, maintain scope, implementation, and acceptance only in
-[its implementation plan](docs/segment-3-design.md). Keep this document's
-Segment 3 entry as a progress summary and link.
+For Segment 3, maintain detailed contracts and acceptance evidence in
+[its design](docs/segment-3-design.md). Keep the Segment 3 entry here as a
+short summary of scope, checkpoint order, acceptance boundary, and status.
+Do not duplicate the full criteria.
 
 When a segment's real implementation differs from a step written here, update
 the step in the same pull request that changes the behavior. When a segment

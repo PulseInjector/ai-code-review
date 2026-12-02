@@ -1,17 +1,17 @@
 # Prepare to contribute in three hours
 
-This guide helps a senior engineer run ai-code-review, trace a failed result, and prepare the first Segment 3 design task. The tutorial, architecture explanation, and development plan stay separate so each page serves one purpose.
+This guide helps a senior engineer run ai-code-review, trace a failed result, and review the Segment 3 design before implementation.
 
 ## Follow the three-hour route
 
 1. **0:00-0:45. Run the local product checks.** Follow the [run and debug tutorial](newcomer-tutorial.md). Start with `bun run verify doctor` and `bun run verify --area cli`. These commands need no provider credentials and make no live model or GitHub calls.
 2. **0:45-1:25. Trace a result.** Use the tutorial to inspect the verification evidence and learn which product artifacts distinguish a partial review from a failed review.
 3. **1:25-2:05. Read the architecture explanation.** Follow the local command and GitHub workflow from their public entry points to their output and trust boundaries.
-4. **2:05-3:00. Prepare Segment 3.** Read [the Segment 3 implementation plan](segment-3-design.md). Inspect the current comment state in `src/comment.ts` and compare it with the plan. Get the design reviewed and approved before changing source code.
+4. **2:05-3:00. Prepare Segment 3.** Read [the Segment 3 design](segment-3-design.md). Inspect the current comment state in `src/comment.ts` and compare it with the design. Get the design reviewed and approved before changing source code.
 
 ## Know the current status
 
-The recorded product checks below ran on November 24, 2026. Use [the Segment 3 implementation plan](segment-3-design.md) for its current planning status.
+The recorded product checks below ran on November 24, 2026. Use [the Segment 3 design](segment-3-design.md) for its current planning status.
 
 | Status | Evidence |
 | --- | --- |
@@ -22,6 +22,6 @@ On November 24, `bun run verify doctor`, the default `bun run verify` suite, and
 
 ## Use the right plan
 
-[The newcomer tutorial](newcomer-tutorial.md) is a tutorial for running and investigating the product. [The architecture explanation](architecture-explanation.md) explains the existing product. [The Segment 3 implementation plan](segment-3-design.md) is the sole source for Segment 3 contracts, checkpoints, and acceptance. Maintain those details there.
+[The newcomer tutorial](newcomer-tutorial.md) covers running and investigating the product. [The architecture explanation](architecture-explanation.md) explains the existing product. [The Segment 3 design](segment-3-design.md) defines detailed contracts, checkpoints, and acceptance evidence. [PLAN.md](../PLAN.md) holds its short scope, order, and acceptance summary.
 
 When the plan leaves a product choice open, write the question in the Segment 3 design for the product owner. Do not turn an unresolved preference into an implementation assumption.
