@@ -4,11 +4,56 @@ import { codeReferenceSchema, relativePathSchema, snapshotSchema, type Published
 import { canonicalJson, hashJson, compareExecutions, compareInstants, runUrl } from "./canonical-json"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, type Sha256 } from "./identity"
 import { actionsExecutionSchema, executionSchema, identitySchema, failureSchema, skipReasonSchema, type Execution, type PullRequestIdentity, type UsableReviewResult } from "./pr-contracts"
+import { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
+export { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
 
 export const generationIdSchema = z.string().regex(/^G[0-9a-f]{64}$/).brand<"GenerationId">()
 export const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
 export const findingNumberSchema = z.number().int().positive().safe().max(Number.MAX_SAFE_INTEGER)
 export const reviewFingerprintSchema = digestSchema
+
+export function normalizeCredentialFreeEndpoint(value: string): string {
+  const url = new URL(value)
+  if (!new Set(["https:", "http:"]).has(url.protocol) || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+    throw new Error("model endpoint must be a credential-free HTTP URL without query or fragment")
+  }
+  const path = url.pathname.replace(/\/+$/u, "")
+  return `${url.origin.toLowerCase()}${path === "" ? "/" : path}`
+}
+
+export function createReviewFingerprint(input: ReviewFingerprintInput): Sha256 {
+  return reviewFingerprintSchema.parse(hashJson(reviewFingerprintInputSchema.parse({ ...input, endpoint: normalizeCredentialFreeEndpoint(input.endpoint) })))
+}
+
+export function selectReviewScope(input: {
+  baseSha: string
+  headSha: string
+  mergeBaseSha: string
+  checkpoint: CompleteCheckpoint | null
+  rebuildReceiptPresent: boolean
+  historyAvailable: boolean
+  checkpointIsAncestor: boolean
+  reviewFingerprint: Sha256
+}): ReviewScope {
+  const checkpoint = input.checkpoint
+  const diagnostics: z.infer<typeof scopeFallbackReasonSchema>[] = []
+  if (input.rebuildReceiptPresent && checkpoint === null) diagnostics.push("state-rebuilt")
+  if (checkpoint === null) diagnostics.push("no-checkpoint")
+  if (checkpoint !== null) {
+    if (checkpoint.reviewFingerprint !== input.reviewFingerprint) diagnostics.push("config-changed")
+    if (checkpoint.snapshot.baseSha !== input.baseSha) diagnostics.push("base-changed")
+    if (checkpoint.snapshot.mergeBaseSha !== input.mergeBaseSha) diagnostics.push("merge-base-changed")
+    if (!input.historyAvailable) diagnostics.push("history-missing")
+    else if (!input.checkpointIsAncestor) diagnostics.push("non-ancestor")
+  }
+  const reason = diagnostics[0] ?? null
+  if (reason === null && checkpoint !== null) return reviewScopeSchema.parse({ kind: "incremental",
+    fromSha: checkpoint.snapshot.headSha, toSha: input.headSha, priorCheckpointHead: checkpoint.snapshot.headSha,
+    reviewFingerprint: input.reviewFingerprint, fallbackReason: null, diagnostics })
+  return reviewScopeSchema.parse({ kind: "full", fromSha: input.mergeBaseSha, toSha: input.headSha,
+    priorCheckpointHead: checkpoint?.snapshot.headSha ?? null, reviewFingerprint: input.reviewFingerprint,
+    fallbackReason: reason ?? "no-checkpoint", diagnostics })
+}
 
 export const commentReceiptSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("absent") }),
@@ -87,6 +132,7 @@ const issueSummarySchema = z.strictObject({
 })
 export const reportSummarySchema = z.strictObject({
   status: z.enum(["complete", "partial"]), snapshot: snapshotSchema, execution: actionsExecutionSchema,
+  scope: reviewScopeSchema,
   resultDigest: digestSchema, completedAt: instantSchema, issues: z.array(issueSummarySchema).max(5),
   coverage: z.strictObject({ included: z.int().nonnegative(), omitted: z.int().nonnegative(), unverified: z.int().min(0).max(8), unpublished: z.int().min(0).max(8) }),
   usage: z.discriminatedUnion("kind", [
@@ -110,6 +156,7 @@ export const lastAttemptSchema = z.discriminatedUnion("status", [
 
 export const completeCheckpointSchema = z.strictObject({
   snapshot: snapshotSchema,
+  scope: reviewScopeSchema,
   reviewFingerprint: reviewFingerprintSchema,
   execution: executionSchema,
   resultDigest: digestSchema,
@@ -118,6 +165,8 @@ export const completeCheckpointSchema = z.strictObject({
   postcheck: z.strictObject({ baseSha: gitShaSchema, headSha: gitShaSchema, observedAt: instantSchema }),
 }).refine((checkpoint) => checkpoint.postcheck.baseSha === checkpoint.snapshot.baseSha && checkpoint.postcheck.headSha === checkpoint.snapshot.headSha,
   "checkpoint postcheck must match the covered snapshot")
+  .refine((checkpoint) => checkpoint.scope.reviewFingerprint === checkpoint.reviewFingerprint && checkpoint.scope.toSha === checkpoint.snapshot.headSha,
+    "checkpoint scope must bind to its fingerprint and snapshot")
 
 export const stateFields = {
   generation: generationIdSchema,
@@ -215,7 +264,7 @@ const proposalFields = {
   identity: identitySchema, inputReceipt: commentReceiptSchema,
   prior: stateCoreSchema.nullable(), draft: stateCoreSchema,
   feedbackDigest: digestSchema, execution: executionSchema, snapshot: snapshotSchema,
-  reviewFingerprint: reviewFingerprintSchema, resultDigest: digestSchema,
+  scope: reviewScopeSchema, reviewFingerprint: reviewFingerprintSchema, resultDigest: digestSchema,
   dueFindingIds: z.array(findingIdSchema), pendingMatches: z.array(z.string().min(1).max(64)),
 }
 export const stateProposalSchema = z.discriminatedUnion("kind", [
@@ -223,6 +272,16 @@ export const stateProposalSchema = z.discriminatedUnion("kind", [
     candidateCheckpoint: z.strictObject({ snapshot: snapshotSchema, reviewFingerprint: reviewFingerprintSchema }) }),
   z.strictObject({ ...proposalFields, kind: z.literal("blocked") }),
 ])
+  .superRefine((proposal, ctx) => {
+    if (proposal.scope.reviewFingerprint !== proposal.reviewFingerprint) ctx.addIssue({ code: "custom", message: "proposal scope and fingerprint must match" })
+    if (proposal.scope.toSha !== proposal.snapshot.headSha || proposal.scope.kind === "full" && proposal.scope.fromSha !== proposal.snapshot.mergeBaseSha) ctx.addIssue({ code: "custom", message: "scope must bind to the frozen snapshot" })
+    if (proposal.scope.kind === "incremental") {
+      const checkpoint = proposal.prior?.lastCompleteSnapshot
+      if (checkpoint === null || checkpoint === undefined || checkpoint.snapshot.headSha !== proposal.scope.fromSha ||
+        checkpoint.snapshot.baseSha !== proposal.snapshot.baseSha || checkpoint.snapshot.mergeBaseSha !== proposal.snapshot.mergeBaseSha ||
+        checkpoint.reviewFingerprint !== proposal.reviewFingerprint) ctx.addIssue({ code: "custom", message: "incremental scope requires its complete matching checkpoint" })
+    }
+  })
 export type StateProposal = z.infer<typeof stateProposalSchema>
 
 const confirmedReportObjectSchema = z.strictObject({
@@ -498,7 +557,7 @@ export function buildStateProposal(input: {
   const draft = stateCoreSchema.parse({ ...initial, findings, nextFindingNumber: allocation.nextFindingNumber })
   const fields = { identity: input.identity, inputReceipt: input.inputReceipt, prior: input.prior,
     draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: input.result.snapshot,
-    reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
+    scope: input.result.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
   const complete = input.result.status === "complete" && input.result.coverage.omittedPaths.length === 0 &&
     input.result.coverage.unverifiedCandidateIds.length === 0 && input.result.coverage.unpublishedCandidateIds.length === 0 &&
     input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && dueFindingIds.length === 0 && pendingMatches.length === 0

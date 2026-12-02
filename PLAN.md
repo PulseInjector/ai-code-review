@@ -498,8 +498,10 @@ checkpoint adds seven live workflow calls for the A/B finding lifecycle.
 The batch allows one diagnosed infrastructure replacement and at most eight
 calls. The design defines the detailed contracts and pass conditions.
 
-See [the Segment 3 design](docs/segment-3-design.md). Checkpoint 1 implements schema version 2 state and confirmed report/checkpoint
-publication. Checkpoint 2 and later work remain pending.
+See [the Segment 3 design](docs/segment-3-design.md). Checkpoints 1 and 2 implement
+schema version 2 state, confirmed report and checkpoint publication, deterministic
+review fingerprints, and checkpoint-based discovery scope. Checkpoints 3 through 5
+remain pending.
 
 ## Segment 4: compare quality and tune prompts and models
 

@@ -31,6 +31,9 @@ export function renderMarkdown(result: ReviewResult | PrReviewResult): string {
     "## Findings", "",
   ]
   if (result.issues.length === 0) lines.push("No verified findings.", "")
+  if (result.scope !== null) lines.push(`Discovery range: ${result.scope.fromSha}..${result.scope.toSha} (${result.scope.kind}${result.scope.kind === "full" ? `; ${result.scope.fallbackReason}` : ""}).`,
+    result.scope.diagnostics.length > 1 ? `Other fallback conditions: ${result.scope.diagnostics.slice(1).join(", ")}.` : "No additional fallback conditions.",
+    `Review fingerprint: ${result.scope.reviewFingerprint}.`, `Prior checkpoint: ${result.scope.priorCheckpointHead ?? "none"}.`, "")
   for (const [index, { candidate, verification }] of result.issues.entries()) {
     lines.push(`### ${index + 1}. ${escapeMarkdown(candidate.consequence)}`, "", `- Trigger: ${escapeMarkdown(candidate.trigger)}`,
       `- Root cause: ${escapeMarkdown(candidate.rootCause)}`, `- Change: ${reference(candidate.changeLocation)}`,
@@ -91,11 +94,12 @@ export function createRunArtifacts(options: {
   const stageErrors = options.error ? [{ stage: options.error.stage, code: "review-failed", message: options.error.message.slice(0, 2_000) }] : []
   if (context.changes.length === 0) notes.push("No changes between the merge base and head; model sessions were skipped.")
   else if (!context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
-  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 ? "skipped"
+  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 && context.status === "complete" ? "skipped"
     : deriveReviewStatus({ coverage: { omittedPaths: context.coverage.omittedPaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [], notes }, stageErrors })
   const result = reviewResultSchema.parse({
     runId,
     snapshot: context.snapshot,
+    scope: context.scope,
     status,
     issues: status === "failed" ? [] : issues,
     coverage: {

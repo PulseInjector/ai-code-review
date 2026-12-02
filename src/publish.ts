@@ -61,6 +61,7 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
   })
   return {
     status: result.status, snapshot: result.snapshot, execution: { ...run.execution, runUrl: runUrl(identity, run.execution) }, resultDigest: run.proposal?.resultDigest ?? hashJson(result),
+    scope: result.scope,
     completedAt: run.completedAt, issues, coverage: { included: result.coverage.includedPaths.length, omitted: result.coverage.omittedPaths.length,
       unverified: result.coverage.unverifiedCandidateIds.length, unpublished: result.coverage.unpublishedCandidateIds.length },
     usage: result.usage.kind === "known" ? result.usage : { kind: "unknown" }, durationMs: result.durationMs, summarized: issues.some((issue) => issue.summarized),
@@ -364,7 +365,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
   catch { await annotate(saved, report.state, { kind: "unconfirmed", reason: "postcheck-unavailable" }); return fail(failure("postcheck-unavailable", "checkpoint precheck unavailable")) }
   freshness = freshnessAfter(current, decision.expectedBase, decision.expectedHead, input.current.eligibility)
   if (freshness.kind === "stale") { await annotate(saved, report.state, freshness); return { kind: "published", commentId: saved.id, freshness } }
-  const candidate: CompleteCheckpoint = { snapshot: proposal.snapshot, reviewFingerprint: proposal.reviewFingerprint,
+  const candidate: CompleteCheckpoint = { snapshot: proposal.snapshot, scope: proposal.scope, reviewFingerprint: proposal.reviewFingerprint,
     execution: confirmed.execution, resultDigest: proposal.resultDigest, reportBodyDigest: confirmed.reportBodyDigest,
     commentId: saved.id, postcheck: confirmed.postcheck }
   const checkpoint = renderComment({ ...report.state, lastCompleteSnapshot: candidate })

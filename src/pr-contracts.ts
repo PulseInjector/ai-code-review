@@ -5,6 +5,7 @@ import {
   textSchema, verificationOutputSchema, type DiscoveryOutput, type PublishedIssue,
 } from "./contracts"
 import { attemptSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
+import { reviewScopeSchema } from "./scope"
 
 export const identitySchema = z.strictObject({
   repositoryId: repositoryIdSchema,
@@ -82,6 +83,7 @@ const prBoundedCoverageSchema = z.strictObject({
 })
 export const prReviewResultSchema = reviewResultObjectSchema
   .extend({
+    scope: reviewScopeSchema,
     coverage: prBoundedCoverageSchema,
     stageErrors: z.array(typedStageErrorSchema),
   })

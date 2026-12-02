@@ -24,13 +24,14 @@ async function fixture() {
   await writeFile(join(materialDirectory, "merge-base/src/OrderService.java"), "class OrderService {\n  return List.of();\n}\n")
   const context = {
     snapshot: { baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha },
+    scope: null, fingerprintInput: null,
     status: "complete",
     limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 },
     files: [
       { side: "head", path: "src/OrderService.java", mode: "100644", oid: sha, bytes: 40, included: true },
       { side: "merge-base", path: "src/OrderService.java", mode: "100644", oid: sha, bytes: 50, included: true },
     ],
-    changes: [{ status: "M", newPath: "src/OrderService.java", included: true, patch: "material/patches/0001.patch" }],
+    changes: [{ sourceSha: sha, status: "M", newPath: "src/OrderService.java", included: true, patch: "material/patches/0001.patch" }],
     coverage: { includedPaths: ["src/OrderService.java"], omittedPaths: [] },
   } as ContextManifest
   return { root, materialDirectory, context }

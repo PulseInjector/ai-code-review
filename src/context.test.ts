@@ -1,3 +1,6 @@
+import { gitShaSchema } from "./identity"
+import { completeCheckpointSchema } from "./state"
+import { fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -188,4 +191,99 @@ test("rejects malformed CLI options and existing output directories", async () =
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+function contextCheckpoint(manifest: Awaited<ReturnType<typeof prepareContext>>) {
+  if (manifest.scope === null) throw new Error("fixture requires a scoped manifest")
+  const instant = "2026-12-02T00:00:00Z"
+  return completeCheckpointSchema.parse({ snapshot: manifest.snapshot, scope: manifest.scope, reviewFingerprint: manifest.scope.reviewFingerprint,
+    execution: { kind: "actions", reviewRunId: "gh-100-1", workflowRunId: "100", attempt: 1, trigger: { kind: "manual" },
+      triggeredAt: instant, startedAt: instant, runUrl: "https://github.com/owner/repo/actions/runs/100/attempts/1" },
+    resultDigest: "a".repeat(64), reportBodyDigest: "b".repeat(64), commentId: "501",
+    postcheck: { baseSha: manifest.snapshot.baseSha, headSha: manifest.snapshot.headSha, observedAt: instant } })
+}
+
+const scopeOptions = (checkpoint: ReturnType<typeof contextCheckpoint> | null = null, requiredPaths: string[] = []) => ({
+  scope: { checkpoint, requiredPaths, fingerprint: fingerprintFixture(), rebuildReceiptPresent: false },
+})
+
+test("incremental patches cite the checkpoint while snapshot trees and old-finding material keep their own sources", async () => {
+  const { root, repo } = await repository()
+  try {
+    await writeFile(join(repo, "changed.txt"), "base value\n")
+    await writeFile(join(repo, "Old.java"), "class Old {}\n")
+    const base = commit(repo, "base")
+    await writeFile(join(repo, "changed.txt"), "first value\n")
+    await writeFile(join(repo, "temporary.txt"), "created at checkpoint\n")
+    const firstHead = commit(repo, "first complete snapshot")
+    const first = await prepareContext({ repo, base, head: firstHead, out: join(root, "first") }, undefined, undefined, scopeOptions())
+    const checkpoint = contextCheckpoint(first)
+    await writeFile(join(repo, "changed.txt"), "second value\n")
+    git(repo, "mv", "Old.java", "Renamed.java")
+    git(repo, "rm", "temporary.txt")
+    const head = commit(repo, "later snapshot")
+    const out = join(root, "incremental")
+    const manifest = await prepareContext({ repo, base, head, out }, undefined, undefined, scopeOptions(checkpoint, ["Old.java"]))
+    expect(manifest.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: head })
+    expect(manifest.snapshot).toEqual({ baseSha: base, headSha: head, mergeBaseSha: base })
+    expect(manifest.changes.every(({ sourceSha }) => sourceSha === firstHead)).toBe(true)
+    const changed = manifest.changes.find(({ newPath }) => newPath === "changed.txt")!
+    const patch = await readFile(join(out, changed.patch!), "utf8")
+    expect(patch).toContain("-first value")
+    expect(patch).toContain("+second value")
+    expect(patch).not.toContain("-base value")
+    expect(await readFile(join(out, "material/merge-base/changed.txt"), "utf8")).toBe("base value\n")
+    expect(await readFile(join(out, "material/head/Renamed.java"), "utf8")).toBe("class Old {}\n")
+    expect(manifest.changes.find(({ oldPath }) => oldPath === "temporary.txt")?.included).toBe(true)
+    expect(manifest.status).toBe("complete")
+    const same = await prepareContext({ repo, base, head: firstHead, out: join(root, "same") }, undefined, undefined, scopeOptions(checkpoint, ["Old.java"]))
+    expect(same.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: firstHead })
+    expect(same.changes).toEqual([])
+    expect(same.files.some(({ side, path, included }) => side === "head" && path === "Old.java" && included)).toBe(true)
+    const missing = await prepareContext({ repo, base, head, out: join(root, "missing") }, undefined, undefined, scopeOptions(checkpoint, ["Missing.java"]))
+    expect(missing.status).toBe("partial")
+    expect(missing.coverage.omittedPaths).toContain("Missing.java")
+    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-material.json"), `${JSON.stringify({ base, firstHead, head, checkpoint, manifest, patch, same, missing }, null, 2)}\n`)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("real Git scope fallback handles missing objects, force pushes, base changes, rules and fingerprint changes", async () => {
+  const { root, repo } = await repository()
+  try {
+    await writeFile(join(repo, "changed.txt"), "base\n")
+    await writeFile(join(repo, "REVIEW.md"), "Base rules.\n")
+    const base = commit(repo, "base")
+    await writeFile(join(repo, "changed.txt"), "first\n")
+    const firstHead = commit(repo, "first")
+    const first = await prepareContext({ repo, base, head: firstHead, out: join(root, "first") }, undefined, undefined, scopeOptions())
+    const checkpoint = contextCheckpoint(first)
+    await writeFile(join(repo, "changed.txt"), "next\n")
+    const head = commit(repo, "next")
+    const records: Awaited<ReturnType<typeof prepareContext>>[] = []
+    const run = async (label: string, options = scopeOptions(checkpoint), selectedBase = base, selectedHead = head) => {
+      const manifest = await prepareContext({ repo, base: selectedBase, head: selectedHead, out: join(root, label) }, undefined, undefined, options)
+      records.push(manifest)
+      return manifest
+    }
+    expect((await run("missing", scopeOptions({ ...checkpoint, snapshot: { ...checkpoint.snapshot, headSha: "e".repeat(40) }, postcheck: { ...checkpoint.postcheck, headSha: gitShaSchema.parse("e".repeat(40)) } }))).scope)
+      .toMatchObject({ kind: "full", fallbackReason: "history-missing", fromSha: base })
+    expect((await run("new-base", scopeOptions(checkpoint), firstHead)).scope).toMatchObject({ fallbackReason: "base-changed" })
+    expect((await run("merge-base", scopeOptions({ ...checkpoint, snapshot: { ...checkpoint.snapshot, mergeBaseSha: firstHead } }))).scope).toMatchObject({ fallbackReason: "merge-base-changed" })
+    const changedConfig = scopeOptions(checkpoint)
+    changedConfig.scope.fingerprint.modelId = "different-model"
+    expect((await run("fingerprint", changedConfig)).scope).toMatchObject({ fallbackReason: "config-changed" })
+    expect((await run("absent", scopeOptions())).scope).toMatchObject({ fallbackReason: "no-checkpoint", fromSha: base })
+    git(repo, "switch", "--quiet", "-c", "force-push", base)
+    await writeFile(join(repo, "changed.txt"), "replacement\n")
+    const forcedHead = commit(repo, "replacement history")
+    expect((await run("force", scopeOptions(checkpoint), base, forcedHead)).scope).toMatchObject({ fallbackReason: "non-ancestor" })
+    await writeFile(join(repo, "REVIEW.md"), "Updated base rules.\n")
+    const rulesBase = commit(repo, "new rules")
+    const rules = await run("rules", scopeOptions(checkpoint), rulesBase, rulesBase)
+    expect(rules.scope).toMatchObject({ fallbackReason: "config-changed" })
+    expect(rules.instructions?.sourceSha).toBe(rulesBase)
+    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-fallbacks.json"), `${JSON.stringify({ base, firstHead, head, forcedHead, records }, null, 2)}\n`)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })

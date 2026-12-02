@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { z } from "zod"
-import { prepareContext, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
+import { prepareContext, type ScopePreparationOptions, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
 import { buildDiscoveryPrompts, DiscoveryFailure, runDiscoveryAndVerification, type DiscoveryVerificationResult, type DiscoveryWorker } from "./discovery"
 import type { Candidate, ReviewResult, Verification } from "./contracts"
 import type { Failure, PhaseCheckpoint, PrReviewResult } from "./pr-contracts"
@@ -16,6 +16,7 @@ import { hashProductSources } from "./product-identity"
 const packagePath = new URL("../package.json", import.meta.url)
 
 export type ReviewRun = {
+  context: ContextManifest
   artifacts: RunArtifacts
   discovery?: DiscoveryVerificationResult
   // A terminal runtime failure keeps its typed classification and every validated stage output so
@@ -31,6 +32,7 @@ export type ReviewRun = {
 }
 
 export type ReviewOptions = {
+  scope?: ScopePreparationOptions
   runWorker?: DiscoveryWorker
   configuration?: ReturnType<typeof loadModelConfiguration>
   getModelConfiguration?: () => ReturnType<typeof loadModelConfiguration>
@@ -81,7 +83,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
     { ...input, out: runDirectory },
     options.limits,
     phaseDeadlines.prepareInitEpochMs,
-    { gitEnvironment: options.gitEnvironment, signal },
+    { gitEnvironment: options.gitEnvironment, signal, scope: options.scope },
   ), phaseDeadlines.prepareInitEpochMs)
   if (exported.kind === "timed-out") throw new BudgetExhaustedError("review exceeded the run deadline during preparation", "prepare-init")
   const context = exported.value
@@ -159,7 +161,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
       sdkVersion: pkgJson.dependencies["@opencode/sdk"],
       configHash: createHash("sha256").update(JSON.stringify(runConfig)).digest("hex"),
     })
-  const run: ReviewRun = { artifacts, discovery, failure: failureData, runDirectory }
+  const run: ReviewRun = { context, artifacts, discovery, failure: failureData, runDirectory }
   const finalizeReplay = options.finalizeReplay
   let result: ReviewResult | PrReviewResult = artifacts.result
   if (finalizeReplay) {

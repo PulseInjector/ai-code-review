@@ -1,4 +1,7 @@
+import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
 import { buildStateProposal, stateProposalSchema, stateCoreSchema, commentReceiptSchema, type StateProposal } from "./state"
+import { createReviewFingerprint, normalizeCredentialFreeEndpoint } from "./state"
+import { reviewFingerprintInputSchema, type ReviewFingerprintInput } from "./scope"
 import { canonicalJson, hashJson } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { constants, renameSync } from "node:fs"
@@ -38,17 +41,20 @@ export const configRecordSchema = z.discriminatedUnion("kind", [
     sourceSha: gitShaSchema,
     sourceDigest: digestSchema,
     effectiveDigest: digestSchema,
+    limits: z.strictObject({ maxChangedFiles: z.int().nonnegative(), maxPatchBytes: z.int().nonnegative(), maxSnapshotBytes: z.int().nonnegative() }),
   }),
   z.strictObject({
     kind: z.literal("product-default"),
     sourceDigest: digestSchema,
     effectiveDigest: digestSchema,
+    limits: z.strictObject({ maxChangedFiles: z.int().nonnegative(), maxPatchBytes: z.int().nonnegative(), maxSnapshotBytes: z.int().nonnegative() }),
   }),
 ])
 
 export const modelRecordSchema = z.strictObject({
   providerId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
   modelId: z.string().trim().min(1).max(256),
+  endpoint: z.string().transform(normalizeCredentialFreeEndpoint),
 })
 
 export const backupReceiptSchema = z.discriminatedUnion("kind", [
@@ -91,6 +97,7 @@ export const runManifestFileSchema = z.strictObject({
   model: modelRecordSchema.nullable(),
   result: resultReceiptSchema,
   proposalDigest: digestSchema.nullable(),
+  fingerprintInput: reviewFingerprintInputSchema.nullable(),
   artifactName: z.string().regex(/^ai-code-review-handoff-[1-9][0-9]{0,19}-[1-9][0-9]{0,6}$/).nullable(),
   replayArtifactName: z.string().regex(/^ai-code-review-replay-[1-9][0-9]{0,19}-[1-9][0-9]{0,6}$/).nullable(),
   completedAt: instantSchema,
@@ -108,8 +115,10 @@ export type PrHandoffInput = {
   backup: z.infer<typeof backupReceiptSchema>
   backupBody: string | null
   stateInput: { receipt: z.infer<typeof commentReceiptSchema>; prior: z.infer<typeof stateCoreSchema> | null; feedbackDigest: Sha256 } | null
+  fingerprintInput: ReviewFingerprintInput | null
+  effectiveLimits: ReviewLimits | null
   configSource: FixedRepository["configSource"] | null
-  model: { providerId: string; modelId: string } | null
+  model: z.infer<typeof modelRecordSchema> | null
   artifactName: string | null
   replayArtifactName: string | null
   completedAt: string
@@ -195,6 +204,13 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
         inputReceipt: proposal.inputReceipt, prior: proposal.prior, feedbackDigest: proposal.feedbackDigest,
         reviewFingerprint: proposal.reviewFingerprint, result: result.outcome.result })
       if (canonicalJson(reduced) !== canonicalJson(proposal)) fail("artifact-invalid", "the proposal does not equal the publisher reduction")
+      if (manifest.fingerprintInput === null || createReviewFingerprint(manifest.fingerprintInput) !== proposal.reviewFingerprint ||
+        manifest.fingerprintInput.productSourceDigest !== manifest.versions.programHash || manifest.fingerprintInput.sdkVersion !== manifest.versions.sdk ||
+        manifest.fingerprintInput.discoverPromptDigest !== manifest.versions.discoverPrompt || manifest.fingerprintInput.verifyPromptDigest !== manifest.versions.verifyPrompt ||
+        manifest.fingerprintInput.budgetPolicyVersion !== "segment-2-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 300_000 ||
+        manifest.config === null || canonicalJson(manifest.fingerprintInput.limits) !== canonicalJson(manifest.config.limits) ||
+        manifest.model !== null && (manifest.fingerprintInput.modelId !== manifest.model.modelId || manifest.fingerprintInput.providerId !== manifest.model.providerId ||
+        manifest.fingerprintInput.endpoint !== manifest.model.endpoint)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, model, and scope")
     }
   } else if (result.proposal !== null) fail("artifact-invalid", "failed and skipped analysis cannot apply state proposals")
   if (result.completedAt !== manifest.completedAt) fail("artifact-invalid", "result and manifest completion times differ")
@@ -257,6 +273,7 @@ const REPLAY_FILES = [
   "result.json", "manifest.json", "report.md", "input.json", "candidates.json", "verifications.json",
   "sessions.json", "tool-trace.json", "timing.json", "usage.json", "cleanup.json", "configuration.json",
   "prompts.json", "versions.json", "previous-comment.json", "state-proposal.json", "requests.json", "coverage.json",
+  "work-plan.json",
 ] as const
 const OMITTIONS_FILE = "artifact-omissions.json"
 
@@ -277,7 +294,7 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
   const proposal = outcome.kind === "reviewed" && stateInput !== null ? buildStateProposal({
     identity: input.identity, execution: input.execution, ...stateInput,
     inputReceipt: stateInput.receipt,
-    reviewFingerprint: hashJson({ versions: outcome.result.versions, model: input.model }), result: outcome.result,
+    reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result,
   }) : null
   return reviewResultFileSchema.parse({
     schemaVersion: 2, identity: input.identity, execution: input.execution, captured: input.captured,
@@ -287,6 +304,7 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
 
 function configRecordFor(input: PrHandoffInput, outcome: PrOutcome): z.infer<typeof configRecordSchema> | null {
   if (input.configSource === null || outcome.kind !== "reviewed") return null
+  if (input.effectiveLimits === null) throw new Error("reviewed handoff requires its effective limits")
   const effectiveDigest = digestSchema.parse(outcome.result.versions.config)
   if (input.configSource.kind === "base-blob") {
     return configRecordSchema.parse({
@@ -295,12 +313,14 @@ function configRecordFor(input: PrHandoffInput, outcome: PrOutcome): z.infer<typ
       sourceSha: input.configSource.sha,
       sourceDigest: input.configSource.digest,
       effectiveDigest,
+      limits: input.effectiveLimits,
     })
   }
   return configRecordSchema.parse({
     kind: "product-default",
     sourceDigest: input.configSource.digest,
     effectiveDigest,
+    limits: input.effectiveLimits,
   })
 }
 
@@ -581,6 +601,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
         model: input.model,
         result: { name: HANDOFF_RESULT_FILE_NAME, bytes: resultBytes.byteLength, sha256: sha256(resultBytes) },
         proposalDigest: resultFile.proposal === null ? null : hashJson(resultFile.proposal),
+        fingerprintInput: outcome.kind === "reviewed" ? input.fingerprintInput : null,
         artifactName: input.execution.kind === "actions" ? `ai-code-review-handoff-${input.execution.workflowRunId}-${input.execution.attempt}` : null,
         replayArtifactName: input.execution.kind === "actions" ? `ai-code-review-replay-${input.execution.workflowRunId}-${input.execution.attempt}` : null,
         completedAt: input.completedAt,
@@ -856,6 +877,8 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
         identity: expected.identity,
         baseSha: manifest.captured.baseSha,
         headSha: manifest.captured.headSha,
+        ...(result.proposal === null ? {} : { discoveryFromSha: gitShaSchema.parse(result.proposal.scope.fromSha) }),
+        ...(manifest.config?.kind === "base-blob" ? { configurationPath: manifest.config.path } : {}),
         sources: runReferences(result.outcome).map(({ side, path }) => ({ side, path })),
         budget,
         stage: "publish",
@@ -865,6 +888,21 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
     }
     if (fixedEvidence.mergeBaseSha !== manifest.captured.mergeBaseSha) {
       return admissionForFailure("artifact-provenance", "the manifest merge base does not match the fixed Git objects")
+    }
+    if (result.outcome.kind === "reviewed" && manifest.fingerprintInput?.baseRulesDigest !== fixedEvidence.baseRulesDigest) {
+      return admissionForFailure("artifact-provenance", "fingerprint rules digest differs from the frozen base rules")
+    }
+    if (result.outcome.kind === "reviewed") {
+      let limits: ReviewLimits
+      if (manifest.config?.kind === "base-blob") {
+        if (fixedEvidence.configuration === null || fixedEvidence.configuration.path !== manifest.config.path || sha256(fixedEvidence.configuration.bytes) !== manifest.config.sourceDigest) return admissionForFailure("artifact-provenance", "the frozen configuration differs from its source receipt")
+        limits = reviewLimitsSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fixedEvidence.configuration.bytes)))
+      } else {
+        const bytes = await readFile(productReviewConfigPath)
+        if (manifest.config === null || sha256(bytes) !== manifest.config.sourceDigest) return admissionForFailure("artifact-provenance", "the product default configuration differs from its source receipt")
+        limits = reviewLimitsSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)))
+      }
+      if (manifest.fingerprintInput === null || canonicalJson(limits) !== canonicalJson(manifest.fingerprintInput.limits) || canonicalJson(limits) !== canonicalJson(manifest.config?.limits)) return admissionForFailure("artifact-provenance", "effective review limits differ from the frozen configuration")
     }
   }
 

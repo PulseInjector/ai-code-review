@@ -1,4 +1,5 @@
-import { buildStateProposal, commentReceiptSchema } from "./state"
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
+import { createReviewFingerprint, buildStateProposal, commentReceiptSchema } from "./state"
 import { hashJson } from "./canonical-json"
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
@@ -44,6 +45,7 @@ const versions = { program: hex64("b"), sdk: "2.2.7", config: hex64("f"), discov
 const reviewedResult = (overrides: Record<string, unknown> = {}) => ({
   runId: actionsRunId,
   snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
+  scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
   status: "complete",
   issues: [],
   coverage: { includedPaths: ["src/OrderService.java"], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
@@ -61,7 +63,7 @@ const rawResultFile = (outcome: Record<string, unknown> = { kind: "reviewed", re
   outcome,
   backup: { kind: "absent" },
   proposal: outcome.kind === "reviewed" ? buildStateProposal({ identity: identitySchema.parse(identity), execution: actionsExecutionSchema.parse(rawActionsExecution), inputReceipt: { kind: "absent" }, prior: null,
-    feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")), result: reviewedOutcome(outcome) }) : null,
+    feedbackDigest: hashJson([]), reviewFingerprint: reviewedOutcome(outcome).scope.reviewFingerprint, result: reviewedOutcome(outcome) }) : null,
   completedAt: instant,
 })
 function reviewedOutcome(outcome: unknown) {
@@ -78,10 +80,11 @@ const rawManifest = {
     productCommit: sha, programHash: hex64("b"), bun: "1.4.4", sdk: "2.2.7", plugin: "2.2.7",
     discoverPrompt: hex64("c"), verifyPrompt: hex64("d"),
   },
-  config: { kind: "base-blob", path: "review.config.json", sourceSha: sha, sourceDigest: hex64("e"), effectiveDigest: hex64("f") },
-  model: { providerId: "openai", modelId: "gpt-test" },
+  config: { kind: "base-blob", path: "review.config.json", sourceSha: sha, sourceDigest: hex64("e"), effectiveDigest: hex64("f"), limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 } },
+  model: { endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-test" },
   result: { name: "review-result.json", bytes: 2_048, sha256: hex64("0") },
   proposalDigest: hashJson(rawResultFile().proposal),
+  fingerprintInput: fingerprintFixture(),
   artifactName: `ai-code-review-handoff-${runId}-1000000`,
   replayArtifactName: `ai-code-review-replay-${runId}-1000000`,
   completedAt: instant,
@@ -92,7 +95,7 @@ const parsedResult = (outcome?: Record<string, unknown>, overrides: Record<strin
   const ex = raw.execution.kind === "actions" ? actionsExecutionSchema.parse(raw.execution) : localExecutionSchema.parse(raw.execution)
   raw.proposal = actual.kind === "reviewed" ? buildStateProposal({ identity: identitySchema.parse(raw.identity), execution: ex,
     inputReceipt: backupReceiptSchema.parse(raw.backup).kind === "captured" ? commentReceiptSchema.parse(raw.backup) : { kind: "absent" },
-    prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")), result: actual.result }) : null
+    prior: null, feedbackDigest: hashJson([]), reviewFingerprint: actual.result.scope.reviewFingerprint, result: actual.result }) : null
   return reviewResultFileSchema.parse(raw)
 }
 const parsedManifest = (overrides: Record<string, unknown> = {}) =>
@@ -190,7 +193,7 @@ test("a maximum reviewed result file stays inside the 512 KiB result cap with a 
     captured: maxCaptured,
     backup: { kind: "absent" },
     proposal: buildStateProposal({ identity: identitySchema.parse(maxIdentity), execution: actionsExecutionSchema.parse(maxExecution),
-      inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digestSchema.parse(hex64("b")),
+      inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }).reviewFingerprint,
       result: reviewedOutcome({ kind: "reviewed", result: reviewedResult({ issues }) }) }),
     completedAt: maxInstant,
   })
@@ -264,7 +267,7 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
     execution: { ...rawActionsExecution, triggeredAt: maxInstant, startedAt: maxInstant },
     captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: maxInstant },
     config: { ...rawManifest.config, path: "c".repeat(1_024) },
-    model: { providerId: "m".repeat(64), modelId: "g".repeat(256) },
+    model: { endpoint: "https://example.invalid/v1", providerId: "m".repeat(64), modelId: "g".repeat(256) },
     result: { name: "review-result.json", bytes: HANDOFF_RESULT_BYTE_LIMIT, sha256: hex64("0") },
     completedAt: maxInstant,
   })
@@ -288,9 +291,9 @@ test("artifact names follow the exact run and attempt pattern", () => {
 })
 
 test("the model record captures configured identity, not usage", () => {
-  expect(modelRecordSchema.parse({ providerId: "openai", modelId: " gpt-x " }).modelId).toBe("gpt-x")
-  expect(() => modelRecordSchema.parse({ providerId: "openai", modelId: "gpt-x", inputTokens: 10 })).toThrow()
-  expect(() => modelRecordSchema.parse({ providerId: "-openai", modelId: "gpt-x" })).toThrow()
+  expect(modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "openai", modelId: " gpt-x " }).modelId).toBe("gpt-x")
+  expect(() => modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-x", inputTokens: 10 })).toThrow()
+  expect(() => modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "-openai", modelId: "gpt-x" })).toThrow()
 })
 
 test("backup receipts carry comment identity or an admission failure code", () => {
@@ -410,8 +413,10 @@ async function validHandoffInput(overrides: Partial<PrHandoffInput> = {}): Promi
       versions: { program: programHash, sdk: "2.2.7", config: hex64("f"), ...promptHashes },
     },
   })
+  const fingerprintInput = fingerprintFixture({ productSourceDigest: programHash, discoverPromptDigest: promptHashes.discoverPrompt, verifyPromptDigest: promptHashes.verifyPrompt })
+  if (outcome.kind === "reviewed") outcome.result.scope = scopeFixture(outcome.result.snapshot, createReviewFingerprint(fingerprintInput))
   const fixedSha = gitShaSchema.parse(sha)
-  const sourceDigest = digestSchema.parse(hex64("e"))
+  const sourceDigest = digestSchema.parse(createHash("sha256").update(JSON.stringify(fingerprintInput.limits)).digest("hex"))
   const defaults: PrHandoffInput = {
     identity: parsedIdentity,
     execution,
@@ -419,9 +424,11 @@ async function validHandoffInput(overrides: Partial<PrHandoffInput> = {}): Promi
     outcome,
     backup: backupReceiptSchema.parse({ kind: "absent" }),
     backupBody: null,
+    fingerprintInput,
+    effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 },
     stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) },
     configSource: { kind: "base-blob", path: "review.config.json", sha: fixedSha, digest: sourceDigest },
-    model: { providerId: "openai", modelId: "gpt-test" },
+    model: { endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-test" },
     artifactName: `ai-code-review-handoff-${runId}-1000000`,
     replayArtifactName: `ai-code-review-replay-${runId}-1000000`,
     completedAt: instant,
@@ -477,7 +484,7 @@ function admissionReader(input: PrHandoffInput, overrides: Partial<GitHubReader>
       }
     },
     async readFixedSnapshot() {
-      return { mergeBaseSha: fixedMergeBase, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
+      return { mergeBaseSha: fixedMergeBase, baseRulesDigest: null, configuration: input.configSource?.kind === "base-blob" ? { path: input.configSource.path, bytes: Buffer.from(JSON.stringify(input.effectiveLimits)) } : null, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
     },
     async readFixedLines() { return sourceReference.excerpt },
     ...overrides,

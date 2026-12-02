@@ -1,3 +1,4 @@
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { initializeState } from "./state"
 import { expect, test } from "bun:test"
 import { canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
@@ -11,7 +12,7 @@ const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "c".repeat(40) }
 const digest = "d".repeat(64)
 function rawState(status: "complete" | "partial" = "complete") {
-  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 2, identity, lastReport: { status, snapshot, execution, resultDigest: digest, completedAt: instant, issues: [],
+  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 2, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
     coverage: { included: 2, omitted: 0, unverified: 0, unpublished: 0 }, usage: { kind: "known", inputTokens: 10, outputTokens: 20 }, durationMs: 25, summarized: false },
   lastAttempt: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest, artifactDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
 }
@@ -61,7 +62,12 @@ Covered base: ${snapshot.baseSha}. Covered head: ${snapshot.headSha}.
 
 Coverage: 2 included, 0 omitted, 0 unverified, 0 unpublished.
 Usage: 10 input tokens, 20 output tokens.
-Duration: 25 ms.`
+Duration: 25 ms.
+
+Discovery range: ${snapshot.mergeBaseSha}..${snapshot.headSha} (full; no-checkpoint).
+No additional fallback conditions.
+Review fingerprint: ${scopeFixture(snapshot).reviewFingerprint}.
+Prior checkpoint: none.`
 
 test.each(["complete", "partial"] as const)("%s zero findings has its exact visible golden text", (status) => {
   expect(renderCommentBody(state(status)).split("\n\n<!-- ai-code-review-state:v1")[0]).toBe(zeroVisible(status))
@@ -223,7 +229,7 @@ test("oversized visible citations become digests of the canonical original refer
   expect(parseStateBlock(rendered.body)).toEqual(rendered.state)
 })
 
-test("maximum legal identities, URLs, IDs, and failure text fit the minimal retained state", () => {
+test("oversized retained metadata fails without shrinking the previous report", () => {
   const maxIdentity = identitySchema.parse({ repositoryId: "9".repeat(20), repository: `${"o".repeat(39)}/${"r".repeat(100)}`, pr: 2_147_483_647 })
   const maxTime = "2026-11-21T23:59:59.999999999+14:00"
   const prior = actionsExecutionSchema.parse({ ...execution, triggeredAt: maxTime, startedAt: maxTime, trigger: { kind: "pull-request", action: "ready_for_review" }, workflowRunId: "9".repeat(20), reviewRunId: `gh-${"9".repeat(20)}-999999`, attempt: 999_999,
@@ -233,10 +239,9 @@ test("maximum legal identities, URLs, IDs, and failure text fit the minimal reta
     lastReport: { ...rawState().lastReport, execution: prior, completedAt: maxTime, durationMs: Number.MAX_SAFE_INTEGER, coverage: { included: Number.MAX_SAFE_INTEGER, omitted: Number.MAX_SAFE_INTEGER, unverified: 8, unpublished: 8 }, usage: { kind: "known", inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }, issues: Array.from({ length: 5 }, (_, i) => ({ ...issue(i + 1, ""), summarized: true, location: { kind: "artifact", referenceDigest: digest } })), summarized: true },
     lastAttempt: { status: "failed", execution: current, snapshot, resultDigest: digest, artifactDigest: digest, freshness: { kind: "not-reviewed" }, failure: { code: "github-unavailable", stage: "publish", message: "\u0000".repeat(2_000) } },
     duplicateCommentIds: Array.from({ length: 20 }, (_, i) => `${"9".repeat(18)}${String(i + 1).padStart(2, "0")}`), additionalDuplicateCount: Number.MAX_SAFE_INTEGER })
-  const rendered = renderComment(maximum)
-  expect(parseStateBlock(rendered.body)).toEqual(rendered.state)
-  expect(Buffer.byteLength(canonicalJson(rendered.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
-  expect(rendered.state.lastReport).not.toBeNull()
+  const original = canonicalJson(maximum)
+  expect(() => renderComment(maximum)).toThrow("minimal comment state")
+  expect(canonicalJson(maximum)).toBe(original)
 })
 
 test("unexpected minimal serialization overflow fails and preserves its input report", () => {

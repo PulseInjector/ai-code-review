@@ -48,8 +48,9 @@ export class DiscoveryFailure extends Error {
 function discoveryContext(context: ContextManifest) {
   return {
     snapshot: context.snapshot,
-    changes: context.changes.map(({ status, oldPath, newPath, included, patch, reason }) => ({
-      status, oldPath, newPath, included, patch: patch?.replace(/^material\//u, ""), reason,
+    scope: context.scope,
+    changes: context.changes.map(({ status, oldPath, newPath, sourceSha, included, patch, reason }) => ({
+      status, oldPath, newPath, sourceSha, included, patch: patch?.replace(/^material\//u, ""), reason,
     })),
     files: context.files.filter(({ included }) => included).map(({ side, path }) => ({ side, path })),
     coverage: context.coverage,

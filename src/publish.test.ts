@@ -1,4 +1,5 @@
-import { buildStateProposal, coreOf } from "./state"
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
+import { createReviewFingerprint, buildStateProposal, coreOf } from "./state"
 import { hashJson, hashText } from "./canonical-json"
 import { afterEach, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
@@ -30,7 +31,7 @@ function execution(id = "1234", attempt = 1, triggeredAt = time): ActionsExecuti
     triggeredAt, startedAt: triggeredAt, runUrl: `https://github.com/owner/repo/actions/runs/${id}` })
 }
 function reviewed(ex: ActionsExecution = execution(), status: "complete" | "partial" = "complete"): PrOutcome {
-  return prOutcomeSchema.parse({ kind: "reviewed", result: { runId: ex.reviewRunId, snapshot, status, issues: [],
+  return prOutcomeSchema.parse({ kind: "reviewed", result: { runId: ex.reviewRunId, snapshot, scope: scopeFixture(snapshot, digest), status, issues: [],
     coverage: { includedPaths: ["src/Example.java"], omittedPaths: [], unverifiedCandidateIds: status === "partial" ? ["C-1"] : [], unpublishedCandidateIds: [], notes: [] },
     stageErrors: [], usage: { kind: "known", inputTokens: 1, outputTokens: 2 },
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 25 } })
@@ -208,6 +209,8 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   const ex = execution()
   const programHash = await hashProductSources()
   const prompts = await hashPromptTemplates()
+  const configDigest = hashText(await readFile(new URL("../review.config.json", import.meta.url), "utf8"))
+  const fingerprintInput = fingerprintFixture({ productSourceDigest: programHash, discoverPromptDigest: prompts.discoverPrompt, verifyPromptDigest: prompts.verifyPrompt, providerId: "fake", modelId: "fake" })
   const raw = reviewed(ex, outcomeKind === "partial" || outcomeKind === "partial-timeout" ? "partial" : "complete")
   if (raw.kind !== "reviewed") throw new Error("fixture needs a usable result")
   if (outcomeKind === "partial-timeout") raw.result.stageErrors.push({ code: "verification-timeout", stage: "verification", message: "verification exceeded its deadline" })
@@ -217,6 +220,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
       citations: [{ side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" }] },
     verification: { candidateId: "C-1", decision: "keep", reason: "v".repeat(2_000), evidence: [{ side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" }] },
   })
+  raw.result.scope = scopeFixture(snapshot, createReviewFingerprint(fingerprintInput))
   raw.result.versions = { ...raw.result.versions, program: programHash, ...{ discoverPrompt: prompts.discoverPrompt, verifyPrompt: prompts.verifyPrompt } }
   const outcome: PrOutcome = outcomeKind === "failed"
     ? { kind: "failed", snapshot, failure: { code: "runtime-init", stage: "initialization", message: failureMessage } }
@@ -224,7 +228,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   let packageDirectory = join(directory, "missing")
   if (outcomeKind !== "missing") {
     const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
-      backup: { kind: "absent" }, backupBody: null, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest }, model: { providerId: "fake", modelId: "fake" },
+      backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, model: { endpoint: "https://example.invalid/v1", providerId: "fake", modelId: "fake" },
       artifactName: null, replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
     if (written.handoffDirectory === null) throw new Error(`handoff fixture failed: ${canonicalJson(written)}`)
     packageDirectory = written.handoffDirectory
@@ -244,7 +248,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
     },
     async readWorkflow() { control.workflowCalls += 1; return control.workflow },
     async prepareFixedRepository() { throw new Error("publish must not prepare a review") },
-    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
+    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, baseRulesDigest: null, configuration: null, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
     async readFixedLines() { throw new Error("zero issues need no citation lines") },
     async readArtifactReceipt() { return control.missing ? null : { id: "1", name: `ai-code-review-handoff-${ex.workflowRunId}-${ex.attempt}`, workflowRunId: ex.workflowRunId, bytes: 1, expired: false, digest: null } },
     async readProductComment() {
@@ -284,8 +288,8 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
       }
       for (const child of ["handoff", "replay", "replay-export"]) await rm(join(directory, child), { recursive: true, force: true })
       const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
-        backup: receipt, backupBody: priorComment?.body ?? null, stateInput: { receipt, prior, feedbackDigest: control.feedbackDigest },
-        configSource: { kind: "product-default", digest }, model: { providerId: "fake", modelId: "fake" }, artifactName: null,
+        backup: receipt, backupBody: priorComment?.body ?? null, fingerprintInput, effectiveLimits: fingerprintInput.limits, stateInput: { receipt, prior, feedbackDigest: control.feedbackDigest },
+        configSource: { kind: "product-default", digest: configDigest }, model: { endpoint: "https://example.invalid/v1", providerId: "fake", modelId: "fake" }, artifactName: null,
         replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
       if (written.handoffDirectory === null) throw new Error("fixture could not freeze review state")
     }

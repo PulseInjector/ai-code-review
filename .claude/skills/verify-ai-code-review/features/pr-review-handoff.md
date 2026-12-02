@@ -6,7 +6,7 @@ The PR review command reviews a GitHub pull request by owner/name and number, ca
 
 - `pr-review-grammar` parses the review subcommand with canonical PR text and a relative config path.
 - `pr-review-skip` skips without model work for draft, closed, fork, and unchanged PRs with no due findings while still writing a handoff.
-- `pr-review-handoff` commits exactly `review-result.json` and `run-manifest.json` through a staging rename with byte caps.
+- `pr-review-handoff` commits exactly `review-result.json` and `run-manifest.json` through a staging rename with byte caps. The manifest binds fingerprint inputs to the frozen base rules, effective limits, model endpoint, product source, SDK, and prompt templates.
 - `pr-review-replay` exports the allowlisted replay copy with a 64 MiB cap and exact omission records. The export includes state proposals and request records.
 
 ## How to get to it (user POV)
@@ -25,6 +25,7 @@ Preconditions:
 - **Grammar and rejection.** `bun run review -- review --help` exits `0` with the full syntax. `--pr 017` exits `1` with `--pr must be a positive decimal number` and no output directory.
 - **Dispatch journeys.** The unit tests drive the production dispatcher with injected adapters: a draft PR proves a skip with no model or worker calls, a fake worker with one candidate and one keep proves a reviewed result, a capture 404 proves a failed outcome with no handoff, and seven journeys cover complete, partial, skipped, capture failure, preparation failure, runtime failure, and interrupted partial through real parsing, one stdout line, and exit mapping.
 - **Proof.** For a captured run the handoff directory holds exactly two regular files; the replay export matches the allowlist; `replayIncomplete` is `false` unless bytes were omitted.
+- **Scope proof.** The publisher recomputes the fingerprint, verifies the frozen configuration and base-rules digest, and validates incremental ancestry and citations.
 
 ## Gotchas
 

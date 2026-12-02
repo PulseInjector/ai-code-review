@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { reviewScopeSchema } from "./scope"
 
 const shaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
 export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
@@ -134,6 +135,7 @@ export const terminalResultPublishesNoIssues = (result: { status: string; issues
 export const reviewResultObjectSchema = z.strictObject({
   runId: identifierSchema,
   snapshot: snapshotSchema,
+  scope: reviewScopeSchema.nullable(),
   status: z.enum(["complete", "partial", "failed", "skipped"]),
   issues: z.array(verifiedIssueSchema).max(MAX_PUBLISHED_ISSUES),
   coverage: coverageSchema,

@@ -1,4 +1,4 @@
-import { hashJson } from "./canonical-json"
+import { hashJson, hashText } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -173,7 +173,7 @@ export type CommentObservation =
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
-export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; changedHeadPaths: string[]; sources: FixedSource[] }
+export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; sources: FixedSource[] }
 
 export interface GitHubReader {
   capturePullRequest(input: { repository: string; pr: number; budget: ExecutionBudget; stage?: Stage }): Promise<PullRequestCapture>
@@ -181,7 +181,7 @@ export interface GitHubReader {
   prepareFixedRepository(input: { captured: PullRequestCapture; configPath: string; budget: ExecutionBudget; stage?: Stage }): Promise<FixedRepository>
   readProductComment(input: { identity: PullRequestIdentity; budget: ExecutionBudget; stage?: Stage }): Promise<CommentObservation>
   readArtifactReceipt(input: { identity: PullRequestIdentity; execution: ActionsExecution; budget: ExecutionBudget; stage?: Stage }): Promise<ArtifactReceipt | null>
-  readFixedSnapshot(input: { identity: PullRequestIdentity; baseSha: GitSha; headSha: GitSha; sources?: Pick<FixedSource, "side" | "path">[]; budget: ExecutionBudget; stage?: Stage }): Promise<FixedSnapshotEvidence>
+  readFixedSnapshot(input: { identity: PullRequestIdentity; baseSha: GitSha; headSha: GitSha; discoveryFromSha?: GitSha; configurationPath?: string; sources?: Pick<FixedSource, "side" | "path">[]; budget: ExecutionBudget; stage?: Stage }): Promise<FixedSnapshotEvidence>
   readFixedLines(input: SourceLineRequest & { repository: string; budget: ExecutionBudget; stage?: Stage }): Promise<string>
 }
 
@@ -605,7 +605,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
       }
     },
 
-    async readFixedSnapshot({ identity, baseSha, headSha, sources = [], budget, stage = "publish" }): Promise<FixedSnapshotEvidence> {
+    async readFixedSnapshot({ identity, baseSha, headSha, discoveryFromSha, configurationPath, sources = [], budget, stage = "publish" }): Promise<FixedSnapshotEvidence> {
       const base = parseInput(gitShaSchema, baseSha, "fixed base commit")
       const head = parseInput(gitShaSchema, headSha, "fixed head commit")
       const parent = await mkdtemp(join(tmpdir(), "ai-code-review-snapshot-"))
@@ -613,17 +613,43 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         const directory = join(parent, "repo.git")
         const env = gitEnvironment(await writeAskPassHelper(parent))
         gitBytes({ args: ["init", "--bare", "--quiet", directory], env, budget, stage, label: "bare repository init", failureCode: "snapshot-fetch" })
-        await fetchFixedObjects({ directory, env, budget, stage, repository: identity.repository, objects: [base, head] })
+        const from = discoveryFromSha === undefined ? undefined : parseInput(gitShaSchema, discoveryFromSha, "discovery starting commit")
+        await fetchFixedObjects({ directory, env, budget, stage, repository: identity.repository, objects: [...new Set([base, head, ...(from === undefined ? [] : [from])])] })
         const mergeBase = gitText({
           args: ["-C", directory, "merge-base", base, head], env, budget, stage,
           label: "fixed merge-base computation", failureCode: "snapshot-fetch",
         })
         if (mergeBase === "") throw new GitHubError("the fixed base and head share no merge base", "snapshot-fetch")
+        if (from !== undefined && from !== mergeBase && gitText({ args: ["-C", directory, "merge-base", from, head], env, budget, stage,
+          label: "discovery ancestor validation", failureCode: "snapshot-fetch" }) !== from) throw new GitHubError("discovery scope is not an ancestor of the frozen head", "artifact-provenance")
         const changed = gitBytes({
-          args: ["-C", directory, "diff", "--name-only", "--diff-filter=ACMRT", "-z", mergeBase, head],
+          args: ["-C", directory, "diff", "--name-only", "--diff-filter=ACMRT", "-z", from ?? mergeBase, head],
           env, budget, stage, label: "fixed changed-path listing", failureCode: "snapshot-fetch",
         })
         const paths = strictDecoder.decode(changed).split("\0").filter((path) => path !== "")
+        const rulesEntry = literalTreeEntry({ directory, env, budget, stage, sha: base, path: "REVIEW.md", label: "frozen base rules", failureCode: "snapshot-fetch" })
+        let baseRulesDigest: Sha256 | null = null
+        if (rulesEntry !== null && rulesEntry.type === "blob" && rulesEntry.mode === "100644") {
+          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", rulesEntry.oid], env, budget, stage, label: "frozen base rules text", failureCode: "snapshot-fetch" })
+          if (bytes.byteLength <= 16_384 && !bytes.includes(0)) {
+            try {
+              const text = strictDecoder.decode(bytes)
+              if (!/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) baseRulesDigest = hashText(text)
+            } catch { /* Invalid base rules cannot become fingerprint text. */ }
+          }
+        }
+        let configuration: FixedSnapshotEvidence["configuration"] = null
+        if (configurationPath !== undefined) {
+          const path = parseInput(relativePathSchema, configurationPath, "frozen configuration path")
+          const entry = literalTreeEntry({ directory, env, budget, stage, sha: base, path, label: "frozen configuration", failureCode: "snapshot-fetch" })
+          if (entry === null || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError("the frozen configuration is absent or not a regular file", "artifact-provenance")
+          const sizeText = gitText({ args: ["-C", directory, "cat-file", "-s", entry.oid], env, budget, stage, label: "frozen configuration size", failureCode: "snapshot-fetch" })
+          const size = Number(sizeText)
+          if (!/^[0-9]+$/u.test(sizeText) || size > FIXED_CONFIG_BYTE_LIMIT) throw new GitHubError("the frozen configuration exceeds its byte limit", "artifact-provenance")
+          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", entry.oid], env, budget, stage, label: "frozen configuration bytes", failureCode: "snapshot-fetch" })
+          if (bytes.byteLength !== size) throw new GitHubError("the frozen configuration size changed", "artifact-provenance")
+          configuration = { path, bytes }
+        }
         const sourceFiles: FixedSource[] = []
         const sourceCache = new Map<string, string>()
         let totalBytes = 0
@@ -656,6 +682,8 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         }
         return {
           mergeBaseSha: parseInput(gitShaSchema, mergeBase, "computed merge base"),
+          baseRulesDigest,
+          configuration,
           changedHeadPaths: paths.map((path) => parseInput(relativePathSchema, path, "changed head path")),
           sources: sourceFiles,
         }

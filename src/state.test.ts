@@ -1,3 +1,5 @@
+import { createReviewFingerprint, normalizeCredentialFreeEndpoint, selectReviewScope } from "./state"
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { canonicalJson, hashJson, hashText } from "./canonical-json"
 import { commentIdSchema, digestSchema } from "./identity"
@@ -32,7 +34,7 @@ function state(core: StateCore = baseCore()): CommentState {
     duplicateCommentIds: [], additionalDuplicateCount: 0 })
 }
 function result(status: "complete" | "partial" = "complete", issues = [issue()]) {
-  const parsed = prOutcomeSchema.parse({ kind: "reviewed", result: { runId: execution.reviewRunId, snapshot, status, issues,
+  const parsed = prOutcomeSchema.parse({ kind: "reviewed", result: { runId: execution.reviewRunId, snapshot, scope: scopeFixture(snapshot, digest), status, issues,
     coverage: { includedPaths: [reference.path], omittedPaths: status === "partial" ? ["Other.java"] : [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
     stageErrors: [], usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 10 } })
@@ -148,6 +150,29 @@ test("complete first discovery may promote while partial discovery and due work 
   expect(() => stateProposalSchema.parse({ ...first, publicationReceipt: {} })).toThrow()
 })
 
+test("full-range fallback preserves the finding generation, IDs, decisions and allocation counter", () => {
+  const initial = proposal()
+  if (initial.kind !== "promotable") throw new Error("fixture requires a first complete checkpoint proposal")
+  const reportBodyDigest = hashText("report")
+  const checkpoint = completeCheckpointSchema.parse({ snapshot, scope: initial.scope, reviewFingerprint: initial.reviewFingerprint,
+    execution, resultDigest: initial.resultDigest, reportBodyDigest, commentId: "501",
+    postcheck: { baseSha: snapshot.baseSha, headSha: snapshot.headSha, observedAt: instant } })
+  const prior = stateCoreSchema.parse({ ...initial.draft, lastCompleteSnapshot: checkpoint })
+  const full = selectReviewScope({ baseSha: snapshot.baseSha, headSha: "e".repeat(40), mergeBaseSha: snapshot.mergeBaseSha,
+    checkpoint, rebuildReceiptPresent: false, historyAvailable: true, checkpointIsAncestor: true, reviewFingerprint: digestSchema.parse("e".repeat(64)) })
+  const nextResult = result("complete", [])
+  nextResult.snapshot = { ...snapshot, headSha: "e".repeat(40) }
+  nextResult.scope = full
+  const next = buildStateProposal({ identity, execution, inputReceipt: { kind: "absent" }, prior,
+    feedbackDigest: hashJson([]), reviewFingerprint: full.reviewFingerprint, result: nextResult })
+  expect(next.draft.generation).toBe(prior.generation)
+  expect(next.draft.findings.map(({ id }) => id)).toEqual(prior.findings.map(({ id }) => id))
+  expect(next.draft.findings[0]!.tracking).toEqual(prior.findings[0]!.tracking)
+  expect(next.draft.nextFindingNumber).toBe(prior.nextFindingNumber)
+  expect(next.draft.lastCompleteSnapshot).toEqual(checkpoint)
+  expect(next.scope).toMatchObject({ kind: "full", fallbackReason: "config-changed" })
+})
+
 test("checkpoint receipts require exact bytes and runtime report proof; JSON cannot forge either proof", () => {
   const first = proposal()
   const body = "exact immutable report bytes"
@@ -156,7 +181,7 @@ test("checkpoint receipts require exact bytes and runtime report proof; JSON can
     postcheck: { baseSha: snapshot.baseSha, headSha: snapshot.headSha, observedAt: instant } }
   expect(() => confirmReport({ expected, expectedBody: body, observedBody: `${body} changed`, observedCommentId: "501" })).toThrow()
   const confirmed = confirmReport({ expected, expectedBody: body, observedBody: body, observedCommentId: "501" })
-  const candidate = completeCheckpointSchema.parse({ snapshot, reviewFingerprint: digest, execution, resultDigest: digest,
+  const candidate = completeCheckpointSchema.parse({ snapshot, scope: scopeFixture(snapshot, digest), reviewFingerprint: digest, execution, resultDigest: digest,
     reportBodyDigest: hashText(body), commentId: "501", postcheck: expected.postcheck })
   const checkpointBody = "exact checkpoint body"
   expect(() => createCheckpointWrite({ confirmedReport: { ...confirmed }, priorCheckpoint: null, candidate, intendedBodyDigest: hashText(checkpointBody) })).toThrow("confirmation boundary")
@@ -180,4 +205,39 @@ test("duplicate matches follow the primary closure and only verified code-fixed 
   expect(reopened.code.kind).toBe("persists")
   const human = applyFeedback({ state: before, events: [feedback("expected", finding(2).id)] }).findings[1]!
   expect(reopenVerifiedRecurrence({ finding: human, issue: issue(), snapshot })).toEqual(human)
+})
+
+test("review fingerprint uses stable inputs, normalizes endpoints and rejects credentials", () => {
+  const recipe = fingerprintFixture()
+  const first = createReviewFingerprint(recipe)
+  expect(createReviewFingerprint({ ...recipe, endpoint: "https://EXAMPLE.invalid:443/v1/" })).toBe(first)
+  for (const endpoint of ["https://user:credential@example.invalid/v1", "https://example.invalid/v1?api_key=secret", "file:///tmp/model", "https://example.invalid/v1#secret"]) {
+    expect(() => normalizeCredentialFreeEndpoint(endpoint)).toThrow()
+  }
+  expect(createReviewFingerprint({ ...recipe, modelId: "another-model" })).not.toBe(first)
+  expect(createReviewFingerprint({ ...recipe, baseRulesDigest: digest })).not.toBe(first)
+  expect(createReviewFingerprint({ ...recipe, effectiveReviewMs: 600_000, budgetPolicyVersion: "segment-3-budget-v1" })).not.toBe(first)
+  expect(createReviewFingerprint({ ...recipe, limits: { ...recipe.limits, maxChangedFiles: 49 } })).not.toBe(first)
+})
+
+test("scope selects only complete matching checkpoints and reports fallback causes in fixed order", () => {
+  const checkpoint = completeCheckpointSchema.parse({ snapshot, scope: scopeFixture(snapshot, digest), reviewFingerprint: digest, execution,
+    resultDigest: digest, reportBodyDigest: digest, commentId: "501",
+    postcheck: { baseSha: snapshot.baseSha, headSha: snapshot.headSha, observedAt: instant } })
+  const input = { ...snapshot, headSha: "e".repeat(40), checkpoint, rebuildReceiptPresent: false,
+    historyAvailable: true, checkpointIsAncestor: true, reviewFingerprint: digest }
+  expect(selectReviewScope(input)).toMatchObject({ kind: "incremental", fromSha: snapshot.headSha, toSha: "e".repeat(40) })
+  const cases = [
+    { patch: { checkpoint: null, rebuildReceiptPresent: true }, reason: "state-rebuilt" },
+    { patch: { checkpoint: null }, reason: "no-checkpoint" },
+    { patch: { reviewFingerprint: digestSchema.parse("e".repeat(64)), baseSha: "f".repeat(40), mergeBaseSha: "f".repeat(40), historyAvailable: false }, reason: "config-changed" },
+    { patch: { baseSha: "f".repeat(40), mergeBaseSha: "f".repeat(40) }, reason: "base-changed" },
+    { patch: { mergeBaseSha: "f".repeat(40) }, reason: "merge-base-changed" },
+    { patch: { historyAvailable: false, checkpointIsAncestor: false }, reason: "history-missing" },
+    { patch: { checkpointIsAncestor: false }, reason: "non-ancestor" },
+  ]
+  for (const { patch, reason } of cases) expect(selectReviewScope({ ...input, ...patch })).toMatchObject({ kind: "full", fallbackReason: reason })
+  expect(selectReviewScope({ ...input, baseSha: "f".repeat(40), mergeBaseSha: "f".repeat(40), historyAvailable: false }).diagnostics)
+    .toEqual(["base-changed", "merge-base-changed", "history-missing"])
+  expect(selectReviewScope({ ...input, headSha: snapshot.headSha })).toMatchObject({ kind: "incremental", fromSha: snapshot.headSha, toSha: snapshot.headSha })
 })

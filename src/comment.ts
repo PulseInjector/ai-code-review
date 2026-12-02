@@ -103,6 +103,12 @@ function visibleBody(state: CommentState): string {
     lines.push("", `Active findings: ${state.findings.filter(({ tracking }) => tracking.state === "open").length}. Closed findings: ${state.findings.filter(({ tracking }) => tracking.state === "closed").length}.`)
     for (const finding of state.findings) lines.push(`- ${finding.id}: tracking ${finding.tracking.state}; code ${finding.code.kind}${finding.code.kind === "unknown" ? ` (${finding.code.notRun ? "not-run" : "model uncertainty"}: ${sanitizeCommentText(finding.code.reason)})` : ""}.`)
   }
+  if (state.lastReport !== null) {
+    const scope = state.lastReport.scope
+    lines.push("", `Discovery range: ${scope.fromSha}..${scope.toSha} (${scope.kind}${scope.kind === "full" ? `; ${scope.fallbackReason}` : ""}).`,
+      scope.diagnostics.length > 1 ? `Other fallback conditions: ${scope.diagnostics.slice(1).join(", ")}.` : "No additional fallback conditions.",
+      `Review fingerprint: ${scope.reviewFingerprint}.`, `Prior checkpoint: ${scope.priorCheckpointHead ?? "none"}.`)
+  }
   return lines.join("\n")
 }
 

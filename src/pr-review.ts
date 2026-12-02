@@ -1,10 +1,11 @@
-import { coreOf } from "./state"
+import { coreOf, normalizeCredentialFreeEndpoint } from "./state"
 import { createHash } from "node:crypto"
-import { lstat, mkdir, realpath } from "node:fs/promises"
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
 import { backupReceiptSchema, writePrHandoff, type CapturedSnapshot, type PrHandoffInput } from "./handoff"
+import type { ReviewLimits } from "./context"
 import { GitHubError, credentialFreeGitEnvironment, type FixedRepository, type GitHubReader, type PullRequestCapture } from "./github"
 import { runReview, type ReviewRun } from "./review"
 import { loadModelConfiguration } from "./runtime/worker-process"
@@ -18,7 +19,9 @@ import { deriveReviewStatus, deriveKeepPublication, type Candidate, type ReviewR
 import { gitShaSchema, type GitSha, type Sha256 } from "./identity"
 import type { ExecutionBudget } from "./budget"
 import type { ProgressEvent, ProgressSink } from "./progress"
-import { readProductCommit } from "./product-identity"
+import { readProductCommit, hashProductSources, hashPromptTemplates } from "./product-identity"
+import { RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
+import type { ReviewFingerprintInput } from "./scope"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -81,7 +84,7 @@ export type PrReviewDependencies = {
   progress: ProgressSink
   // The non-secret model identity resolves once at initialization. The credential getter is
   // separate and lazy, so a draft, closed, fork, or all-omitted run never requires a model key.
-  modelIdentity: () => { providerId: string; modelId: string }
+  modelIdentity: () => { providerId: string; modelId: string; endpoint: string }
   model: () => ReturnType<typeof loadModelConfiguration>
   budget: ExecutionBudget
   callerDirectory?: string
@@ -322,9 +325,11 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   // The model record captures configured identity, resolved once at initialization from the
   // non-secret model settings. An Actions execution always carries it, so resolution failure
   // fails the run; the credential itself loads only after export proves included changes exist.
-  let modelRecord: { providerId: string; modelId: string } | null = null
+  let modelRecord: { providerId: string; modelId: string; endpoint: string } | null = null
+  let fingerprintInput: ReviewFingerprintInput | null = null
   let captured: PullRequestCapture | null = null
   let configSource: FixedRepository["configSource"] | null = null
+  let effectiveLimits: ReviewLimits | null = null
   let backup: PreviousCommentBackup = { receipt: { kind: "absent" }, body: null, stateInput: null }
   const failureOutcome = async (failure: Failure, runDirectory: string, replayRan: boolean): Promise<ReviewCommandOutcome> => {
     const outcome: PrOutcome = { kind: "failed", failure, snapshot: null }
@@ -344,8 +349,8 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
     }, runDirectory, 1)
   }
 
-  async function finalize(input: Omit<PrHandoffInput, "productCommit" | "stateInput">, runDirectory: string, requestedExitCode: 0 | 1): Promise<ReviewCommandOutcome> {
-    const written = await writePrHandoff({ ...input, stateInput: backup.stateInput, productCommit, out }, { budget: deps.budget })
+  async function finalize(input: Omit<PrHandoffInput, "productCommit" | "stateInput" | "fingerprintInput" | "effectiveLimits">, runDirectory: string, requestedExitCode: 0 | 1): Promise<ReviewCommandOutcome> {
+    const written = await writePrHandoff({ ...input, stateInput: backup.stateInput, fingerprintInput, effectiveLimits, productCommit, out }, { budget: deps.budget })
     let outcome = written.outcome
     if (input.identity !== null && written.handoffDirectory === null && outcome.kind === "skipped") {
       outcome = { kind: "failed", failure: { code: "artifact-write", stage: "handoff", message: "the handoff package could not be committed" }, snapshot: outcome.snapshot }
@@ -364,7 +369,8 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   }
 
   try {
-    modelRecord = deps.modelIdentity()
+    const configuredModel = deps.modelIdentity()
+    modelRecord = { ...configuredModel, endpoint: normalizeCredentialFreeEndpoint(configuredModel.endpoint) }
   } catch (error) {
     if (isActions) {
       return failureOutcome({ code: "model-config", stage: "initialization", message: boundedMessage(error) }, out, false)
@@ -429,6 +435,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       return prepared
     })
     configSource = fixed.configSource
+    effectiveLimits = fixed.config
   } catch (error) {
     if (acquired !== undefined) await disposeFixedRepository(acquired)
     return failureOutcome(classifyPreparationError(error), out, false)
@@ -438,6 +445,15 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   let disposeFailure: Failure | null = null
   let terminalOutcome: PrOutcome | undefined
   try {
+    const [programHash, promptHashes] = await withinStage(deps.budget, "prepare-init", async (signal) =>
+      Promise.all([hashProductSources(signal), hashPromptTemplates(signal)]))
+    if (modelRecord === null) throw new Error("Review fingerprint requires the configured model identity")
+    const fingerprint = {
+      productSourceDigest: programHash, sdkVersion: "2.2.7", providerId: modelRecord.providerId,
+      endpoint: modelRecord.endpoint, modelId: modelRecord.modelId, discoverPromptDigest: promptHashes.discoverPrompt,
+      verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
+      budgetPolicyVersion: "segment-2-budget-v1" as const, effectiveReviewMs: RUNTIME_TIMEOUT_MS,
+    }
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
     // credential-free environment.
@@ -447,6 +463,9 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         budget: deps.budget,
         runId: deps.execution.reviewRunId,
         limits: fixed.config,
+        scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
+          rebuildReceiptPresent: backup.stateInput.prior?.rebuildReceipt !== null && backup.stateInput.prior?.rebuildReceipt !== undefined,
+          requiredPaths: backup.stateInput.prior?.findings.map(({ path }) => path) ?? [], fingerprint },
         progress: reviewProgress,
         getModelConfiguration: deps.model,
         gitEnvironment: credentialFreeGitEnvironment(),
@@ -455,13 +474,24 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         },
         finalizeReplay: async (preparedRun, signal) => {
           signal.throwIfAborted()
+          fingerprintInput = preparedRun.context.fingerprintInput
           let outcome = reducePrRun(preparedRun, deps.execution, disposeFailure)
           const due = backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "open") ?? []
-          if (due.length > 0 && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
+          await writeFile(join(replayDirectory, "work-plan.json"), `${JSON.stringify({
+            snapshot: preparedRun.context.snapshot, scope: preparedRun.context.scope,
+            fingerprintInput, due: due.map(({ id, trackingRevision }) => ({ id, trackingRevision })),
+            pendingCandidates: outcome.kind === "reviewed" ? outcome.result.issues.map(({ candidate }) => candidate.id) : [],
+            skippedClosedIds: backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "closed").map(({ id }) => id) ?? [],
+            feedbackDigest: backup.stateInput?.feedbackDigest,
+          }, null, 2)}\n`, { mode: 0o600, signal })
+          const pendingMatches = (backup.stateInput?.prior?.findings.length ?? 0) > 0 && outcome.kind === "reviewed" ? outcome.result.issues.length : 0
+          if ((due.length > 0 || pendingMatches > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
             const result = outcome.kind === "reviewed" ? outcome.result : preparedRun.artifacts.result
             outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result, status: "partial",
               coverage: { ...result.coverage, notes: [...result.coverage.notes,
-                `Old findings require rechecks: ${due.map(({ id }) => id).join(", ")}. Rechecks begin in checkpoint 3.`].slice(0, 128) } } })
+                ...(due.length === 0 ? [] : [`Old findings require rechecks: ${due.map(({ id }) => id).join(", ")}. Rechecks begin in checkpoint 3.`]),
+                ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates require matching against retained findings. Matching begins in checkpoint 4.`]),
+              ].slice(0, 128) } } })
           }
           terminalOutcome = outcome
           if (outcome.kind === "reviewed") return outcome.result

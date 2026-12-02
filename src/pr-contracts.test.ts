@@ -1,3 +1,4 @@
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { reviewResultSchema, type Candidate, type CodeReference, type KeptVerification } from "./contracts"
 import {
@@ -86,6 +87,7 @@ const publishedPairs = sixCandidates.map((kept, index) => ({ candidate: kept, ve
 const completeResult: PrReviewResult = {
   runId: actionsRunId,
   snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
+  scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
   status: "complete",
   issues: [],
   coverage: { includedPaths: [reference.path], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },

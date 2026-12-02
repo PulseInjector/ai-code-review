@@ -1,3 +1,4 @@
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { createRunArtifacts, renderMarkdown } from "./report"
 import { candidateSchema, verificationSchema, type Candidate, type Verification } from "./contracts"
@@ -8,10 +9,11 @@ import { emptyRequestLedger, runtimeResultSchema } from "./runtime/contracts"
 const sha = "a".repeat(40)
 const context: ContextManifest = {
   snapshot: { baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha },
+  scope: scopeFixture({ baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha }), fingerprintInput: fingerprintFixture(),
   status: "complete",
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 },
   files: [],
-  changes: [{ status: "M", newPath: "src/A.java", included: true }],
+  changes: [{ sourceSha: sha, status: "M", newPath: "src/A.java", included: true }],
   coverage: { includedPaths: ["src/A.java"], omittedPaths: [] },
 }
 

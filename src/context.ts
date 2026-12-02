@@ -4,6 +4,10 @@ import { basename, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
 import { parseSnapshot, relativePathSchema, type Snapshot } from "./contracts"
+import { createReviewFingerprint, normalizeCredentialFreeEndpoint, selectReviewScope, type CompleteCheckpoint } from "./state"
+import { type ReviewFingerprintInput, type ReviewScope } from "./scope"
+import { digestSchema as sha256Schema } from "./identity"
+import { createHash } from "node:crypto"
 
 export const reviewLimitsSchema = z.strictObject({
   maxChangedFiles: z.int().nonnegative(),
@@ -25,6 +29,7 @@ export type FileEntry = {
 }
 export type ChangeEntry = {
   status: string
+  sourceSha: string
   oldPath?: string
   newPath?: string
   included: boolean
@@ -33,6 +38,8 @@ export type ChangeEntry = {
 }
 export type ContextManifest = {
   snapshot: Snapshot
+  scope: ReviewScope | null
+  fingerprintInput: ReviewFingerprintInput | null
   status: "complete" | "partial"
   limits: ReviewLimits
   files: FileEntry[]
@@ -139,7 +146,13 @@ export async function loadReviewLimits(): Promise<ReviewLimits> {
   return reviewLimitsSchema.parse(JSON.parse(await readFile(productReviewConfigPath, "utf-8")))
 }
 
-export type PrepareContextOptions = { gitEnvironment?: Record<string, string>; signal?: AbortSignal }
+export type ScopePreparationOptions = {
+  checkpoint: CompleteCheckpoint | null
+  rebuildReceiptPresent: boolean
+  fingerprint: Omit<ReviewFingerprintInput, "baseRulesDigest">
+  requiredPaths: string[]
+}
+export type PrepareContextOptions = { gitEnvironment?: Record<string, string>; signal?: AbortSignal; scope?: ScopePreparationOptions }
 
 export async function prepareContext(input: ReviewInput, requestedLimits?: ReviewLimits, deadline = Date.now() + 300_000, options?: PrepareContextOptions): Promise<ContextManifest> {
   const limits = reviewLimitsSchema.parse(requestedLimits ?? await loadReviewLimits())
@@ -157,7 +170,36 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
   const baseTree = tree(repo, mergeBaseSha, deadline, gitEnv)
   const inputBaseTree = baseSha === mergeBaseSha ? baseTree : tree(repo, baseSha, deadline, gitEnv)
   const headTree = tree(repo, headSha, deadline, gitEnv)
-  const changed = changes(repo, mergeBaseSha, headSha, deadline, gitEnv)
+  const reviewFile = inputBaseTree.get("REVIEW.md")
+  const baseRules = reviewFile !== undefined && reviewFile.mode === "100644" && reviewFile.bytes <= 16 * 1024
+    ? textBlob(repo, reviewFile, deadline, gitEnv)
+    : undefined
+  const baseRulesDigest = baseRules === undefined ? null : sha256Schema.parse(createHash("sha256").update(baseRules).digest("hex"))
+  let scope: ReviewScope | null = null
+  let fingerprintInput: ReviewFingerprintInput | null = null
+  if (options?.scope !== undefined) {
+    fingerprintInput = { ...options.scope.fingerprint, endpoint: normalizeCredentialFreeEndpoint(options.scope.fingerprint.endpoint), baseRulesDigest }
+    const fingerprint = createReviewFingerprint(fingerprintInput)
+    const checkpointHead = options.scope.checkpoint?.snapshot.headSha
+    let historyAvailable = false
+    let checkpointIsAncestor = false
+    if (checkpointHead !== undefined) {
+      try {
+        const available = gitText(repo, ["rev-parse", "--verify", "--end-of-options", `${checkpointHead}^{commit}`], deadline, gitEnv)
+        historyAvailable = available === checkpointHead
+        if (historyAvailable) {
+          try { checkpointIsAncestor = gitText(repo, ["merge-base", checkpointHead, headSha], deadline, gitEnv) === checkpointHead }
+          catch { checkpointIsAncestor = false }
+        }
+      } catch {
+        historyAvailable = false
+      }
+    }
+    scope = selectReviewScope({ baseSha, headSha, mergeBaseSha, checkpoint: options.scope.checkpoint,
+      rebuildReceiptPresent: options.scope.rebuildReceiptPresent, historyAvailable, checkpointIsAncestor, reviewFingerprint: fingerprint })
+  }
+  const changed = changes(repo, scope?.fromSha ?? mergeBaseSha, headSha, deadline, gitEnv)
+  const patchBaseTree = scope !== null && scope.fromSha !== mergeBaseSha ? tree(repo, scope.fromSha, deadline, gitEnv) : baseTree
   const files: FileEntry[] = []
   const fileEntries = new Map<string, FileEntry>()
   for (const [side, source] of [["merge-base", baseTree], ["head", headTree]] as const) {
@@ -210,7 +252,7 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
     const manifestChanges: ChangeEntry[] = []
     const changedPaths = new Set(changed.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => !!path)))
     for (const [index, change] of changed.entries()) {
-      const entry: ChangeEntry = { ...change, included: false }
+      const entry: ChangeEntry = { ...change, sourceSha: scope?.fromSha ?? mergeBaseSha, included: false }
       manifestChanges.push(entry)
       const sides = [
         ...(change.oldPath ? [{ side: "merge-base" as const, path: change.oldPath }] :
@@ -218,11 +260,17 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
         ...(change.newPath ? [{ side: "head" as const, path: change.newPath }] : []),
       ].filter(({ side, path }) => fileEntries.has(`${side}\0${path}`))
       const assessed = sides.map(({ side, path }) => ({ side, path, ...assess(side, path) }))
-      const reason = assessed.find((item) => item.reason)?.reason
+      const patchPaths = [change.oldPath, change.newPath].filter((path): path is string => path !== undefined)
+      const patchFiles = change.oldPath !== undefined ? [patchBaseTree.get(change.oldPath)] :
+        change.status !== "A" && change.newPath !== undefined ? [patchBaseTree.get(change.newPath)] : []
+      const patchSourceReason: OmissionReason | undefined = patchFiles.some((file) => file !== undefined && !["100644", "100755"].includes(file.mode)) ? "non-regular"
+        : patchFiles.some((file) => file !== undefined && file.bytes > limits.maxSnapshotBytes) ? "snapshot-limit"
+        : patchFiles.some((file) => file !== undefined && textBlob(repo, file, deadline, gitEnv) === undefined) ? "non-text" : undefined
+      const reason = patchPaths.map(pathReason).find((value) => value !== undefined) ?? patchSourceReason ?? assessed.find((item) => item.reason)?.reason
       if (reason || changedFiles >= limits.maxChangedFiles) {
         entry.reason = reason ?? "changed-file-limit"
       } else {
-        const patch = patchText(repo, mergeBaseSha, headSha, change, deadline, gitEnv)
+        const patch = patchText(repo, entry.sourceSha, headSha, change, deadline, gitEnv)
         const bytes = Buffer.byteLength(patch)
         const additional = assessed.filter(({ side, path }) => !written.has(`${side}/${path}`))
           .reduce((total, item) => total + Buffer.byteLength(item.content!), 0)
@@ -239,28 +287,36 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
           changedFiles++
         }
       }
-      if (!entry.included) for (const item of assessed) {
-        const file = fileEntries.get(`${item.side}\0${item.path}`)!
-        file.reason = entry.reason
-        omitted.add(item.path)
+      if (!entry.included) {
+        for (const path of patchPaths) omitted.add(path)
+        for (const item of assessed) fileEntries.get(`${item.side}\0${item.path}`)!.reason = entry.reason
       }
     }
 
     const directories = new Set([...changedPaths].map((path) => dirname(path)))
+    const renames = new Map(changed.filter((change) => change.oldPath !== undefined && change.newPath !== undefined)
+      .map(({ oldPath, newPath }) => [oldPath!, newPath!]))
+    const requiredPaths = (options?.scope?.requiredPaths ?? []).map((path) => renames.get(path) ?? path)
+    const missingRequiredPaths = requiredPaths.filter((path) => !headTree.has(path))
+    for (const path of missingRequiredPaths) omitted.add(path)
+    const requiredSet = new Set(requiredPaths.filter((path) => headTree.has(path)))
     const supportingPaths = [...new Set([...baseTree.keys(), ...headTree.keys()])]
-      .filter((path) => !changedPaths.has(path))
-      .sort((a, b) => Number(directories.has(dirname(b))) - Number(directories.has(dirname(a))) || comparePath(a, b))
+      .filter((path) => requiredSet.has(path) || !changedPaths.has(path))
+      .sort((a, b) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)) ||
+        Number(directories.has(dirname(b))) - Number(directories.has(dirname(a))) || comparePath(a, b))
     for (const path of supportingPaths) {
-      const assessed = (["merge-base", "head"] as const)
+      const sides = requiredSet.has(path) ? (["head"] as const) : (["merge-base", "head"] as const)
+      const assessed = sides
         .filter((side) => fileEntries.has(`${side}\0${path}`))
         .map((side) => ({ side, path, ...assess(side, path) }))
       const reason = assessed.find((item) => item.reason)?.reason
       if (reason) {
         for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = reason
-        if (reason === "snapshot-limit") omitted.add(path)
+        if (reason === "snapshot-limit" || requiredSet.has(path)) omitted.add(path)
         continue
       }
-      const additional = assessed.reduce((total, item) => total + Buffer.byteLength(item.content!), 0)
+      const additional = assessed.filter(({ side, path }) => !written.has(`${side}/${path}`))
+        .reduce((total, item) => total + Buffer.byteLength(item.content!), 0)
       if (snapshotBytes + additional > limits.maxSnapshotBytes) {
         for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = "snapshot-limit"
         omitted.add(path)
@@ -270,16 +326,14 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
     }
 
     let instructions: ContextManifest["instructions"]
-    const reviewFile = inputBaseTree.get("REVIEW.md")
     if (reviewFile) {
-      if (reviewFile.mode === "100644" && reviewFile.bytes <= 16 * 1024) {
-        const text = textBlob(repo, reviewFile, deadline, gitEnv)
-        if (text !== undefined) instructions = { sourceSha: baseSha, path: "REVIEW.md", text }
-      }
+      if (baseRules !== undefined) instructions = { sourceSha: baseSha, path: "REVIEW.md", text: baseRules }
       if (!instructions) omitted.add("REVIEW.md")
     }
     const manifest: ContextManifest = {
       snapshot,
+      scope,
+      fingerprintInput,
       status: omitted.size ? "partial" : "complete",
       limits,
       files,

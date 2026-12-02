@@ -144,7 +144,7 @@ async function productionPrDependencies(command: PrCommand, budget: ExecutionBud
     github: createGitHubReader(env),
     execution: executionContext.execution,
     progress: (event) => stderr(JSON.stringify(event)),
-    modelIdentity: () => modelRecordSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, modelId: env.REVIEW_MODEL_ID }),
+    modelIdentity: () => modelRecordSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, modelId: env.REVIEW_MODEL_ID, endpoint: env.REVIEW_MODEL_BASE_URL }),
     model: () => loadModelConfiguration(env),
     budget,
     productCommit: await readProductCommit(),

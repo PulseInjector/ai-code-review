@@ -9,7 +9,7 @@ import { dirname, join } from "node:path"
 import { BudgetExhaustedError, createBudget, type Clock, type ExecutionBudget } from "./budget"
 import { commentStateSchema, parseStateBlock, renderCommentBody, runUrl } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema } from "./context"
-import { gitShaSchema } from "./identity"
+import { digestSchema, gitShaSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema, type ActionsExecution, type Failure, type PullRequestIdentity } from "./pr-contracts"
 import {
   canonicalRepositoryUrl, createGitHubReader, createGitHubPublisher, dispatchEventSchema, GitHubError, pullRequestEventSchema,
@@ -123,11 +123,13 @@ type RepositoryFixture = {
   origin: string
   baseSha: string
   headSha: string
+  checkpointSha: string
   dispose: () => Promise<void>
 }
 
 async function repositoryFixture(input: {
   files?: Record<string, string | Buffer>
+  checkpointFiles?: Record<string, string | Buffer>
   headFiles?: Record<string, string | Buffer>
   baseSymlink?: { path: string; target: string }
   executables?: string[]
@@ -147,6 +149,17 @@ async function repositoryFixture(input: {
   git(repo, "add", "-A")
   git(repo, "commit", "--quiet", "-m", "base")
   const baseSha = git(repo, "rev-parse", "HEAD")
+  const checkpointEntries = Object.entries(input.checkpointFiles ?? {})
+  let checkpointSha = baseSha
+  for (const [path, content] of checkpointEntries) {
+    await mkdir(dirname(join(repo, path)), { recursive: true })
+    await writeFile(join(repo, path), content)
+  }
+  if (checkpointEntries.length > 0) {
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "checkpoint")
+    checkpointSha = git(repo, "rev-parse", "HEAD")
+  }
   const headEntries = Object.entries(input.headFiles ?? {})
   for (const [path, content] of headEntries) {
     await mkdir(dirname(join(repo, path)), { recursive: true })
@@ -165,6 +178,7 @@ async function repositoryFixture(input: {
     root,
     origin,
     baseSha,
+    checkpointSha,
     headSha,
     dispose: () => rm(root, { recursive: true, force: true }),
   }
@@ -893,6 +907,30 @@ test("readFixedSnapshot recomputes the merge base and changed head paths from fi
   } finally {
     await fixture.dispose()
   }
+})
+
+test("fixed snapshot evidence validates incremental ancestry and reads the exact base rules and configuration", async () => {
+  const fixture = await repositoryFixture({
+    files: { "src/A.java": "class A {}\n", "REVIEW.md": "Base rules.\n", "review.config.json": "{\"maxChangedFiles\":1,\"maxPatchBytes\":256,\"maxSnapshotBytes\":4096}\n" },
+    checkpointFiles: { "checkpoint.txt": "checkpoint\n" },
+    headFiles: { "src/A.java": "class A { void changed() {} }\n", "review.config.json": "{}\n" },
+  })
+  try {
+    const readerInstance = reader({ origin: fixture.origin })
+    const evidence = await readerInstance.readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      discoveryFromSha: gitShaSchema.parse(fixture.checkpointSha), configurationPath: "review.config.json", budget: budget(),
+    })
+    expect(evidence.mergeBaseSha).toBe(gitShaSchema.parse(fixture.baseSha))
+    expect(evidence.changedHeadPaths).toEqual(["review.config.json", "src/A.java"])
+    expect(evidence.baseRulesDigest).toBe(digestSchema.parse(createHash("sha256").update("Base rules.\n").digest("hex")))
+    expect(evidence.configuration?.path).toBe("review.config.json")
+    expect(Buffer.from(evidence.configuration!.bytes).toString("utf8")).toContain("maxChangedFiles")
+    await expectGitHubError(readerInstance.readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      discoveryFromSha: gitShaSchema.parse("f".repeat(40)), budget: budget(),
+    }), "snapshot-fetch")
+  } finally { await fixture.dispose() }
 })
 
 const actionsEnv = (eventPath: string, overrides: Record<string, string> = {}): NodeJS.ProcessEnv => ({
