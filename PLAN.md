@@ -490,15 +490,11 @@ segment 3.
 Fault injection lives in API and runtime adapters under tests. The public
 commands gain no "write arbitrary state" entry point.
 
-## Segment 3: incremental review and fix follow-up
+## Segment 3: incremental review and finding follow-up
 
-After a fix or a tracking decision, the same finding keeps its ID. The report
-separates code evidence from whether the finding remains open for follow-up.
-
-[The Segment 3 implementation plan](docs/segment-3-design.md) is the sole
-source for this segment's design, implementation order, contracts, budgets,
-and acceptance. Maintain those details there rather than duplicating them in
-this project plan. The implementation plan is pending design approval.
+The design and acceptance criteria are in
+[docs/segment-3-design.md](docs/segment-3-design.md). Source implementation has
+not started.
 
 ## Segment 4: compare quality and tune prompts and models
 
