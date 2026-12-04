@@ -19,13 +19,14 @@ export async function hashProductSources(signal?: AbortSignal): Promise<Sha256> 
 }
 
 export async function hashPromptTemplates(signal?: AbortSignal): Promise<{ discoverPrompt: Sha256; verifyPrompt: Sha256 }> {
-  const [discover, verify] = await Promise.all([
+  const [discover, verify, recheck] = await Promise.all([
     readFile(join(sourceDirectory, "../prompts/discover.md"), { signal }),
     readFile(join(sourceDirectory, "../prompts/verify.md"), { signal }),
+    readFile(join(sourceDirectory, "../prompts/recheck.md"), { signal }),
   ])
   return {
     discoverPrompt: digestSchema.parse(createHash("sha256").update(discover).digest("hex")),
-    verifyPrompt: digestSchema.parse(createHash("sha256").update(verify).digest("hex")),
+    verifyPrompt: digestSchema.parse(createHash("sha256").update(verify).update("\0").update(recheck).digest("hex")),
   }
 }
 

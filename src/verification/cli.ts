@@ -109,7 +109,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const local: Record<Area, Check[]> = {
     cli: [cli("cli")],
     snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
+    runtime: [sdk, command("runtime-tests", test("src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
     github: [{ name: "github journeys", run: async () => {
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)

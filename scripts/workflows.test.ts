@@ -30,7 +30,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
     jobs: {
       review: {
         "runs-on": "ubuntu-24.04",
-        "timeout-minutes": 8,
+        "timeout-minutes": 15,
         permissions: { contents: "read", "pull-requests": "read", actions: "read" },
         steps: [
           {

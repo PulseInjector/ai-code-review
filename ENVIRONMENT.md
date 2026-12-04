@@ -13,7 +13,7 @@ The review runtime disables model HTTP redirects, optional title generation,
 and background compaction. Primary review calls and foreground compaction
 can send up to three requests per call. Only transient failures can retry.
 Retries wait 1,000 ms and 2,000 ms respectively, or longer if `Retry-After`
-requires it. Each send needs at least 2,000 ms left in the phase.
+requires it. Each send needs at least 15,000 ms before the earliest request, batch, stage, or analysis deadline. One logical request, including retries and the response stream, has at most 60 seconds.
 
 The runtime blocks standalone `sessions.generate` before it contacts the
 provider. Review does not use it, and OpenCode 2.2.7 does not expose a retry
@@ -45,6 +45,28 @@ bun run verify --area github
 `doctor` checks the checkout, locked dependency versions, and local toolchain without starting the SDK. `verify` runs type checking, tests, and the SDK and Java checks, then drives the public `review` command on disposable Git repositories. Use `--area cli`, `--area snapshot`, `--area runtime`, `--area github`, or `--area java` to run one group. The GitHub area checks the Action contract and exercises the handoff, admission, and publication journeys through injected adapters. Its composite-equivalent runner uses an offline frozen install and the loopback scripted model endpoint. These checks do not contact a live GitHub or model service.
 
 The command prints an evidence directory containing `summary.json`, command logs, and any generated review reports. Temporary fixture repositories are removed; the evidence remains. A verification command exits `1` if a check fails. See the [project verification skill](.claude/skills/verify-ai-code-review/SKILL.md) for what each journey proves. A relative symlink at `.agents/skills/verify-ai-code-review` keeps the same content discoverable for agents that read `.agents/skills` instead.
+
+## Review budget profiles
+
+The command freezes `segment-3-budget-v1` at startup. Stage deadlines are absolute.
+Unused time moves to later work without consuming its reservation.
+
+| Work | Preparation | Old rechecks | Discovery | New verification | Finish |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New findings only | 60 s | 0 s | 240 s | 270 s | 30 s |
+| Old and new findings | 60 s | 180 s | 180 s | 150 s | 30 s |
+| Old findings only | 60 s | 510 s | 0 s | 0 s | 30 s |
+
+The old-only profile requires a confirmed checkpoint with the same snapshot and
+fingerprint. Every open finding is due. Each independent verification session has
+at most four items and 90 seconds. A batch starts only with at least 30 seconds
+left in its active stage. Unstarted or incomplete rechecks retain their prior
+evidence and record an explicit unknown result. They cannot advance a checkpoint.
+
+Publication has a separate 120-second deadline. GitHub requests have at most
+20 seconds. Publication operations stop at second 110 and reserve the final
+10 seconds for evidence. The hosted review job allows 15 minutes and the publish
+job allows four minutes, including setup and artifact transfer.
 
 ## Model Connection
 
@@ -93,7 +115,7 @@ Run artifacts include:
 | `candidates.json`, `verifications.json`, `sessions.json` | Structured decisions, canonical phase JSON, and bounded accepted/rejected tool submissions with errors and explicit diagnostic truncation. |
 | `coverage.json`, `tool-trace.json`, `timing.json`, `usage.json`, `cleanup.json` | Unfinished work, tool reads and pending pages, phase timing, settled or unknown token usage, and host shutdown. |
 
-The 300-second budget covers preparation, worker initialization, both sessions, cleanup, and reporting. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
+The 600-second budget covers preparation, worker initialization, old-finding rechecks, discovery, candidate verification, cleanup, and reporting. Analysis stops at second 570. Worker cleanup ends by second 590, leaving the final 10 seconds for parent evidence writes. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
 
 The command writes one JSON summary to stdout. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
 

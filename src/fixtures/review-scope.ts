@@ -8,7 +8,7 @@ export function fingerprintFixture(overrides: Partial<ReviewFingerprintInput> = 
     endpoint: "https://example.invalid/v1", modelId: "gpt-test", discoverPromptDigest: digestSchema.parse("c".repeat(64)),
     verifyPromptDigest: digestSchema.parse("d".repeat(64)), baseRulesDigest: null,
     limits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 },
-    budgetPolicyVersion: "segment-2-budget-v1", effectiveReviewMs: 300_000, ...overrides,
+    budgetPolicyVersion: "segment-3-budget-v1", effectiveReviewMs: 600_000, ...overrides,
   }
 }
 

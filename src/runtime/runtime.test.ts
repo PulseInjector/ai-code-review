@@ -51,7 +51,7 @@ describe("controlled model runtime", () => {
     expect(input).not.toContain(config.apiKey)
     const parsed = workerInputSchema.parse(JSON.parse(input))
     expect(parsed.prompts).toHaveLength(2)
-    expect(parsed.phaseDeadlines.discoveryEpochMs).toBeNull()
+    expect(parsed.phaseDeadlines.discoveryEpochMs).toBe(deadlines.discoveryEpochMs)
     expect(parsed.phaseDeadlines.analysisStopEpochMs).toBeGreaterThan(Date.now() + 280_000)
     const env = buildWorkerEnvironment(config)
     expect(env.OPENAI_API_KEY).toBe(config.apiKey)

@@ -207,7 +207,7 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
       if (manifest.fingerprintInput === null || createReviewFingerprint(manifest.fingerprintInput) !== proposal.reviewFingerprint ||
         manifest.fingerprintInput.productSourceDigest !== manifest.versions.programHash || manifest.fingerprintInput.sdkVersion !== manifest.versions.sdk ||
         manifest.fingerprintInput.discoverPromptDigest !== manifest.versions.discoverPrompt || manifest.fingerprintInput.verifyPromptDigest !== manifest.versions.verifyPrompt ||
-        manifest.fingerprintInput.budgetPolicyVersion !== "segment-2-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 300_000 ||
+        manifest.fingerprintInput.budgetPolicyVersion !== "segment-3-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
         manifest.config === null || canonicalJson(manifest.fingerprintInput.limits) !== canonicalJson(manifest.config.limits) ||
         manifest.model !== null && (manifest.fingerprintInput.modelId !== manifest.model.modelId || manifest.fingerprintInput.providerId !== manifest.model.providerId ||
         manifest.fingerprintInput.endpoint !== manifest.model.endpoint)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, model, and scope")
@@ -513,7 +513,7 @@ async function exportReplay(input: PrHandoffInput, out: string, assertActive: ()
 export type HandoffWriteDependencies = { budget?: ExecutionBudget; writeFile?: typeof writeSyncedFile }
 
 export async function writePrHandoff(input: PrHandoffInput & { out: string }, deps: HandoffWriteDependencies = {}): Promise<HandoffWriteResult> {
-  const budget = deps.budget ?? createBudget(systemClock, 300_000)
+  const budget = deps.budget ?? createBudget(systemClock, 600_000)
   try {
     return await withinStage(budget, "cleanup", async (signal) => {
       const assertActive = () => { signal.throwIfAborted(); budget.assertRemaining("cleanup") }
@@ -768,8 +768,10 @@ function classifyAdmissionError(error: unknown): Admission {
 }
 
 function runReferences(outcome: PrOutcome): CodeReference[] {
-  return outcome.kind === "reviewed" ? outcome.result.issues.flatMap((issue) =>
-    [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]) : []
+  return outcome.kind === "reviewed" ? [
+    ...outcome.result.issues.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
+    ...outcome.result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [code.evidence.reference]),
+  ] : []
 }
 
 async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence, budget: ExecutionBudget): Promise<void> {

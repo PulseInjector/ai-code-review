@@ -154,7 +154,7 @@ export type ScopePreparationOptions = {
 }
 export type PrepareContextOptions = { gitEnvironment?: Record<string, string>; signal?: AbortSignal; scope?: ScopePreparationOptions }
 
-export async function prepareContext(input: ReviewInput, requestedLimits?: ReviewLimits, deadline = Date.now() + 300_000, options?: PrepareContextOptions): Promise<ContextManifest> {
+export async function prepareContext(input: ReviewInput, requestedLimits?: ReviewLimits, deadline = Date.now() + 600_000, options?: PrepareContextOptions): Promise<ContextManifest> {
   const limits = reviewLimitsSchema.parse(requestedLimits ?? await loadReviewLimits())
   const gitEnv = options?.gitEnvironment
   const repo = await realpath(input.repo)

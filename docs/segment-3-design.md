@@ -462,7 +462,8 @@ not create a second notice comment. Bound encoded input before decoding.
 
 | Owner | Responsibility | Acceptance checkpoints |
 | --- | --- | --- |
-| `state.ts` | Schemas, transitions, IDs, generation, duplicate graph, due selection, coverage, scope decision, proposal reduction, checkpoint eligibility. It performs no Git or network I/O. | 1 through 5 |
+| `state.ts` | Transitions, IDs, generation, duplicate graph, coverage, scope decision, proposal reduction, checkpoint eligibility. It performs no Git or network I/O. | 1 through 5 |
+| `finding.ts` and `rechecks.ts` | Shared finding and recheck schemas, due ordering, batch grouping, and current-head result validation. | 3 and 4 |
 | `feedback.ts` | Fixed command grammar and authorized feedback events. | 4 |
 | `github.ts` | Comment pagination and effective permission reads. | 4 |
 | `context.ts` | Frozen snapshot and full or checkpoint-based Git material. It validates Git observations before passing them to state logic. | 2 |

@@ -236,7 +236,7 @@ test("an SDK discovery response completed after its deadline never starts verifi
     await writeFile(script, `
 import { existsSync } from "node:fs"
 const realNow = Date.now
-Date.now = () => realNow() + (existsSync(${JSON.stringify(jump)}) ? 121_000 : 0)
+Date.now = () => realNow() + (existsSync(${JSON.stringify(jump)}) ? 301_000 : 0)
 await import(${JSON.stringify(workerPath)})
 `)
     const result = await runIsolatedWorker({
@@ -425,7 +425,7 @@ test("the production supervisor kills a hung worker group at its exact kill dead
     const signalPath = join(root, "interrupted")
     const discoverySignalPath = join(root, "discovery-interrupted")
     const material = join(root, "material")
-    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 290_000, workerKillEpochMs: started + 298_000, finalEpochMs: started + 300_000 }
+    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
     const progress = { ...runtimeFailure("in progress", "interrupted", false, "run-interrupted"), phaseDeadlines: { ...phaseDeadlines, discoveryEpochMs: started + 150_000 } }
     await mkdir(material)
     await writeFile(script, `
@@ -458,15 +458,15 @@ setInterval(() => {}, 1_000)
     advanceTo(150_000)
     for (let attempt = 0; attempt < 40 && !await Bun.file(discoverySignalPath).exists(); attempt++) await Bun.sleep(25)
     expect(await Bun.file(discoverySignalPath).text()).toBe("discovery interrupted")
-    advanceTo(289_999)
+    advanceTo(569_999)
     expect(await Bun.file(signalPath).exists()).toBe(false)
-    advanceTo(290_000)
+    advanceTo(570_000)
     for (let attempt = 0; attempt < 40 && !await Bun.file(signalPath).exists(); attempt++) await Bun.sleep(25)
     expect(await Bun.file(signalPath).text()).toBe("interrupted")
-    advanceTo(297_999)
+    advanceTo(589_999)
     expect(() => process.kill(reported.pid, 0)).not.toThrow()
     expect(() => process.kill(reported.child, 0)).not.toThrow()
-    advanceTo(298_000)
+    advanceTo(590_000)
     const result = await pending
     expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, usage: { kind: "unknown" } })
     for (let attempt = 0; attempt < 40; attempt++) {
@@ -475,9 +475,10 @@ setInterval(() => {}, 1_000)
     }
     expect(() => process.kill(reported.pid, 0)).toThrow()
     expect(() => process.kill(reported.child, 0)).toThrow()
+    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-process-cleanup.json"), JSON.stringify({ reported, phaseDeadlines, result, leaderGone: true, childGone: true }, null, 2))
     expect(() => process.kill(-reported.pid, 0)).toThrow()
   } finally {
-    advanceTo(300_000)
+    advanceTo(600_000)
     await pending?.catch(() => undefined)
     await rm(root, { recursive: true, force: true })
   }

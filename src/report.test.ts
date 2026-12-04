@@ -65,7 +65,7 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
     ...common,
     runId,
     discovery: {
-      candidates: [candidate], verifications: [verification], issues: [], unknownCandidateIds: [], unreportedCandidateIds: [],
+      rechecks: [], candidates: [candidate], verifications: [verification], issues: [], unknownCandidateIds: [], unreportedCandidateIds: [],
       versions: { discoverPrompt: "b".repeat(64), verifyPrompt: "c".repeat(64) },
       runtime: runtimeResultSchema.parse({
         status: "complete", sessions: [], usage: { kind: "known", inputTokens: 0, outputTokens: 0 },

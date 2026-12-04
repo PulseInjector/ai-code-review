@@ -85,6 +85,7 @@ const sixKeepsCheckpoint: PhaseCheckpoint = phaseCheckpointSchema.parse({
 const publishedPairs = sixCandidates.map((kept, index) => ({ candidate: kept, verification: sixKeepVerifications[index] }))
 
 const completeResult: PrReviewResult = {
+  followUp: { due: [], rechecks: [] },
   runId: actionsRunId,
   snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
   scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
@@ -223,6 +224,8 @@ test("a verified checkpoint requires verification of every discovered candidate 
   expect(() => phaseCheckpointSchema.parse({ kind: "discovered", output: { candidates: Array.from({ length: 9 }, (_, i) => ({ ...candidate, id: `C-${i}` })) } })).toThrow()
 })
 
+const localResult = <T extends { followUp: PrReviewResult["followUp"] }>({ followUp: _followUp, ...result }: T) => result
+
 test("the PR result boundary bounds coverage while the legacy local schema stays unbounded", () => {
   expect(() => prReviewResultSchema.parse({ ...completeResult, extra: true })).toThrow()
   const paths = (count: number) => Array.from({ length: count }, (_, index) => `src/File${index}.java`)
@@ -231,7 +234,7 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
     ...completeResult,
     coverage: { includedPaths: paths(2_001), omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   }
-  expect(reviewResultSchema.parse(oversizedIncluded).coverage.includedPaths).toHaveLength(2_001)
+  expect(reviewResultSchema.parse(localResult(oversizedIncluded)).coverage.includedPaths).toHaveLength(2_001)
   expect(() => prReviewResultSchema.parse(oversizedIncluded)).toThrow()
 
   const oversizedOmitted: PrReviewResult = {
@@ -239,14 +242,14 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
     status: "partial",
     coverage: { includedPaths: [reference.path], omittedPaths: paths(2_001).map((path) => `${path}: too large`), unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   }
-  expect(reviewResultSchema.parse(oversizedOmitted).status).toBe("partial")
+  expect(reviewResultSchema.parse(localResult(oversizedOmitted)).status).toBe("partial")
   expect(() => prReviewResultSchema.parse(oversizedOmitted)).toThrow()
 
   const oversizedUnverified: PrReviewResult = {
     ...interruptedResult,
     coverage: { ...interruptedResult.coverage, unverifiedCandidateIds: ids(9) },
   }
-  expect(reviewResultSchema.parse(oversizedUnverified).coverage.unverifiedCandidateIds).toHaveLength(9)
+  expect(reviewResultSchema.parse(localResult(oversizedUnverified)).coverage.unverifiedCandidateIds).toHaveLength(9)
   expect(() => prReviewResultSchema.parse(oversizedUnverified)).toThrow()
   expect(() => prReviewResultSchema.parse({ ...interruptedResult, coverage: { ...interruptedResult.coverage, unpublishedCandidateIds: ids(9) } })).toThrow()
 
@@ -254,7 +257,7 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
     ...interruptedResult,
     coverage: { ...interruptedResult.coverage, notes: Array.from({ length: 129 }, () => "an extra note") },
   }
-  expect(reviewResultSchema.parse(oversizedNotes).coverage.notes).toHaveLength(129)
+  expect(reviewResultSchema.parse(localResult(oversizedNotes)).coverage.notes).toHaveLength(129)
   expect(() => prReviewResultSchema.parse(oversizedNotes)).toThrow()
   expect(prReviewResultSchema.parse({
     ...interruptedResult,
@@ -266,7 +269,7 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
 
 test("the PR result boundary closes stage-error codes and widens stages beyond the legacy five", () => {
   const openCode = { ...interruptedResult, stageErrors: [{ stage: "verification", code: "review-failed", message: "an open legacy code" }] }
-  expect(reviewResultSchema.parse(openCode).stageErrors[0]?.code).toBe("review-failed")
+  expect(reviewResultSchema.parse(localResult(openCode)).stageErrors[0]?.code).toBe("review-failed")
   expect(() => prReviewResultSchema.parse(openCode)).toThrow()
 
   const typed = { ...interruptedResult, stageErrors: [{ stage: "verification", code: "read-budget", message: "the read budget stopped the run" }] }
@@ -274,7 +277,7 @@ test("the PR result boundary closes stage-error codes and widens stages beyond t
 
   // A stage legal in only the legacy enum is still rejected at the PR boundary.
   const legacyStage = { ...interruptedResult, stageErrors: [{ stage: "report", code: "read-budget", message: "x" }] }
-  expect(reviewResultSchema.parse(legacyStage).stageErrors[0]?.stage).toBe("report")
+  expect(reviewResultSchema.parse(localResult(legacyStage)).stageErrors[0]?.stage).toBe("report")
   expect(() => prReviewResultSchema.parse(legacyStage)).toThrow()
 
   // A recoverable stop after verification rides the accepted partial as a typed stage error.

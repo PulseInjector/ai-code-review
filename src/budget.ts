@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto"
 import { renameSync } from "node:fs"
 import { rm, writeFile } from "node:fs/promises"
 import type { PhaseDeadlines } from "./runtime/contracts"
+import { stageOffsets, scaledRequestLimits, type BudgetProfile } from "./budget-policy"
 
-export type Stage = "prepare-init" | "discovery" | "verification" | "cleanup" | "publish"
+export type Stage = "prepare-init" | "recheck" | "discovery" | "verification" | "cleanup" | "publish"
 
 export type Clock = {
   monotonicMs(): number
@@ -12,6 +13,7 @@ export type Clock = {
 }
 
 export type ExecutionBudget = {
+  timeoutMs: number
   startedAt: string
   deadlineEpochMs: number
   remainingMs(): number
@@ -28,36 +30,39 @@ export class BudgetExhaustedError extends Error {
 }
 
 export const PREPARE_INIT_STAGE_MS = 60_000
-export const DISCOVERY_STAGE_MS = 120_000
-export const ANALYSIS_STOP_RESERVE_MS = 10_000
-export const WORKER_KILL_RESERVE_MS = 2_000
+export const DISCOVERY_STAGE_MS = 240_000
+export const ANALYSIS_STOP_RESERVE_MS = 30_000
+export const WORKER_KILL_RESERVE_MS = 10_000
 
 export function createBudget(clock: Clock, timeoutMs: number): ExecutionBudget {
-  const deadlineEpochMs = clock.monotonicMs() + timeoutMs
+  const start = clock.monotonicMs()
+  const deadlineEpochMs = start + timeoutMs
   // Subprocess timeouts and epoch deadline arithmetic accept whole milliseconds only, and a real
   // monotonic clock produces fractions, so the boundary value is a bounded integer.
   const remainingMs = () => Math.max(0, Math.floor(deadlineEpochMs - clock.monotonicMs()))
-  const analysisStopEpochMs = deadlineEpochMs - ANALYSIS_STOP_RESERVE_MS
-  // Preparation and initialization share one cap. Discovery ends at the earliest of its own
-  // 120-second window from the preparation cap and the analysis stop; the worker records the real
-  // discovery start and reports the concrete deadline, so this unmarked value is only the latest
-  // planning bound. Verification ends at the analysis stop, and cleanup owns the final reserve.
-  const prepareInitEpochMs = deadlineEpochMs - Math.max(ANALYSIS_STOP_RESERVE_MS, timeoutMs - PREPARE_INIT_STAGE_MS)
+  const offsets = stageOffsets(timeoutMs, "new-only")
+  const analysisStopEpochMs = start + offsets.analysis
+  // Preparation and initialization share a cap. Later-stage reservations use the command start.
+  const prepareInitEpochMs = start + offsets.prepare
   const stageDeadline = (stage: Stage): number => {
     switch (stage) {
       case "prepare-init":
         return prepareInitEpochMs
       case "discovery":
-        return Math.min(prepareInitEpochMs + DISCOVERY_STAGE_MS, analysisStopEpochMs)
+        return start + offsets.discovery
+      case "recheck":
+        return start + offsets.recheck
       case "verification":
         return analysisStopEpochMs
       case "cleanup":
-      case "publish":
         return deadlineEpochMs
+      case "publish":
+        return deadlineEpochMs - Math.min(10_000, timeoutMs / 12)
     }
   }
   const stageRemainingMs = (stage: Stage) => Math.max(0, Math.floor(stageDeadline(stage) - clock.monotonicMs()))
   return {
+    timeoutMs,
     startedAt: clock.wallTime(),
     deadlineEpochMs,
     remainingMs,
@@ -144,21 +149,22 @@ export async function writeFilesBefore(files: ReadonlyArray<readonly [string, st
 // The budget keeps its own monotonic domain, while the worker's deadlines and the process timers
 // run on wall-clock epochs. Both clocks tick at the same rate, so one sampled conversion holds
 // for the whole run: every stage deadline lands at the same absolute instant in either domain.
-export function workerPhaseDeadlines(budget: ExecutionBudget): PhaseDeadlines {
+export function workerPhaseDeadlines(budget: ExecutionBudget, profile: BudgetProfile = "new-only"): PhaseDeadlines {
   const wallNow = Date.now()
   const monoNow = budget.deadlineEpochMs - budget.remainingMs()
   const at = (epochMs: number) => wallNow + Math.max(0, Math.floor(epochMs - monoNow))
+  const offsets = stageOffsets(budget.timeoutMs, profile)
+  const start = budget.deadlineEpochMs - budget.timeoutMs
   return {
+    profile,
+    requestLimits: scaledRequestLimits(budget.timeoutMs),
     prepareInitEpochMs: at(budget.stageDeadline("prepare-init")),
-    discoveryEpochMs: null,
-    analysisStopEpochMs: at(budget.stageDeadline("verification")),
-    workerKillEpochMs: wallNow + Math.max(1, budget.remainingMs() - WORKER_KILL_RESERVE_MS),
+    recheckEpochMs: at(start + offsets.recheck),
+    discoveryEpochMs: at(start + offsets.discovery),
+    analysisStopEpochMs: at(start + offsets.analysis),
+    workerKillEpochMs: at(start + offsets.workerKill),
     finalEpochMs: wallNow + budget.remainingMs(),
   }
-}
-
-export function discoveryPhaseDeadline(startEpochMs: number, deadlines: PhaseDeadlines): number {
-  return Math.min(startEpochMs + DISCOVERY_STAGE_MS, deadlines.analysisStopEpochMs)
 }
 
 export const systemClock: Clock = {

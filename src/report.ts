@@ -92,9 +92,9 @@ export function createRunArtifacts(options: {
     ...(runtime?.readBudget.exhausted ? ["The tool read budget was exhausted."] : []),
   ]
   const stageErrors = options.error ? [{ stage: options.error.stage, code: "review-failed", message: options.error.message.slice(0, 2_000) }] : []
-  if (context.changes.length === 0) notes.push("No changes between the merge base and head; model sessions were skipped.")
-  else if (!context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
-  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 && context.status === "complete" ? "skipped"
+  if (context.changes.length === 0 && !discovery) notes.push("No changes between the merge base and head; model sessions were skipped.")
+  else if (!discovery && !context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
+  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 && !discovery && context.status === "complete" ? "skipped"
     : deriveReviewStatus({ coverage: { omittedPaths: context.coverage.omittedPaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [], notes }, stageErrors })
   const result = reviewResultSchema.parse({
     runId,

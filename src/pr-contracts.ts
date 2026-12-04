@@ -6,6 +6,7 @@ import {
 } from "./contracts"
 import { attemptSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
 import { reviewScopeSchema } from "./scope"
+import { followUpSchema, emptyFollowUp } from "./rechecks"
 
 export const identitySchema = z.strictObject({
   repositoryId: repositoryIdSchema,
@@ -83,6 +84,7 @@ const prBoundedCoverageSchema = z.strictObject({
 })
 export const prReviewResultSchema = reviewResultObjectSchema
   .extend({
+    followUp: followUpSchema.default(emptyFollowUp),
     scope: reviewScopeSchema,
     coverage: prBoundedCoverageSchema,
     stageErrors: z.array(typedStageErrorSchema),

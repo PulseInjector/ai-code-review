@@ -1,3 +1,5 @@
+import { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
+export { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, codeAssessmentSchema, closureReasonSchema, trackingStateSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import { codeReferenceSchema, relativePathSchema, snapshotSchema, type PublishedIssue } from "./contracts"
@@ -5,11 +7,9 @@ import { canonicalJson, hashJson, compareExecutions, compareInstants, runUrl } f
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, type Sha256 } from "./identity"
 import { actionsExecutionSchema, executionSchema, identitySchema, failureSchema, skipReasonSchema, type Execution, type PullRequestIdentity, type UsableReviewResult } from "./pr-contracts"
 import { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
+import { completeRechecks } from "./rechecks"
 export { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
 
-export const generationIdSchema = z.string().regex(/^G[0-9a-f]{64}$/).brand<"GenerationId">()
-export const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
-export const findingNumberSchema = z.number().int().positive().safe().max(Number.MAX_SAFE_INTEGER)
 export const reviewFingerprintSchema = digestSchema
 
 export function normalizeCredentialFreeEndpoint(value: string): string {
@@ -65,61 +65,6 @@ export const rebuildReceiptSchema = z.strictObject({
   commentId: commentIdSchema,
   updatedAt: instantSchema,
   bodyDigest: digestSchema,
-})
-
-export const feedbackCursorSchema = z.strictObject({
-  commentId: commentIdSchema,
-  updatedAt: instantSchema,
-  bodyDigest: digestSchema,
-})
-
-export const findingEvidenceSchema = z.strictObject({
-  snapshot: snapshotSchema,
-  reference: codeReferenceSchema,
-  summary: z.string().trim().min(1).max(2_000),
-})
-
-export const codeAssessmentSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("persists"), evidence: findingEvidenceSchema }),
-  z.strictObject({ kind: z.literal("addressed"), evidence: findingEvidenceSchema }),
-  z.strictObject({
-    kind: z.literal("unknown"),
-    attemptedSnapshot: snapshotSchema,
-    reason: z.string().trim().min(1).max(2_000),
-    lastConclusive: findingEvidenceSchema.nullable(),
-    notRun: z.boolean(),
-  }),
-])
-
-export const closureReasonSchema = z.enum(["code-fixed", "false-positive", "expected", "accepted-risk", "duplicate"])
-export const trackingStateSchema = z.discriminatedUnion("state", [
-  z.strictObject({ state: z.literal("open"), deferredBy: feedbackCursorSchema.nullable() }),
-  z.strictObject({ state: z.literal("closed"), closedAt: instantSchema, reason: closureReasonSchema,
-    source: z.discriminatedUnion("kind", [
-      z.strictObject({ kind: z.literal("code-fixed"), evidence: findingEvidenceSchema }),
-      z.strictObject({ kind: z.literal("manual"), commentId: commentIdSchema, updatedAt: instantSchema,
-        bodyDigest: digestSchema, actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
-        permission: z.enum(["write", "admin"]), appliedAt: instantSchema, command: z.string().min(1).max(32), reason: z.string().min(1).max(240) }),
-      z.strictObject({ kind: z.literal("duplicate"), targetId: findingIdSchema, commentId: commentIdSchema,
-        updatedAt: instantSchema, bodyDigest: digestSchema, actorId: z.string().regex(/^[1-9][0-9]{0,19}$/),
-        actorLogin: z.string().min(1).max(100), permission: z.enum(["write", "admin"]), appliedAt: instantSchema,
-        reason: z.string().min(1).max(240) }),
-    ]),
-  }),
-])
-
-export const findingSchema = z.strictObject({
-  id: findingIdSchema,
-  generation: generationIdSchema,
-  rootCause: z.string().trim().min(1).max(2_000),
-  path: relativePathSchema,
-  symbol: z.string().trim().min(1).max(256).nullable(),
-  firstFoundHead: gitShaSchema,
-  trackingRevision: z.number().int().nonnegative().safe(),
-  feedbackCursor: feedbackCursorSchema.nullable(),
-  tracking: trackingStateSchema,
-  code: codeAssessmentSchema,
-  evidence: findingEvidenceSchema,
 })
 
 const boundedLocationSchema = z.discriminatedUnion("kind", [
@@ -221,7 +166,6 @@ export const commentStateSchema = commentStateObjectSchema.superRefine((state, c
 export type CommentState = z.infer<typeof commentStateSchema>
 export type ReportSummary = z.infer<typeof reportSummarySchema>
 export type CommentFreshness = z.infer<typeof freshnessSchema>
-export type Finding = z.infer<typeof findingSchema>
 export type CompleteCheckpoint = z.infer<typeof completeCheckpointSchema>
 
 function validateStateCore(state: z.infer<typeof stateCoreObjectSchema>, ctx: z.RefinementCtx): void {
@@ -348,7 +292,7 @@ export function createFinding(input: {
   const evidence = findingEvidenceSchema.parse({ snapshot, reference: issue.verification.evidence.find(({ side }) => side === "head") ?? issue.candidate.changeLocation, summary: issue.verification.reason })
   return findingSchema.parse({ id: input.id, generation: input.generation,
     rootCause: issue.candidate.rootCause, path: issue.candidate.changeLocation.path, symbol: null,
-    firstFoundHead: snapshot.headSha, trackingRevision: 0, feedbackCursor: null,
+    firstFoundHead: snapshot.headSha, trackingRevision: 0, lastRecheckedAt: null, feedbackCursor: null,
     tracking: { state: "open", deferredBy: null }, code: { kind: "persists", evidence }, evidence })
 }
 
@@ -548,10 +492,10 @@ export function buildStateProposal(input: {
   const pendingMatches = initial.findings.length === 0 ? [] : input.result.issues.map(({ candidate }) => candidate.id)
   const allocation = allocateFindingIds({ generation: initial.generation, nextFindingNumber: initial.nextFindingNumber,
     findings: initial.findings.length === 0 ? input.result.issues : [] })
-  const findings = initial.findings.map((finding): Finding => finding.tracking.state === "closed" ? finding : {
-    ...finding, code: { kind: "unknown", attemptedSnapshot: input.result.snapshot, notRun: true,
-      reason: "Old-finding rechecks are not implemented until checkpoint 3.",
-      lastConclusive: finding.code.kind === "unknown" ? finding.code.lastConclusive : finding.code.evidence },
+  const rechecks = completeRechecks(initial.findings.filter(({ tracking }) => tracking.state === "open"), input.result.followUp.rechecks, input.result.snapshot)
+  const findings = initial.findings.map((finding): Finding => {
+    const result = rechecks.find(({ findingId }) => findingId === finding.id)
+    return result ? applyRecheck({ finding, result, closedAt: input.execution.startedAt }) : finding
   })
   findings.push(...allocation.allocated.map(({ id, issue }) => createFinding({ id, generation: initial.generation, issue, snapshot: input.result.snapshot })))
   const draft = stateCoreSchema.parse({ ...initial, findings, nextFindingNumber: allocation.nextFindingNumber })
@@ -560,17 +504,11 @@ export function buildStateProposal(input: {
     scope: input.result.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
   const complete = input.result.status === "complete" && input.result.coverage.omittedPaths.length === 0 &&
     input.result.coverage.unverifiedCandidateIds.length === 0 && input.result.coverage.unpublishedCandidateIds.length === 0 &&
-    input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && dueFindingIds.length === 0 && pendingMatches.length === 0
+    input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0
   return stateProposalSchema.parse(complete
     ? { ...fields, kind: "promotable", candidateCheckpoint: { snapshot: input.result.snapshot, reviewFingerprint: input.reviewFingerprint } }
     : { ...fields, kind: "blocked" })
 }
-
-export const validatedRecheckSchema = z.strictObject({
-  findingId: findingIdSchema, trackingRevision: z.number().int().nonnegative().safe(), snapshot: snapshotSchema,
-  code: codeAssessmentSchema,
-})
-export type ValidatedRecheck = z.infer<typeof validatedRecheckSchema>
 
 export function applyRecheck(input: { finding: Finding; result: ValidatedRecheck; closedAt: string }): Finding {
   const result = validatedRecheckSchema.parse(input.result)
@@ -580,6 +518,7 @@ export function applyRecheck(input: { finding: Finding; result: ValidatedRecheck
   if (evidence !== null && (canonicalJson(evidence.snapshot) !== canonicalJson(result.snapshot) || evidence.reference.side !== "head")) throw new Error("conclusive rechecks require current-head evidence")
   if (result.code.kind === "unknown" && canonicalJson(result.code.attemptedSnapshot) !== canonicalJson(result.snapshot)) throw new Error("unknown recheck snapshot differs from the request")
   return findingSchema.parse({ ...finding,
+    lastRecheckedAt: input.closedAt,
     code: result.code.kind === "unknown" ? { ...result.code, lastConclusive: finding.code.kind === "unknown" ? finding.code.lastConclusive : finding.code.evidence } : result.code,
     evidence: evidence ?? finding.evidence,
     path: evidence?.reference.path ?? finding.path,

@@ -179,7 +179,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         return run.artifacts.result.status === "failed" ? 1 : 0
       }
       case "review-pr": {
-        const budget = createBudget(systemClock, 300_000)
+        const budget = createBudget(systemClock, 600_000)
         const prDeps = await (deps.prDependencies === undefined
           ? productionPrDependencies(command, budget, env, stderr)
           : deps.prDependencies(command, budget))

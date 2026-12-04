@@ -22,6 +22,7 @@ import type { ProgressEvent, ProgressSink } from "./progress"
 import { readProductCommit, hashProductSources, hashPromptTemplates } from "./product-identity"
 import { RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
 import type { ReviewFingerprintInput } from "./scope"
+import { completeRechecks } from "./rechecks"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -267,6 +268,7 @@ function prResultFromRun(run: ReviewRun): PrReviewResult {
   const { coverage } = boundCoverageForPublication({ ...result.coverage, unverifiedCandidateIds })
   return prReviewResultSchema.parse({
     ...result,
+    followUp: { due: run.due.map(({ id }) => id), rechecks: completeRechecks(run.due, run.discovery?.rechecks ?? run.failure?.rechecks ?? [], result.snapshot) },
     status: deriveReviewStatus({ ...result, coverage }, pendingToolPages(run)),
     coverage,
   })
@@ -452,7 +454,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       productSourceDigest: programHash, sdkVersion: "2.2.7", providerId: modelRecord.providerId,
       endpoint: modelRecord.endpoint, modelId: modelRecord.modelId, discoverPromptDigest: promptHashes.discoverPrompt,
       verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
-      budgetPolicyVersion: "segment-2-budget-v1" as const, effectiveReviewMs: RUNTIME_TIMEOUT_MS,
+      budgetPolicyVersion: "segment-3-budget-v1" as const, effectiveReviewMs: RUNTIME_TIMEOUT_MS,
     }
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
@@ -463,6 +465,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         budget: deps.budget,
         runId: deps.execution.reviewRunId,
         limits: fixed.config,
+        findings: backup.stateInput.prior?.findings ?? [],
         scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
           rebuildReceiptPresent: backup.stateInput.prior?.rebuildReceipt !== null && backup.stateInput.prior?.rebuildReceipt !== undefined,
           requiredPaths: backup.stateInput.prior?.findings.map(({ path }) => path) ?? [], fingerprint },
@@ -476,7 +479,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           signal.throwIfAborted()
           fingerprintInput = preparedRun.context.fingerprintInput
           let outcome = reducePrRun(preparedRun, deps.execution, disposeFailure)
-          const due = backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "open") ?? []
+          const due = preparedRun.due
           await writeFile(join(replayDirectory, "work-plan.json"), `${JSON.stringify({
             snapshot: preparedRun.context.snapshot, scope: preparedRun.context.scope,
             fingerprintInput, due: due.map(({ id, trackingRevision }) => ({ id, trackingRevision })),
@@ -485,11 +488,15 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
             feedbackDigest: backup.stateInput?.feedbackDigest,
           }, null, 2)}\n`, { mode: 0o600, signal })
           const pendingMatches = (backup.stateInput?.prior?.findings.length ?? 0) > 0 && outcome.kind === "reviewed" ? outcome.result.issues.length : 0
+          const rechecks = completeRechecks(due, preparedRun.discovery?.rechecks ?? preparedRun.failure?.rechecks ?? [], preparedRun.context.snapshot)
+          const unknown = rechecks.filter(({ code }) => code.kind === "unknown")
           if ((due.length > 0 || pendingMatches > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
             const result = outcome.kind === "reviewed" ? outcome.result : preparedRun.artifacts.result
-            outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result, status: "partial",
+            outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result,
+              followUp: { due: due.map(({ id }) => id), rechecks },
+              status: unknown.length || pendingMatches ? "partial" : result.status === "skipped" ? "complete" : result.status,
               coverage: { ...result.coverage, notes: [...result.coverage.notes,
-                ...(due.length === 0 ? [] : [`Old findings require rechecks: ${due.map(({ id }) => id).join(", ")}. Rechecks begin in checkpoint 3.`]),
+                ...(unknown.length === 0 ? [] : [`Old findings have inconclusive rechecks: ${unknown.map(({ findingId }) => findingId).join(", ")}.`]),
                 ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates require matching against retained findings. Matching begins in checkpoint 4.`]),
               ].slice(0, 128) } } })
           }

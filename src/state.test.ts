@@ -216,7 +216,7 @@ test("review fingerprint uses stable inputs, normalizes endpoints and rejects cr
   }
   expect(createReviewFingerprint({ ...recipe, modelId: "another-model" })).not.toBe(first)
   expect(createReviewFingerprint({ ...recipe, baseRulesDigest: digest })).not.toBe(first)
-  expect(createReviewFingerprint({ ...recipe, effectiveReviewMs: 600_000, budgetPolicyVersion: "segment-3-budget-v1" })).not.toBe(first)
+  expect(createReviewFingerprint({ ...recipe, effectiveReviewMs: 300_000, budgetPolicyVersion: "segment-2-budget-v1" })).not.toBe(first)
   expect(createReviewFingerprint({ ...recipe, limits: { ...recipe.limits, maxChangedFiles: 49 } })).not.toBe(first)
 })
 

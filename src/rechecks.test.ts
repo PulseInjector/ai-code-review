@@ -1,0 +1,116 @@
+import { expect, test } from "bun:test"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createFinding, findingIdSchema, generationIdSchema } from "./state"
+import { batchesOfFour, completeRechecks, planDueFindings, validateRecheckValue } from "./rechecks"
+import { runReview } from "./review"
+import { resultToolResponse } from "./runtime/test-provider"
+import { requestLimits } from "./budget-policy"
+import { createBudget, systemClock } from "./budget"
+import { createJavaReviewRepository } from "./fixtures/java-review"
+import { runIsolatedWorker } from "./runtime/worker-process"
+
+const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+const reference = { side: "head" as const, path: "Service.java", startLine: 1, endLine: 1, excerpt: "return null;" }
+const generation = generationIdSchema.parse(`G${"a".repeat(64)}`)
+function finding(number: number) {
+  return createFinding({ id: findingIdSchema.parse(`${generation}-${number}`), generation, snapshot, issue: {
+    candidate: { id: `C-${number}`, changeLocation: reference, citations: [reference], rootCause: "nullable collection", trigger: "empty input", consequence: "iteration fails" },
+    verification: { candidateId: `C-${number}`, decision: "keep", evidence: [reference], reason: "unguarded caller" },
+  } })
+}
+
+test("due ordering keeps deferred findings and uses touched paths, assessment, time, and number", () => {
+  const first = finding(1)
+  const second = { ...finding(2), path: "Touched.java", lastRecheckedAt: "2026-01-01T00:00:00Z" }
+  const third = { ...finding(3), lastRecheckedAt: "2026-01-01T00:00:00Z" }
+  expect(planDueFindings([third, second, first], ["Touched.java"]).map(({ id }) => id)).toEqual([second.id, first.id, third.id])
+  for (const count of [0, 1, 4, 5]) expect(batchesOfFour(Array.from({ length: count }, (_, index) => finding(index + 1))).map((batch) => batch.length)).toEqual(count === 0 ? [] : count <= 4 ? [count] : [4, 1])
+})
+
+test("rechecks reject foreign IDs, stale revisions, wrong snapshots, duplicate IDs, and bad citations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "recheck-validation-"))
+  await mkdir(join(root, "head"))
+  await writeFile(join(root, "head/Service.java"), "return null;\n")
+  const due = [finding(1)]
+  const validation = { changedHeadPaths: [], includedFiles: [{ side: "head" as const, path: "Service.java" }] }
+  const result = { findingId: due[0]!.id, trackingRevision: 0, snapshot, verdict: "persists", reason: "still nullable", evidence: [reference] }
+  try {
+    const valid = await validateRecheckValue({ results: [result] }, due, snapshot, validation, root)
+    expect(valid[0]?.code.kind).toBe("persists")
+    expect(completeRechecks(due, [], snapshot)[0]?.code).toMatchObject({ kind: "unknown", notRun: true, lastConclusive: due[0]!.evidence })
+    for (const invalid of [
+      { ...result, findingId: finding(2).id }, { ...result, trackingRevision: 1 },
+      { ...result, snapshot: { ...snapshot, headSha: "c".repeat(40) } },
+      { ...result, evidence: [{ ...reference, excerpt: "not the source" }] },
+    ]) await expect(validateRecheckValue({ results: [invalid] }, due, snapshot, validation, root)).rejects.toThrow()
+    await expect(validateRecheckValue({ results: [result, result] }, due, snapshot, validation, root)).rejects.toThrow()
+    const unknown = await validateRecheckValue({ results: [{ ...result, verdict: "unknown", evidence: [] }] }, due, snapshot, validation, root)
+    expect(unknown[0]?.code).toMatchObject({ kind: "unknown", notRun: false })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("production worker independently rechecks five IDs in two batches before discovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "recheck-worker-"))
+  const repository = join(root, "repo")
+  const commits = await createJavaReviewRepository(repository)
+  const code = { ...reference, path: "src/example/OrderService.java", startLine: 11, endLine: 11, excerpt: "      return null;" }
+  const prior = Array.from({ length: 5 }, (_, index) => ({ ...finding(index + 1), path: code.path, evidence: { snapshot, reference: code, summary: "nullable" } }))
+  const calls: string[] = []
+  const submitted = new Set<string>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (request.method !== "POST") return new Response(null, { status: 404 })
+    const body = await request.text()
+    const recheck = body.includes("Recheck each supplied finding")
+    const discover = body.includes("review_submit_discovery") && !body.includes("Candidates from the preceding") && !recheck
+    const ids = prior.filter(({ id }) => body.includes(id))
+    const key = recheck ? `recheck-${ids.length}` : discover ? "discover" : "verify"
+    if (submitted.has(key)) return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    submitted.add(key)
+    calls.push(key)
+    const current = { baseSha: commits.baseSha, headSha: commits.defectSha, mergeBaseSha: commits.baseSha }
+    return recheck ? resultToolResponse("review_submit_rechecks", JSON.stringify({ results: ids.map(({ id }) => ({ findingId: id, trackingRevision: 0, snapshot: current, verdict: "persists", reason: "still nullable", evidence: [code] })) }))
+      : resultToolResponse(discover ? "review_submit_discovery" : "review_submit_verification", discover ? '{"candidates":[]}' : '{"verifications":[]}')
+  } })
+  try {
+    const run = await runReview({ repo: repository, base: commits.baseSha, head: commits.defectSha, out: join(root, "run") }, {
+      findings: prior, budget: createBudget(systemClock, 600_000),
+      configuration: { apiKey: "local-scripted-key", model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` } },
+    })
+    expect(run.discovery?.rechecks.map(({ code }) => code.kind)).toEqual(Array(5).fill("persists"))
+    expect(calls).toEqual(["recheck-4", "recheck-1", "discover", "verify"])
+    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-sdk-batches.json"), JSON.stringify({ calls, runtime: run.discovery?.runtime, rechecks: run.discovery?.rechecks }, null, 2))
+    expect(run.discovery?.runtime.sessions.filter(({ name }) => name.startsWith("recheck")).every(({ durationMs }) => durationMs! <= requestLimits.batchMs)).toBe(true)
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
+test.each(["headers", "stream"])("the installed SDK stops stalled %s within the logical request deadline", async (mode) => {
+  const root = await mkdtemp(join(tmpdir(), "request-deadline-"))
+  const material = join(root, "material")
+  await mkdir(material)
+  let count = 0
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    if (request.method !== "POST") return new Response(null, { status: 404 })
+    count++
+    if (mode === "headers") return new Promise<Response>(() => {})
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"pending"},"finish_reason":null}]}\n\n'))
+    } }), { headers: { "content-type": "text/event-stream" } })
+  } })
+  const start = Date.now()
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material,
+      model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` }, apiKey: "local-key",
+      timeoutMs: 10_000, cleanupGraceMs: 1_000, phaseDeadlines: { prepareInitEpochMs: start + 5_000, discoveryEpochMs: start + 8_000,
+        analysisStopEpochMs: start + 8_000, workerKillEpochMs: start + 9_000, finalEpochMs: start + 10_000,
+        requestLimits: { requestMs: 300, sendAdmissionMs: 100, batchMs: 2_000, batchAdmissionMs: 100 } },
+      prompts: [{ name: "smoke", text: "Reply once." }],
+    })
+    expect(count).toBe(1)
+    expect(result.status).not.toBe("complete")
+    expect(Date.now() - start).toBeLessThan(5_000)
+    expect(result.requests.records).toHaveLength(1)
+    expect(result.requests.records[0]?.deadlineEpochMs).toBeLessThan(start + 5_000)
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 15_000)

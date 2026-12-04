@@ -8,9 +8,10 @@ import {
   workerInputSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
+import { scaledRequestLimits, stageOffsets } from "../budget-policy"
 export { assertCleanSystemConfig } from "./isolation"
 
-export const RUNTIME_TIMEOUT_MS = 300_000
+export const RUNTIME_TIMEOUT_MS = 600_000
 const PROGRESS_POLL_MS = 250
 const workerOptionsSchema = workerInputSchema.omit({ configDirectory: true, phaseDeadlines: true }).extend({
   runDirectory: z.string().min(1), apiKey: z.string().trim().min(1),
@@ -43,12 +44,15 @@ export function serializeWorkerInput(options: WorkerOptions, phaseDeadlines: Pha
 // grace, and the worker kill keeps a proportional slice of that grace for the parent's final
 // writes, never more than the two-second reserve of the full-budget plan.
 function defaultPhaseDeadlines(started: number, timeoutMs: number, cleanupGraceMs: number): PhaseDeadlines {
+  const offsets = stageOffsets(timeoutMs, "new-only")
   const finalEpochMs = started + timeoutMs
-  const analysisStopEpochMs = Math.max(started + 1, finalEpochMs - cleanupGraceMs)
-  const workerKillEpochMs = Math.min(finalEpochMs - 1, finalEpochMs - Math.min(WORKER_KILL_RESERVE_MS, Math.floor(cleanupGraceMs / 2)))
+  const analysisStopEpochMs = started + offsets.analysis
+  const workerKillEpochMs = started + offsets.workerKill
   return {
-    prepareInitEpochMs: Math.min(started + 60_000, analysisStopEpochMs),
-    discoveryEpochMs: null,
+    profile: "new-only", requestLimits: scaledRequestLimits(timeoutMs),
+    prepareInitEpochMs: Math.min(started + offsets.prepare, analysisStopEpochMs),
+    recheckEpochMs: started + offsets.recheck,
+    discoveryEpochMs: started + offsets.discovery,
     analysisStopEpochMs: Math.max(started + 1, analysisStopEpochMs),
     workerKillEpochMs: Math.max(analysisStopEpochMs, workerKillEpochMs),
     finalEpochMs,
@@ -94,7 +98,8 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
   const clock = testing?.clock ?? deadlineClock
   const started = clock.now()
   const options = workerOptionsSchema.parse(rawOptions)
-  const deadlines = options.phaseDeadlines ?? defaultPhaseDeadlines(started, options.timeoutMs, options.cleanupGraceMs)
+  const supplied = options.phaseDeadlines ?? defaultPhaseDeadlines(started, options.timeoutMs, options.cleanupGraceMs)
+  const deadlines = { requestLimits: scaledRequestLimits(supplied.finalEpochMs - started), ...supplied }
   const at = (deadline: number, fn: () => void) => clock.schedule(Math.max(0, deadline - clock.now()), fn)
   const resolved = await withinDeadline(() => realpath(options.runDirectory), deadlines.prepareInitEpochMs, clock)
   if (resolved.kind === "timed-out") return runtimeFailure("the worker missed its setup deadline", "timeout", false, "runtime-init")

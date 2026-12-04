@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto"
 import { OpenCode } from "@opencode/sdk"
 import type { SessionMessageInfo } from "@opencode/client"
-import { discoveryPhaseDeadline, withinDeadline } from "../budget"
+import { withinDeadline } from "../budget"
+import { canStartBatch, requestLimits } from "../budget-policy"
+import { batchesOfFour, validateRecheckValue } from "../rechecks"
 import type { Sha256 } from "../identity"
 import type { Failure } from "../pr-contracts"
+import { recoverableFailureCodes } from "../pr-contracts"
 import { createContextLimitsPlugin } from "./context-limits"
 import { createRequestPolicyPlugin, modelTransportFetch, stageTimeoutCode, type PhaseState, type RequestPolicy, type SessionRequestError } from "./request-policy"
 import {
@@ -270,6 +273,7 @@ async function runSession(options: {
         }
         if (terminalError || idle.outcome !== "succeeded") {
           const code = sessionFailureCode(terminalError, policy, sessionID)
+          if (terminalError?.type === "provider.timeout" || terminalError?.type === "provider.transport" || code === stageTimeoutCode(phase.phase)) usage = unknownUsage("the interrupted request did not settle provider usage")
           return { name: prompt.name, sessionID, status: code === stageTimeoutCode(phase.phase) ? "timeout" : "failed", error: terminalError?.message ?? "model session failed", code, usage, outputSubmissions }
         }
         if (output?.kind === "failed") {
@@ -369,6 +373,7 @@ export async function runRuntime(
       ledger,
       phase: () => phaseState,
       onChange: emitProgress,
+      limits: input.phaseDeadlines.requestLimits ?? requestLimits,
     })
     const reviewOutput = createReviewOutput({
       validation: input.phaseValidation ?? { changedHeadPaths: [], includedFiles: [] }, materialDirectory: input.materialDirectory,
@@ -410,53 +415,88 @@ export async function runRuntime(
     clearInitTimer()
     let previousOutput: string | undefined
     let discovered: Candidate[] | undefined
+    let unstarted = false
+    let fatal = false
     const validation = input.phaseValidation ?? { changedHeadPaths: [], includedFiles: [] }
-    for (const prompt of input.prompts) {
-      if (controller.signal.aborted || Date.now() >= input.phaseDeadlines.analysisStopEpochMs) break
-      if (prompt.name === "verify" && !discovered) throw new Error("verification requires a validated discovery result")
-      const text = resolvePhasePrompt(prompt.text, previousOutput)
-      // Discovery owns a fresh 120-second window from its actual start, bounded by the analysis
-      // stop. The concrete deadline is echoed in every progress record so the parent's interrupt
-      // timer and this process's request admission agree.
-      if (prompt.name === "discover") {
-        echoedDeadlines.discoveryEpochMs = discoveryPhaseDeadline(Date.now(), input.phaseDeadlines)
-        phaseState = { phase: "discovery", deadlineEpochMs: echoedDeadlines.discoveryEpochMs }
-      } else {
-        phaseState = { phase: "verification", deadlineEpochMs: input.phaseDeadlines.analysisStopEpochMs }
+    const limits = input.phaseDeadlines.requestLimits ?? requestLimits
+    const runPhase = async (prompt: WorkerInput["prompts"][number], reviewPhase: ReviewPhase | undefined,
+      deadline: number, batch: boolean): Promise<PhaseResult | undefined> => {
+      if (fatal || controller.signal.aborted || !canStartBatch(Date.now(), deadline, batch ? limits.batchAdmissionMs : limits.sendAdmissionMs)) {
+        unstarted = true
+        return undefined
       }
+      const kind = reviewPhase?.name === "discover" ? "discovery" : "verification"
+      const activeDeadline = Math.min(deadline, input.phaseDeadlines.analysisStopEpochMs,
+        batch ? Date.now() + limits.batchMs : deadline)
+      phaseState = { phase: kind, deadlineEpochMs: activeDeadline }
       submission = { kind: "not-submitted" }
       emitProgress()
       phaseActive = true
       const phaseStarted = Date.now()
-      const reviewPhase: ReviewPhase | undefined = prompt.name === "discover" ? { name: "discover" }
-        : prompt.name === "verify" ? { name: "verify", candidates: discovered ?? [] } : undefined
-      const settled = await runSession({ host, input, prompt: { ...prompt, text }, signal: controller.signal, stopped: () => stopped, phase: phaseState, policy, reviewOutput, reviewPhase, reportSubmission: (value) => { submission = value; emitProgress() } })
-      let result = settled
-      if (settled.status === "complete") {
-        const { text, ...phase } = settled
+      const attempted = await withinDeadline((deadlineSignal) => runSession({ host: host!, input, prompt,
+        signal: AbortSignal.any([controller.signal, deadlineSignal]), stopped: () => stopped,
+        phase: phaseState, policy, reviewOutput, reviewPhase,
+        reportSubmission: (value) => { submission = value; emitProgress() } }), activeDeadline)
+      let result: PhaseResult = attempted.kind === "completed" ? attempted.value : {
+        name: prompt.name, status: "timeout", code: stageTimeoutCode(kind),
+        error: "the session exceeded its batch or stage deadline", usage: unknownUsage("session did not settle before its deadline"),
+      }
+      if (result.status === "complete") {
+        const { text, ...phase } = result
         try {
-          const validated = await withinDeadline(async () => {
-            if (prompt.name === "discover") return validateDiscoveryText(text, validation, input.materialDirectory)
-            if (prompt.name === "verify") await validateVerificationText(text, discovered ?? [], validation, input.materialDirectory)
-          }, phaseState.deadlineEpochMs)
-          const code = stageTimeoutCode(phaseState.phase)
-          if (validated.kind === "timed-out" || controller.signal.reason === code || Date.now() >= phaseState.deadlineEpochMs) {
-            result = { ...phase, status: "timeout", error: "the phase deadline elapsed before its output was validated", code }
-          } else if (validated.value !== undefined) discovered = validated.value
+          const checked = await withinDeadline(async () => {
+            if (reviewPhase?.name === "discover") discovered = await validateDiscoveryText(text, validation, input.materialDirectory)
+            if (reviewPhase?.name === "verify") await validateVerificationText(text, reviewPhase.candidates, validation, input.materialDirectory)
+            if (reviewPhase?.name === "recheck") await validateRecheckValue(JSON.parse(text), reviewPhase.due, reviewPhase.snapshot, validation, input.materialDirectory)
+          }, activeDeadline)
+          if (checked.kind === "timed-out" || Date.now() >= activeDeadline) result = { ...phase, status: "timeout", code: stageTimeoutCode(kind), error: "result validation exceeded its deadline" }
         } catch (error) {
           const message = boundedErrorText(error)
-          result = { ...phase, status: "failed", error: message, code: validationFailureCode(message), rawText: text }
+          result = { ...phase, status: "failed", code: validationFailureCode(message), error: message, rawText: text }
         }
       }
       phaseActive = false
+      if (result.status !== "complete" && !recoverableFailureCodes.has(result.code)) fatal = true
       sessions.push({ ...result, durationMs: Date.now() - phaseStarted })
-      if (result.status !== "complete") break
-      previousOutput = result.text
       emitProgress()
+      return result
     }
+    const oldBatches = batchesOfFour(input.recheck?.due ?? [])
+    let oldIndex = 0
+    const runOld = async (deadline: number) => {
+      while (oldIndex < oldBatches.length) {
+        const due = oldBatches[oldIndex]!
+        if (!canStartBatch(Date.now(), deadline, limits.batchAdmissionMs) || controller.signal.aborted) break
+        const name = `recheck-${oldIndex++}`
+        const result = await runPhase({ name, text: `${input.recheck!.prompt}\n\n${JSON.stringify({ snapshot: input.recheck!.snapshot, findings: due })}` },
+          { name: "recheck", due, snapshot: input.recheck!.snapshot }, deadline, true)
+        if (!result || result.status !== "complete" && !["verification-timeout", "read-budget", "request-budget"].includes(result.code)) break
+      }
+    }
+    await runOld(input.phaseDeadlines.recheckEpochMs ?? input.phaseDeadlines.analysisStopEpochMs)
+    for (const prompt of input.prompts) {
+      if (prompt.name === "verify") {
+        if (!discovered) break
+        const batches = batchesOfFour(discovered)
+        if (batches.length === 0) batches.push([])
+        for (const [index, candidates] of batches.entries()) {
+          const result = await runPhase({ name: index === 0 ? "verify" : `verify-${index}`, text: resolvePhasePrompt(prompt.text, JSON.stringify({ candidates })) },
+            { name: "verify", candidates }, input.phaseDeadlines.analysisStopEpochMs, true)
+          if (!result) break
+        }
+      } else {
+        const result = await runPhase({ ...prompt, text: resolvePhasePrompt(prompt.text, previousOutput) },
+          prompt.name === "discover" ? { name: "discover" } : undefined,
+          input.phaseDeadlines.discoveryEpochMs ?? input.phaseDeadlines.analysisStopEpochMs, false)
+        if (!result || result.status !== "complete") break
+        previousOutput = result.text
+      }
+    }
+    await runOld(input.phaseDeadlines.analysisStopEpochMs)
+    unstarted ||= oldIndex < oldBatches.length
     const failed = sessions.find((session) => session.status !== "complete")
     if (failed) outcome = { status: failed.status, error: failed.error, code: failed.code, sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
-    else if (sessions.length !== input.prompts.length) {
+    else if (unstarted || input.prompts.some((prompt) => !sessions.some((session) => session.name === prompt.name))) {
       // The loop stopped before a phase could start. A time-based stop is the stage timeout of
       // the phase that never ran; an abort carries the stop reason the tool budget recorded.
       const timedOut = !controller.signal.aborted

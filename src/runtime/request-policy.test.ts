@@ -27,6 +27,21 @@ const retryEvent = (error: { type: string; status?: number; retryAfterMs?: numbe
   ({ sessionID: sessionId, attempt, error, decision: { retry: false } as { retry: false } | { retry: true; delay: number } })
 
 describe("request admission", () => {
+  test("the 60-second request deadline survives retries and the post-backoff admission check", async () => {
+    let now = 0
+    const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(600_000), now: () => now })
+    hooks["model.request"]!(requestEvent("primary") as never)
+    hooks["http.request"]!(requestEvent("primary") as never)
+    now = 44_000
+    const retry = retryEvent({ type: "provider.transport" })
+    hooks["retry"]!(retry as never)
+    expect(retry.decision).toEqual({ retry: true, delay: 1_000 })
+    now = 46_000
+    hooks["model.request"]!(requestEvent("primary") as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary") as never)).toThrow("phase deadline")
+    expect(ledger.records).toHaveLength(1)
+    expect(ledger.records[0]?.deadlineEpochMs).toBe(60_000)
+  })
   test("a request is admitted while the two-second analysis minimum fits and stopped after it", async () => {
     const now = { value: 1_000 }
     const deadline = now.value + MODEL_ADMISSION_MS

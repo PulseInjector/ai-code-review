@@ -1393,3 +1393,75 @@ function scopeExecution(id: string) {
     trigger: { kind: "manual" }, triggeredAt: "2026-12-02T00:00:00Z", startedAt: "2026-12-02T00:00:00Z",
     runUrl: `https://github.com/${REPOSITORY}/actions/runs/${id}` })
 }
+
+test("the PR flow rechecks the same head and closes a code-fixed finding without changing its ID", async () => {
+  let currentExecution = scopeExecution("2000")
+  let head = commits.defectSha
+  let comments: ProductComment[] = []
+  let unknown = false
+  const observations: unknown[] = []
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, head))
+    if (url === COMMENTS_URL) return jsonResponse(comments.map((comment) => ({ id: Number(comment.id), body: comment.body,
+      created_at: comment.createdAt, updated_at: comment.updatedAt, user: botUser })))
+    throw new Error(`unexpected recheck API read ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "local-test" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-${currentExecution.attempt}`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "601"), authorId: String(botUser.id), authorLogin: botUser.login,
+        body: input.body, createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const journey = async (label: string) => {
+    const out = join(root, `c3-${label}`)
+    const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
+        if (!options.recheck) return completed([candidate], [keep])
+        observations.push({ profile: options.phaseDeadlines?.profile, due: options.recheck.due.map(({ id }) => id) })
+        const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+          text: JSON.stringify({ results: options.recheck.due.map((finding) => ({ findingId: finding.id, trackingRevision: finding.trackingRevision,
+            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: "checked current code",
+            evidence: unknown ? [] : [{ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt }] })) }) }]
+        if (options.prompts.length) sessions.push(...completed([], []).sessions)
+        return { ...completed([], []), sessions }
+      },
+    })
+    expect(outcome.outcome.kind).toBe("reviewed")
+    const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
+      github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
+    })
+    expect(publication.exitCode).toBe(0)
+    return { outcome, state: parseStateBlock(comments[0]!.body), out }
+  }
+  const first = await journey("first")
+  const originalId = first.state.findings[0]!.id
+  currentExecution = scopeExecution("2001")
+  const same = await journey("same")
+  expect(same.state.findings[0]?.id).toBe(originalId)
+  expect(same.state.findings[0]?.code.kind).toBe("persists")
+  expect(same.state.lastCompleteSnapshot?.execution.reviewRunId).toBe(currentExecution.reviewRunId)
+  expect(observations).toEqual([{ profile: "old-only", due: [originalId] }])
+  unknown = true
+  currentExecution = scopeExecution("2002")
+  const incomplete = await journey("unknown")
+  expect(incomplete.state.findings[0]?.code).toMatchObject({ kind: "unknown", notRun: false })
+  expect(incomplete.state.lastCompleteSnapshot).toEqual(same.state.lastCompleteSnapshot)
+  unknown = false
+  head = commits.fixSha
+  currentExecution = scopeExecution("2003")
+  const fixed = await journey("fixed")
+  expect(fixed.state.findings[0]).toMatchObject({ id: originalId, tracking: { state: "closed", reason: "code-fixed" }, code: { kind: "addressed" } })
+  const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+  if (destination) await writeFile(join(destination, "checkpoint-3-pr-rechecks.json"), JSON.stringify({ observations, states: [first.state, same.state, incomplete.state, fixed.state] }, null, 2))
+})
