@@ -241,3 +241,40 @@ test("scope selects only complete matching checkpoints and reports fallback caus
     .toEqual(["base-changed", "merge-base-changed", "history-missing"])
   expect(selectReviewScope({ ...input, headSha: snapshot.headSha })).toMatchObject({ kind: "incremental", fromSha: snapshot.headSha, toSha: snapshot.headSha })
 })
+
+test("matching preserves moved roots, suppresses human closures, and reopens only verified recurrence", async () => {
+  const { matchVerifiedFindings } = await import("./state")
+  const original = finding()
+  const core = { ...baseCore(), findings: [original], nextFindingNumber: 2 }
+  const moved = issue("src/Moved.java")
+  const matched = { ...moved, verification: { ...moved.verification, match: { kind: "existing" as const, findingId: original.id, reason: "same root cause after rename" } } }
+  const followed = matchVerifiedFindings({ state: core, issues: [matched], snapshot })
+  expect(followed.findings[0]).toMatchObject({ id: original.id, path: "src/Moved.java" })
+  expect(followed.newIssues).toEqual([])
+  const humanClosed = applyFeedback({ state: core, events: [feedback("accept-risk")] })
+  const suppressed = matchVerifiedFindings({ state: humanClosed, issues: [matched], snapshot })
+  expect(suppressed.findings).toEqual(humanClosed.findings)
+  const fixed = applyRecheck({ finding: original, result: { findingId: original.id, trackingRevision: 0, snapshot,
+    code: { kind: "addressed", evidence: original.evidence } }, closedAt: instant })
+  const recurrence = matchVerifiedFindings({ state: { ...core, findings: [fixed] }, issues: [matched], snapshot: { ...snapshot, headSha: "e".repeat(40) } })
+  expect(recurrence.findings[0]).toMatchObject({ id: original.id, tracking: { state: "open" }, code: { kind: "persists" } })
+  const uncertain = matchVerifiedFindings({ state: core, issues: [{ ...moved, verification: { ...moved.verification, match: { kind: "unknown", reason: "missing caller" } } }], snapshot })
+  expect(uncertain.pendingMatches).toEqual([moved.candidate.id])
+  expect(uncertain.findings).toEqual(core.findings)
+  const distinct = { ...issue(), verification: { ...issue().verification, match: { kind: "new" as const, reason: "different root cause in same file" } } }
+  expect(matchVerifiedFindings({ state: core, issues: [distinct], snapshot }).newIssues).toEqual([distinct])
+})
+
+test("the proposal rejects forged publication selection and missing excess-candidate coverage", () => {
+  const reviewed = result()
+  const verified = Array.from({ length: 6 }, (_, index) => ({
+    ...issue(`src/Root${index}.java`, `C-${index}`),
+    verification: { ...issue().verification, candidateId: `C-${index}`, match: { kind: "new" as const, reason: "distinct root" } },
+  }))
+  reviewed.followUp.verifiedCandidates = verified
+  const build = () => buildStateProposal({ identity, execution, inputReceipt: { kind: "absent" }, prior: null,
+    feedbackDigest: hashJson([]), reviewFingerprint: digest, result: reviewed })
+  expect(build).toThrow("publication selection")
+  reviewed.issues = verified.slice(0, 5)
+  expect(build).toThrow("unpublished")
+})

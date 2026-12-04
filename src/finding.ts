@@ -2,9 +2,11 @@ import { z } from "zod"
 import { codeReferenceSchema, relativePathSchema, snapshotSchema } from "./contracts"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema } from "./identity"
 
-export const generationIdSchema = z.string().regex(/^G[0-9a-f]{64}$/).brand<"GenerationId">()
-export const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
+export { generationIdSchema, findingIdSchema } from "./identity"
+import { generationIdSchema, findingIdSchema } from "./identity"
 export const findingNumberSchema = z.number().int().positive().safe().max(Number.MAX_SAFE_INTEGER)
+export const feedbackReasonSchema = z.string().trim().min(1).refine((text) => Array.from(text).length <= 240 && !/[\r\n\u2028\u2029]/u.test(text), "reason requires 1 to 240 code points on one line")
+
 export const feedbackCursorSchema = z.strictObject({
   commentId: commentIdSchema,
   updatedAt: instantSchema,
@@ -31,17 +33,20 @@ export const codeAssessmentSchema = z.discriminatedUnion("kind", [
 
 export const closureReasonSchema = z.enum(["code-fixed", "false-positive", "expected", "accepted-risk", "duplicate"])
 export const trackingStateSchema = z.discriminatedUnion("state", [
-  z.strictObject({ state: z.literal("open"), deferredBy: feedbackCursorSchema.nullable() }),
+  z.strictObject({ state: z.literal("open"), deferredBy: feedbackCursorSchema.nullable(),
+    deferredSource: z.strictObject({ kind: z.literal("manual"), commentId: commentIdSchema, updatedAt: instantSchema, bodyDigest: digestSchema,
+      actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100), permission: z.enum(["write", "admin"]),
+      appliedAt: instantSchema, command: z.literal("defer"), reason: feedbackReasonSchema }).optional() }),
   z.strictObject({ state: z.literal("closed"), closedAt: instantSchema, reason: closureReasonSchema,
     source: z.discriminatedUnion("kind", [
       z.strictObject({ kind: z.literal("code-fixed"), evidence: findingEvidenceSchema }),
       z.strictObject({ kind: z.literal("manual"), commentId: commentIdSchema, updatedAt: instantSchema,
         bodyDigest: digestSchema, actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
-        permission: z.enum(["write", "admin"]), appliedAt: instantSchema, command: z.string().min(1).max(32), reason: z.string().min(1).max(240) }),
+        permission: z.enum(["write", "admin"]), appliedAt: instantSchema, command: z.string().min(1).max(32), reason: feedbackReasonSchema }),
       z.strictObject({ kind: z.literal("duplicate"), targetId: findingIdSchema, commentId: commentIdSchema,
         updatedAt: instantSchema, bodyDigest: digestSchema, actorId: z.string().regex(/^[1-9][0-9]{0,19}$/),
         actorLogin: z.string().min(1).max(100), permission: z.enum(["write", "admin"]), appliedAt: instantSchema,
-        reason: z.string().min(1).max(240) }),
+        reason: feedbackReasonSchema }),
     ]),
   }),
 ])
@@ -69,3 +74,18 @@ export type ValidatedRecheck = z.infer<typeof validatedRecheckSchema>
 
 
 export type Finding = z.infer<typeof findingSchema>
+
+export const feedbackEventSchema = z.discriminatedUnion("command", [
+  z.strictObject({ command: z.enum(["false-positive", "expected", "accept-risk", "defer", "reopen"]), findingId: findingIdSchema,
+    generation: generationIdSchema, commentId: commentIdSchema, updatedAt: instantSchema, bodyDigest: digestSchema,
+    actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
+    permission: z.enum(["write", "admin"]), permissionUserId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+    appliedAt: instantSchema, reason: feedbackReasonSchema }),
+  z.strictObject({ command: z.literal("duplicate-of"), findingId: findingIdSchema, generation: generationIdSchema,
+    targetId: findingIdSchema, commentId: commentIdSchema, updatedAt: instantSchema, bodyDigest: digestSchema,
+    actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
+    permission: z.enum(["write", "admin"]), permissionUserId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+    appliedAt: instantSchema, reason: feedbackReasonSchema }),
+]).superRefine((event, ctx) => {
+  if (event.actorId !== event.permissionUserId) ctx.addIssue({ code: "custom", message: "feedback permission must be bound to its actor ID" })
+})

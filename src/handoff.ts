@@ -770,6 +770,7 @@ function classifyAdmissionError(error: unknown): Admission {
 function runReferences(outcome: PrOutcome): CodeReference[] {
   return outcome.kind === "reviewed" ? [
     ...outcome.result.issues.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
+    ...outcome.result.followUp.verifiedCandidates.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
     ...outcome.result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [code.evidence.reference]),
   ] : []
 }
@@ -777,7 +778,7 @@ function runReferences(outcome: PrOutcome): CodeReference[] {
 async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence, budget: ExecutionBudget): Promise<void> {
   if (run.outcome.kind !== "reviewed") return
   try {
-    for (const issue of run.outcome.result.issues) {
+    for (const issue of [...run.outcome.result.issues, ...run.outcome.result.followUp.verifiedCandidates]) {
       if (!evidence.changedHeadPaths.includes(issue.candidate.changeLocation.path)) {
         throw new Error(`the finding location is not a changed head path: ${issue.candidate.changeLocation.path}`)
       }

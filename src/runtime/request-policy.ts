@@ -81,6 +81,12 @@ export function createRequestPolicyPlugin(options: {
   const openRecords = new WeakMap<object, RequestRecord>()
   const activeRetryKind = new Map<string, "primary" | "compaction">()
   const stops = new Map<string, { code: Failure["code"]; error?: SessionRequestError; message?: string }>()
+  const phases = new Map<string, PhaseState>()
+  const phaseFor = (sessionId: string): PhaseState => {
+    let state = phases.get(sessionId)
+    if (state === undefined) { state = { ...phase() }; phases.set(sessionId, state) }
+    return state
+  }
   const stopRequest = (event: { sessionID: string; kind: RequestRecord["kind"] }, code: Failure["code"], message: string): never => {
     stops.set(event.sessionID, { code, message })
     onChange()
@@ -97,6 +103,7 @@ export function createRequestPolicyPlugin(options: {
     return slot
   }
   const modelHook = (event: { sessionID: string; kind: RequestRecord["kind"] }): void => {
+    phaseFor(event.sessionID)
     const slot = slotFor(event.sessionID, event.kind)
     // The SDK prepares each primary attempt anew. Keep the slot when the retry hook authorized it.
     if (!slot.retrying) {
@@ -113,7 +120,7 @@ export function createRequestPolicyPlugin(options: {
     if (event.kind === "generate") {
       stopRequest(event, "model-config", "standalone model generation is not supported by the review runtime")
     }
-    const state = phase()
+    const state = phaseFor(event.sessionID)
     const slot = slotFor(event.sessionID, event.kind)
     slot.deadline ??= now() + limits.requestMs
     const deadline = Math.min(slot.deadline, state.deadlineEpochMs)
@@ -214,7 +221,7 @@ export function createRequestPolicyPlugin(options: {
       event.decision = { retry: false }
       return
     }
-    const state = phase()
+    const state = phaseFor(event.sessionID)
     const delay = Math.max(RETRY_DELAYS_MS[delayIndex]!, event.error.retryAfterMs ?? 0)
     if (now() + delay + limits.sendAdmissionMs > Math.min(state.deadlineEpochMs, slot?.deadline ?? now() + limits.requestMs)) {
       stops.set(event.sessionID, { code: stageTimeoutCode(state.phase), error: event.error })

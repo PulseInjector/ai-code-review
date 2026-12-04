@@ -16,6 +16,7 @@ import {
   type Failure, type PullRequestIdentity, type Trigger,
 } from "./pr-contracts"
 import { BudgetExhaustedError, systemClock, withinDeadline, withinStage, type Clock, type ExecutionBudget, type Stage } from "./budget"
+import { permissionSchema, type EffectivePermission, type FeedbackComment } from "./feedback"
 
 const API_ORIGIN = "https://api.github.com"
 const WEB_ORIGIN = "https://github.com"
@@ -166,10 +167,10 @@ export type ProductComment = {
   createdAt: string
   updatedAt: string
 }
-export type CommentObservation =
+export type CommentObservation = { comments?: FeedbackComment[] } & (
   | { kind: "absent"; duplicateIds: []; humanMarkerIds: string[]; feedbackDigest: Sha256 }
   | { kind: "valid"; canonical: ProductComment; state: CommentState; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 }
-  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 }
+  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 })
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
@@ -180,6 +181,7 @@ export interface GitHubReader {
   readWorkflow(input: { repository: string; runId: string; budget: ExecutionBudget; stage?: Stage }): Promise<WorkflowObservation>
   prepareFixedRepository(input: { captured: PullRequestCapture; configPath: string; budget: ExecutionBudget; stage?: Stage }): Promise<FixedRepository>
   readProductComment(input: { identity: PullRequestIdentity; budget: ExecutionBudget; stage?: Stage }): Promise<CommentObservation>
+  readEffectivePermission?(input: { identity: PullRequestIdentity; login: string; budget: ExecutionBudget; stage?: Stage }): Promise<EffectivePermission>
   readArtifactReceipt(input: { identity: PullRequestIdentity; execution: ActionsExecution; budget: ExecutionBudget; stage?: Stage }): Promise<ArtifactReceipt | null>
   readFixedSnapshot(input: { identity: PullRequestIdentity; baseSha: GitSha; headSha: GitSha; discoveryFromSha?: GitSha; configurationPath?: string; sources?: Pick<FixedSource, "side" | "path">[]; budget: ExecutionBudget; stage?: Stage }): Promise<FixedSnapshotEvidence>
   readFixedLines(input: SourceLineRequest & { repository: string; budget: ExecutionBudget; stage?: Stage }): Promise<string>
@@ -731,18 +733,28 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
           url = `${commentsPath}?per_page=${COMMENT_PAGE_SIZE}&page=${page}`
         } else url = null
       }
-      const feedbackDigest = hashJson(candidates.filter((comment) => comment.authorId !== PRODUCT_BOT_POLICY.id || comment.authorLogin !== PRODUCT_BOT_POLICY.login || comment.authorType !== PRODUCT_BOT_POLICY.type)
+      const humanComments = candidates.filter((comment) => comment.authorType !== "Bot")
+      const feedbackDigest = hashJson(humanComments
         .map(({ id, updatedAt, body, authorId }) => ({ id, updatedAt, bodyDigest: hashJson(body), authorId }))
         .sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1))
       const scanned = scanProductComments(candidates, identity)
-      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
+      const comments = humanComments.map(({ id, updatedAt, body, authorId, authorLogin }) => ({ id, updatedAt, body, authorId, authorLogin }))
+      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       const { authorType: _, ...canonical } = scanned.canonical
       const duplicateIds = scanned.duplicates.map(({ id }) => id)
       try {
-        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
+        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       } catch {
-        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest }
+        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       }
+    },
+
+    async readEffectivePermission({ identity, login, budget, stage = "prepare-init" }): Promise<EffectivePermission> {
+      const data = (await apiJson({ url: `${apiRepositoryPath(identity.repository)}/collaborators/${encodeURIComponent(login)}/permission`, budget, stage })).value
+      const parsed = z.looseObject({ permission: z.enum(["admin", "write", "maintain", "read", "triage", "none"]),
+        user: z.looseObject({ id: jsonIdSchema.transform(String) }) }).parse(data)
+      return permissionSchema.parse({ userId: parsed.user.id,
+        permission: parsed.permission === "maintain" ? "write" : parsed.permission === "triage" ? "read" : parsed.permission })
     },
 
     async readArtifactReceipt({ identity, execution, budget, stage = "publish" }): Promise<ArtifactReceipt | null> {

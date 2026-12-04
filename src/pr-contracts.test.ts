@@ -85,7 +85,7 @@ const sixKeepsCheckpoint: PhaseCheckpoint = phaseCheckpointSchema.parse({
 const publishedPairs = sixCandidates.map((kept, index) => ({ candidate: kept, verification: sixKeepVerifications[index] }))
 
 const completeResult: PrReviewResult = {
-  followUp: { due: [], rechecks: [] },
+  followUp: { due: [], rechecks: [], feedback: { events: [], rejections: [] }, verifiedCandidates: [], findings: [] },
   runId: actionsRunId,
   snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
   scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
@@ -181,7 +181,7 @@ test("trigger kinds stay isolated between local and Actions executions", () => {
 })
 
 test("the failure code enum is closed and the failure record is bounded", () => {
-  expect(failureCodeSchema.options).toHaveLength(38)
+  expect(failureCodeSchema.options).toHaveLength(39)
   expect(failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_000) }).message).toHaveLength(2_000)
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_001) })).toThrow()
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "report", message: "x" })).toThrow()
@@ -351,18 +351,11 @@ test("a result that swaps a published pair for a keep beyond the cap is rejected
   }), "candidate-set-invalid", /exactly the checkpoint's published keep pairs/)
 })
 
-test("coverage must name every candidate without an accepted keep as unverified", () => {
-  const rejectedPartial: PrReviewResult = {
-    ...completeResult,
-    status: "partial",
-    coverage: { ...completeResult.coverage, unverifiedCandidateIds: ["C-1"] },
-  }
-  expectReviewed(reduceTerminalReview({ execution, checkpoint: rejectedCheckpoint, result: rejectedPartial, pendingToolPages: 0 }), "partial")
-  expectRejected(reduceTerminalReview({
-    execution, checkpoint: rejectedCheckpoint,
-    result: { ...rejectedPartial, coverage: { ...rejectedPartial.coverage, unverifiedCandidateIds: [] } },
-    pendingToolPages: 0,
-  }), "candidate-set-invalid", /candidates without an accepted keep/)
+test("a rejected candidate is conclusively verified and leaves no coverage gap", () => {
+  expectReviewed(reduceTerminalReview({ execution, checkpoint: rejectedCheckpoint, result: completeResult, pendingToolPages: 0 }), "complete")
+  expectRejected(reduceTerminalReview({ execution, checkpoint: rejectedCheckpoint,
+    result: { ...completeResult, status: "partial", coverage: { ...completeResult.coverage, unverifiedCandidateIds: ["C-1"] } }, pendingToolPages: 0,
+  }), "candidate-set-invalid", /without a conclusive verification/)
 })
 
 test("an accepted keep that duplicates an earlier keep's location and root cause is not republished", () => {
@@ -468,7 +461,7 @@ test("every recoverable failure code yields partial from a checkpoint and failed
 
 test("every other failure code fails the run even after a verified checkpoint with a complete result", () => {
   const failingCodes = failureCodeSchema.options.filter((code) => !recoverableCodes.has(code))
-  expect(failingCodes).toHaveLength(30)
+  expect(failingCodes).toHaveLength(31)
   for (const code of failingCodes) {
     const failure: Failure = { code, stage: "discovery", message: "stopped" }
     expectFailed(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: keptResult, failure, pendingToolPages: 0 }))

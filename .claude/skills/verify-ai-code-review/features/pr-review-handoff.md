@@ -36,3 +36,12 @@ Preconditions:
 - A captured-but-skipped or captured-but-failed run still writes a handoff. `handoffDirectory` is `null` when identity was never captured or the package could not be committed; a skipped run whose handoff cannot be committed converts to an `artifact-write` failure with exit `1`.
 - `artifactName` is `null` for local execution and `ai-code-review-handoff-<runId>-<attempt>` only under Actions.
 - `previous-comment.json` is a bounded diagnostic backup, never authority for publication and never inserted into prompts. The schema version 2 handoff binds an immutable state proposal to the exact captured comment receipt and complete human-comment digest. Invalid or unavailable prior state stops before model analysis.
+
+## Finding follow-up
+
+The GitHub area runs the local seven-step feedback lifecycle through `runPrReview`
+and `publishReview`. It checks stable IDs through relocation, human closure, code
+fixes, reopening, and verified recurrence. The same journey verifies that an
+unavailable permission stops before model work and that permission loss before
+publication preserves the remote body. These are injected API observations, not
+hosted GitHub acceptance evidence.

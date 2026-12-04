@@ -1,4 +1,4 @@
-import { coreOf, normalizeCredentialFreeEndpoint } from "./state"
+import { applyFeedback, applyRecheck, buildStateProposal, coreOf, initializeState, matchVerifiedFindings, normalizeCredentialFreeEndpoint } from "./state"
 import { createHash } from "node:crypto"
 import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
@@ -22,7 +22,8 @@ import type { ProgressEvent, ProgressSink } from "./progress"
 import { readProductCommit, hashProductSources, hashPromptTemplates } from "./product-identity"
 import { RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
 import type { ReviewFingerprintInput } from "./scope"
-import { completeRechecks } from "./rechecks"
+import { completeRechecks, emptyFollowUp } from "./rechecks"
+import { collectFeedback, emptyFeedback, type FeedbackComment } from "./feedback"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -94,7 +95,7 @@ export type PrReviewDependencies = {
   runWorker?: DiscoveryWorker
 }
 
-export type PreviousCommentBackup = { receipt: z.infer<typeof backupReceiptSchema>; body: string | null; stateInput: PrHandoffInput["stateInput"] }
+export type PreviousCommentBackup = { receipt: z.infer<typeof backupReceiptSchema>; body: string | null; stateInput: PrHandoffInput["stateInput"]; comments?: FeedbackComment[] }
 
 export type ReviewCommandOutcome = {
   outcome: PrOutcome
@@ -127,7 +128,7 @@ function boundedBackupBody(body: string): string {
 async function readPreviousReportBackup(input: { identity: PullRequestIdentity; github: GitHubReader; budget: ExecutionBudget }): Promise<PreviousCommentBackup> {
   try {
     const observation = await withinStage(input.budget, "prepare-init", () => input.github.readProductComment({ identity: input.identity, budget: input.budget }))
-    if (observation.kind === "absent") return { receipt: { kind: "absent" }, body: null, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: observation.feedbackDigest } }
+    if (observation.kind === "absent") return { receipt: { kind: "absent" }, body: null, comments: observation.comments, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: observation.feedbackDigest } }
     const bounded = boundedBackupBody(observation.canonical.body)
     return {
       receipt: backupReceiptSchema.parse({
@@ -137,6 +138,7 @@ async function readPreviousReportBackup(input: { identity: PullRequestIdentity; 
         updatedAt: observation.canonical.updatedAt,
       }),
       body: bounded,
+      comments: observation.comments,
       stateInput: observation.kind === "valid" ? { receipt: { kind: "captured", commentId: observation.canonical.id,
         bodyDigest: sha256(observation.canonical.body), updatedAt: observation.canonical.updatedAt },
         prior: coreOf(observation.state), feedbackDigest: observation.feedbackDigest } : null,
@@ -238,7 +240,7 @@ function recoverablePartialFromRuntime(result: ReviewResult, data: NonNullable<R
 } {
   const { candidates, verifications, failure, runtime, checkpoint } = data
   const { published: issues, unpublishedCandidateIds } = deriveKeepPublication(candidates, verifications)
-  const keptIds = new Set(verifications.filter((verification) => verification.decision === "keep").map((verification) => verification.candidateId))
+  const keptIds = new Set(verifications.filter((verification) => verification.decision !== "unknown").map((verification) => verification.candidateId))
   const unverifiedCandidateIds = candidates.filter((candidate) => !keptIds.has(candidate.id)).map((candidate) => candidate.id)
   const { coverage } = boundCoverageForPublication({ ...result.coverage, unverifiedCandidateIds, unpublishedCandidateIds })
   return {
@@ -254,21 +256,20 @@ function recoverablePartialFromRuntime(result: ReviewResult, data: NonNullable<R
   }
 }
 
-// Segment 1 coverage names only inconclusive verifications as unverified, while the PR contract
-// names every candidate without an accepted keep and the checkpoint reducer owns that accounting.
-// The assembled PR result adopts the PR semantics and the publication bounds before reduction, so
-// a guarded review that rejected a candidate is an honest partial rather than a rejected complete.
+// Completed keep and reject decisions both settle candidate verification.
 function prResultFromRun(run: ReviewRun): PrReviewResult {
   const result = run.artifacts.result
   const unverifiedCandidateIds = run.discovery === undefined
     ? result.coverage.unverifiedCandidateIds
     : run.discovery.candidates
-      .filter((candidate) => !run.discovery!.verifications.some((verification) => verification.decision === "keep" && verification.candidateId === candidate.id))
+      .filter((candidate) => !run.discovery!.verifications.some((verification) => verification.decision !== "unknown" && verification.candidateId === candidate.id))
       .map((candidate) => candidate.id)
   const { coverage } = boundCoverageForPublication({ ...result.coverage, unverifiedCandidateIds })
+  const rechecks = completeRechecks(run.due, run.discovery?.rechecks ?? run.failure?.rechecks ?? [], result.snapshot)
+  if (rechecks.some(({ code }) => code.kind === "unknown")) coverage.notes.push("Some due findings lack conclusive current-code evidence.")
   return prReviewResultSchema.parse({
     ...result,
-    followUp: { due: run.due.map(({ id }) => id), rechecks: completeRechecks(run.due, run.discovery?.rechecks ?? run.failure?.rechecks ?? [], result.snapshot) },
+    followUp: { ...emptyFollowUp(), due: run.due.map(({ id }) => id), rechecks },
     status: deriveReviewStatus({ ...result, coverage }, pendingToolPages(run)),
     coverage,
   })
@@ -408,9 +409,36 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   }
 
   if (backup.stateInput === null) return failureOutcome({
-    code: backup.receipt.kind === "unavailable" ? backup.receipt.code : "comment-state-invalid",
+    code: backup.receipt.kind === "unavailable" ? "feedback-unavailable" : "comment-state-invalid",
     stage: "capture", message: "The captured product state is unavailable or invalid; analysis cannot safely begin.",
   }, out, false)
+
+  let feedback = emptyFeedback()
+  let workingState = backup.stateInput.prior
+  try {
+    feedback = await collectFeedback({ comments: backup.comments ?? [], findings: workingState?.findings ?? [], appliedAt: deps.execution.startedAt,
+      readPermission: (comment) => {
+        if (!deps.github.readEffectivePermission) throw new GitHubError("effective feedback permissions are unavailable", "github-unavailable")
+        return deps.github.readEffectivePermission({ identity: captured!.identity, login: comment.authorLogin, budget: deps.budget })
+      } })
+    if (workingState) {
+      let updatedState = workingState
+      const accepted: typeof feedback.events = []
+      for (const event of feedback.events) {
+        const next = applyFeedback({ state: updatedState, events: [event] })
+        const before = updatedState.findings.find(({ id }) => id === event.findingId)
+        const after = next.findings.find(({ id }) => id === event.findingId)
+        if (before?.feedbackCursor === after?.feedbackCursor || JSON.stringify(before?.feedbackCursor) === JSON.stringify(after?.feedbackCursor)) {
+          feedback.rejections.push({ commentId: event.commentId, reason: "The tracking transition is invalid; reopen a closed finding before changing its decision." })
+        } else accepted.push(event)
+        updatedState = next
+      }
+      workingState = updatedState
+      feedback.events = accepted
+    }
+  } catch (error) {
+    return failureOutcome({ code: "feedback-unavailable", stage: "capture", message: `Feedback input is unavailable: ${boundedMessage(error)}` }, out, false)
+  }
 
   // Start removal even when preparation has expired. Only the wait is bounded, and a late
   // completion or failure must not hold up model analysis or consume the final write reserve.
@@ -465,10 +493,10 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         budget: deps.budget,
         runId: deps.execution.reviewRunId,
         limits: fixed.config,
-        findings: backup.stateInput.prior?.findings ?? [],
+        findings: workingState?.findings ?? [],
         scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
           rebuildReceiptPresent: backup.stateInput.prior?.rebuildReceipt !== null && backup.stateInput.prior?.rebuildReceipt !== undefined,
-          requiredPaths: backup.stateInput.prior?.findings.map(({ path }) => path) ?? [], fingerprint },
+          requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
         progress: reviewProgress,
         getModelConfiguration: deps.model,
         gitEnvironment: credentialFreeGitEnvironment(),
@@ -480,25 +508,52 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           fingerprintInput = preparedRun.context.fingerprintInput
           let outcome = reducePrRun(preparedRun, deps.execution, disposeFailure)
           const due = preparedRun.due
+          if (outcome.kind === "reviewed") outcome.result.followUp.feedback = feedback
           await writeFile(join(replayDirectory, "work-plan.json"), `${JSON.stringify({
             snapshot: preparedRun.context.snapshot, scope: preparedRun.context.scope,
             fingerprintInput, due: due.map(({ id, trackingRevision }) => ({ id, trackingRevision })),
             pendingCandidates: outcome.kind === "reviewed" ? outcome.result.issues.map(({ candidate }) => candidate.id) : [],
             skippedClosedIds: backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "closed").map(({ id }) => id) ?? [],
-            feedbackDigest: backup.stateInput?.feedbackDigest,
+            feedbackDigest: backup.stateInput?.feedbackDigest, feedback,
           }, null, 2)}\n`, { mode: 0o600, signal })
-          const pendingMatches = (backup.stateInput?.prior?.findings.length ?? 0) > 0 && outcome.kind === "reviewed" ? outcome.result.issues.length : 0
           const rechecks = completeRechecks(due, preparedRun.discovery?.rechecks ?? preparedRun.failure?.rechecks ?? [], preparedRun.context.snapshot)
           const unknown = rechecks.filter(({ code }) => code.kind === "unknown")
-          if ((due.length > 0 || pendingMatches > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
+          const verifications = preparedRun.discovery?.verifications ?? preparedRun.failure?.verifications ?? []
+          const candidates = preparedRun.discovery?.candidates ?? preparedRun.failure?.candidates ?? []
+          const verifiedCandidates = candidates.flatMap((candidate) => {
+            const verification = verifications.find((item) => item.candidateId === candidate.id)
+            return verification?.decision === "keep" ? [{ candidate, verification }] : []
+          })
+          const startingState = workingState ?? initializeState({ identity: captured!.identity, receipt: backup.stateInput!.receipt, execution: deps.execution })
+          const assessed = { ...startingState, findings: startingState.findings.map((finding) => {
+            const result = rechecks.find(({ findingId }) => findingId === finding.id)
+            return result ? applyRecheck({ finding, result, closedAt: deps.execution.startedAt }) : finding
+          }) }
+          const matches = matchVerifiedFindings({ state: assessed, issues: verifiedCandidates, snapshot: preparedRun.context.snapshot })
+          const pendingMatches = matches.pendingMatches.length
+          if (outcome.kind === "reviewed") {
+            outcome.result.followUp.verifiedCandidates = verifiedCandidates
+            outcome.result.issues = matches.newIssues
+            outcome.result.coverage.unpublishedCandidateIds = matches.unpublished
+            outcome.result.coverage.notes = outcome.result.coverage.notes.filter((note) => !note.startsWith("Verified findings exceeded"))
+            if (matches.unpublished.length) outcome.result.coverage.notes.push(`Verified findings exceeded the publication limit: ${matches.unpublished.join(", ")}.`)
+            outcome.result.status = deriveReviewStatus(outcome.result)
+          }
+          if ((due.length > 0 || pendingMatches > 0 || feedback.events.length > 0 || feedback.rejections.length > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
             const result = outcome.kind === "reviewed" ? outcome.result : preparedRun.artifacts.result
             outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result,
-              followUp: { due: due.map(({ id }) => id), rechecks },
+              followUp: { ...emptyFollowUp(), due: due.map(({ id }) => id), rechecks, feedback, verifiedCandidates },
               status: unknown.length || pendingMatches ? "partial" : result.status === "skipped" ? "complete" : result.status,
-              coverage: { ...result.coverage, notes: [...result.coverage.notes,
+              coverage: { ...result.coverage, notes: [...result.coverage.notes.filter((note) => !note.includes("model sessions were skipped")),
                 ...(unknown.length === 0 ? [] : [`Old findings have inconclusive rechecks: ${unknown.map(({ findingId }) => findingId).join(", ")}.`]),
-                ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates require matching against retained findings. Matching begins in checkpoint 4.`]),
+                ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates have unresolved root-cause matches.`]),
               ].slice(0, 128) } } })
+          }
+          if (outcome.kind === "reviewed" && backup.stateInput) {
+            const proposal = buildStateProposal({ identity: captured!.identity, execution: deps.execution,
+              inputReceipt: backup.stateInput.receipt, prior: backup.stateInput.prior, feedbackDigest: backup.stateInput.feedbackDigest,
+              reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result })
+            outcome.result.followUp.findings = proposal.draft.findings
           }
           terminalOutcome = outcome
           if (outcome.kind === "reviewed") return outcome.result

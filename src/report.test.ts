@@ -30,7 +30,7 @@ test("renders a complete zero-finding review with explicit snapshot and coverage
   const artifacts = createRunArtifacts(common)
   expect(artifacts.result.status).toBe("complete")
   expect(artifacts.markdown).toContain(`base \`${sha}\``)
-  expect(artifacts.markdown).toContain("No verified findings.")
+  expect(artifacts.markdown).toContain("No new verified findings.")
   expect(artifacts.markdown).toContain("Included paths: 1.")
 })
 
@@ -45,7 +45,7 @@ test("marks omitted material partial and model errors failed without publishing 
   expect(renderMarkdown(failed.result)).toContain("model unavailable")
 })
 
-test("local assembly names rejected candidates as unverified and the PR reducer accepts them", () => {
+test("local assembly treats rejected candidates as conclusive verification", () => {
   const candidate: Candidate = candidateSchema.parse({
     id: "C-1",
     changeLocation: { side: "head", path: "src/A.java", startLine: 1, endLine: 1, excerpt: "class A {}" },
@@ -75,8 +75,8 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
       }),
     },
   })
-  expect(artifacts.result.status).toBe("partial")
-  expect(artifacts.result.coverage.unverifiedCandidateIds).toEqual([candidate.id])
+  expect(artifacts.result.status).toBe("complete")
+  expect(artifacts.result.coverage.unverifiedCandidateIds).toEqual([])
   const result = prReviewResultSchema.parse(artifacts.result)
   const execution = localExecutionSchema.parse({
     kind: "local", reviewRunId: runId, trigger: { kind: "local" },
@@ -90,5 +90,5 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
   })
   expect(reduced.kind).toBe("reduced")
   if (reduced.kind !== "reduced") throw new Error("the valid rejected-candidate result was rejected")
-  expect(reduced.review).toMatchObject({ kind: "reviewed", status: "partial" })
+  expect(reduced.review).toMatchObject({ kind: "reviewed", status: "complete" })
 })

@@ -483,3 +483,40 @@ setInterval(() => {}, 1_000)
     await rm(root, { recursive: true, force: true })
   }
 }, 15_000)
+
+test("the installed SDK corrects a foreign root-cause match in the same verification session", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-match-correction-"))
+  const material = join(root, "material")
+  await mkdir(join(material, "head"), { recursive: true })
+  await writeFile(join(material, "head/Service.java"), "return null;\n")
+  const location = { side: "head", path: "Service.java", startLine: 1, endLine: 1, excerpt: "return null;" }
+  const candidate = { id: "C-1", changeLocation: location, citations: [location], rootCause: "nullable collection", trigger: "iterate empty input", consequence: "crash" }
+  const existing = `G${"a".repeat(64)}-1`
+  let verifyRequests = 0
+  let discovered = false
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (request.method !== "POST") return new Response(null, { status: 404 })
+    const text = await request.text()
+    if (!text.includes("Independent matching phase")) {
+      if (discovered) return modelResponse("Done")
+      discovered = true
+      return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [candidate] }))
+    }
+    verifyRequests++
+    if (verifyRequests > 2) return modelResponse("Done")
+    return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "keep", reason: "same cause", evidence: [location],
+      match: { kind: "existing", findingId: verifyRequests === 1 ? `G${"b".repeat(64)}-1` : existing, reason: "same root after move" } }] }))
+  } })
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, timeoutMs: 60_000,
+      apiKey: "local-match-key", model: { providerID: "scripted", modelID: "match", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      phaseValidation: { changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
+      prompts: [{ name: "discover", text: "Find defects." }, { name: "verify", text: "Independent matching phase. Verify the candidate and match the retained root." }],
+    })
+    expect(result.status).toBe("complete")
+    const verification = result.sessions.find(({ name }) => name === "verify")
+    expect(verification?.outputSubmissions?.records.map(({ status }) => status)).toEqual(["rejected", "accepted"])
+    if (verification?.status !== "complete") throw new Error("matching did not complete")
+    expect(JSON.parse(verification.text).verifications[0].match.findingId).toBe(existing)
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 20_000)

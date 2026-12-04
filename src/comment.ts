@@ -4,6 +4,7 @@ export { canonicalJson, compareExecutions, runUrl } from "./canonical-json"
 import type { CodeReference } from "./contracts"
 import { digestSchema, gitShaSchema, type Sha256 } from "./identity"
 import type { PullRequestIdentity } from "./pr-contracts"
+import { findingSummary } from "./finding-report"
 
 export const PRODUCT_MARKER = "ai-code-review:v1"
 export const PRODUCT_BOT_POLICY = Object.freeze({ id: "41898282", login: "github-actions[bot]", type: "Bot" })
@@ -75,7 +76,7 @@ function visibleBody(state: CommentState): string {
     lines.push("Review failed. This run has no usable report.", `Failure: ${sanitizeCommentText(published.failure.message)}`)
   } else if (published.status === "skipped") lines.push(`Review skipped. Reason: ${sanitizeCommentText(published.skipReason)}.`)
   else if (published.status === "partial") lines.push(state.lastReport?.issues.length === 0 ? "Partial review. No verified findings in the completed work." : "Partial review. Verified findings in the completed work follow.")
-  else lines.push(state.lastReport?.issues.length === 0 ? "Complete review. No verified findings." : "Complete review. Verified findings follow.")
+  else lines.push(state.lastReport?.issues.length === 0 ? "Complete review. No new verified findings." : "Complete review. Verified findings follow.")
   const freshness = published.freshness
   if (freshness.kind === "stale") lines.push("", `**Stale review. ${freshness.reason}.**`, `Observed base: ${freshness.observedBase}. Observed head: ${freshness.observedHead}.`)
   if (freshness.kind === "unconfirmed") lines.push("", "**Freshness unconfirmed. The post-write PR check was unavailable.**")
@@ -100,8 +101,12 @@ function visibleBody(state: CommentState): string {
     if (report.summarized) lines.push("", `Summarized. [Full report and evidence in run artifacts](${runUrl(state.identity, report.execution)}).`)
   }
   if (state.findings.length > 0) {
-    lines.push("", `Active findings: ${state.findings.filter(({ tracking }) => tracking.state === "open").length}. Closed findings: ${state.findings.filter(({ tracking }) => tracking.state === "closed").length}.`)
-    for (const finding of state.findings) lines.push(`- ${finding.id}: tracking ${finding.tracking.state}; code ${finding.code.kind}${finding.code.kind === "unknown" ? ` (${finding.code.notRun ? "not-run" : "model uncertainty"}: ${sanitizeCommentText(finding.code.reason)})` : ""}.`)
+    lines.push("", ...findingSummary(state.findings, sanitizeCommentText))
+  }
+  const followUp = state.lastReport?.followUp
+  if (followUp) {
+    lines.push("", `Due IDs: ${followUp.due.join(", ") || "none"}.`, `Conclusive IDs: ${followUp.conclusive.join(", ") || "none"}.`, `Unknown IDs: ${followUp.unknown.join(", ") || "none"}.`)
+    for (const rejected of followUp.rejections) lines.push(`Rejected feedback ${rejected.commentId}: ${sanitizeCommentText(rejected.reason)}.`)
   }
   if (state.lastReport !== null) {
     const scope = state.lastReport.scope

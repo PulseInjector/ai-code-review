@@ -143,6 +143,30 @@ The publisher validates the package, selects the lowest-ID owned bot comment, an
 
 The command prints one JSON summary with the publication result, comment ID, evidence directory, and exit code. `publish-result.json` records the checks, intended body digests, write intents, and failures. Actions runs place it in `publish-evidence` under the attempt's runner temporary directory. Missing artifacts, rejected packages, failed reviews, and failed publication exit `1`. Stale results and already published results exit `0`. Failure and skip notes retain the last usable report in a separate section.
 
+Ordinary PR comments can contain one feedback command. Use the full finding ID and
+one reason of 1 to 240 Unicode code points on the same line:
+
+```text
+/ai-review <FINDING_ID> false-positive <reason>
+/ai-review <FINDING_ID> expected <reason>
+/ai-review <FINDING_ID> accept-risk <reason>
+/ai-review <FINDING_ID> defer <reason>
+/ai-review <FINDING_ID> reopen <reason>
+/ai-review <FINDING_ID> duplicate-of <TARGET_ID> <reason>
+```
+
+The next push or manual review processes feedback. A reply does not trigger a
+review. The actor must have effective write or admin permission, verified against
+the returned GitHub user ID. A failed comment or permission read stops analysis
+and preserves the prior comment. Known malformed or unauthorized commands are
+reported without blocking unrelated work.
+
+Human closure leaves the code assessment unchanged. Deferred findings remain due.
+Closed findings leave routine rechecks. Discovery still matches new candidates
+against all retained records. A code-fixed recurrence requires independent
+verification before the original ID reopens. Reports include active and closed
+counts, due and conclusive IDs, rejected feedback, and evidence snapshot SHAs.
+
 The deployed form of these commands is in [GitHub Action and reusable workflow](#github-action-and-reusable-workflow).
 
 ## GitHub Action and reusable workflow

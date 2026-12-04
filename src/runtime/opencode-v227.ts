@@ -494,7 +494,8 @@ export async function runRuntime(
     }
     await runOld(input.phaseDeadlines.analysisStopEpochMs)
     unstarted ||= oldIndex < oldBatches.length
-    const failed = sessions.find((session) => session.status !== "complete")
+    const failures = sessions.filter((session): session is Exclude<PhaseResult, { status: "complete" }> => session.status !== "complete")
+    const failed = failures.find(({ code }) => !recoverableFailureCodes.has(code)) ?? failures[0]
     if (failed) outcome = { status: failed.status, error: failed.error, code: failed.code, sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
     else if (unstarted || input.prompts.some((prompt) => !sessions.some((session) => session.name === prompt.name))) {
       // The loop stopped before a phase could start. A time-based stop is the stage timeout of

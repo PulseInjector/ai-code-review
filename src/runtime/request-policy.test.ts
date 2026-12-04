@@ -27,6 +27,20 @@ const retryEvent = (error: { type: string; status?: number; retryAfterMs?: numbe
   ({ sessionID: sessionId, attempt, error, decision: { retry: false } as { retry: false } | { retry: true; delay: number } })
 
 describe("request admission", () => {
+  test("a late request cannot borrow the next session's stage deadline", async () => {
+    let now = 0
+    const phase = discoveryPhase(30_000)
+    const { hooks, ledger } = await policyHarness({ phase, now: () => now })
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    hooks["http.request"]!(requestEvent("primary", "old") as never)
+    now = 31_000
+    phase.deadlineEpochMs = 90_000
+    hooks["model.request"]!(requestEvent("primary", "new") as never)
+    hooks["http.request"]!(requestEvent("primary", "new") as never)
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "old") as never)).toThrow("phase deadline")
+    expect(ledger.records.map(({ sessionId }) => sessionId)).toEqual(["old", "new"])
+  })
   test("the 60-second request deadline survives retries and the post-backoff admission check", async () => {
     let now = 0
     const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(600_000), now: () => now })

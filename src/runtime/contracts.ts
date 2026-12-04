@@ -87,6 +87,8 @@ export const promptSchema = z.strictObject({ name: z.string().regex(/^[a-z][a-z0
 export const phaseValidationSchema = z.strictObject({
   changedHeadPaths: z.array(z.string().min(1)),
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
+  retainedFindingIds: z.array(z.string()).optional(),
+  matchInputComplete: z.boolean().optional(),
 })
 export const workerInputSchema = z.strictObject({
   model: modelSchema,

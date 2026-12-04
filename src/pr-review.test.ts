@@ -1,3 +1,4 @@
+import { findingIdSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
 import { parseStateBlock } from "./comment"
@@ -1465,3 +1466,150 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
   const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
   if (destination) await writeFile(join(destination, "checkpoint-3-pr-rechecks.json"), JSON.stringify({ observations, states: [first.state, same.state, incomplete.state, fixed.state] }, null, 2))
 })
+
+test("the production PR lifecycle applies authorized feedback before due work and preserves root-cause identity", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "segment-3-feedback-"))
+  const fixtureRepo = join(directory, "repo")
+  const fixtureOrigin = join(directory, "origin.git")
+  await mkdir(fixtureRepo)
+  const git = (...args: string[]) => {
+    const child = Bun.spawnSync(["git", "-C", fixtureRepo, ...args], { stdout: "pipe", stderr: "pipe" })
+    if (child.exitCode !== 0) throw new Error(new TextDecoder().decode(child.stderr))
+    return new TextDecoder().decode(child.stdout).trim()
+  }
+  git("init", "--quiet", "--initial-branch=main")
+  git("config", "user.name", "Feedback Test"); git("config", "user.email", "feedback@example.invalid")
+  const commit = (message: string) => { git("add", "-A"); git("commit", "--quiet", "-m", message); return git("rev-parse", "HEAD") }
+  await writeFile(join(fixtureRepo, "Service.java"), "Object a = List.of();\nObject b = List.of();\n")
+  const base = commit("base")
+  await writeFile(join(fixtureRepo, "Service.java"), "Object a = null;\nObject b = List.of();\n")
+  const h1 = commit("root A")
+  git("mv", "Service.java", "Moved.java")
+  const h2 = commit("move A")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = null;\n")
+  const h3 = commit("root B")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = List.of();\n")
+  const h4 = commit("fix B")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = null;\n")
+  const h5 = commit("B recurs")
+  const clone = Bun.spawnSync(["git", "clone", "--bare", "--quiet", fixtureRepo, fixtureOrigin], { stdout: "pipe", stderr: "pipe" })
+  expect(clone.exitCode).toBe(0)
+  let currentExecution = scopeExecution("3001")
+  let head = h1
+  let caseNo = 1
+  let comments: ProductComment[] = []
+  const replies: unknown[] = []
+  const evidence: unknown[] = []
+  let permissionAvailable = true
+  let workerCalls = 0
+  let idA = ""
+  let idB = ""
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(base, head))
+    if (url === COMMENTS_URL) return jsonResponse([...comments.map((item) => ({ id: Number(item.id), body: item.body,
+      created_at: item.createdAt, updated_at: item.updatedAt, user: botUser })), ...replies])
+    if (url === `${REPO_URL}/collaborators/author/permission`) {
+      if (!permissionAvailable) return statusResponse(403)
+      return jsonResponse({ permission: "maintain", user: { id: 7, login: "author" } })
+    }
+    throw new Error(`unexpected lifecycle read ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "scripted-token" }, { fetch: api, gitRemoteUrl: () => fixtureOrigin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-${currentExecution.attempt}`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "701"), authorId: String(botUser.id), authorLogin: botUser.login,
+        body: input.body, createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const reply = (id: string, command: string) => replies.push({ id: 800 + caseNo, body: `/ai-review ${id} ${command} reviewed by author`,
+    created_at: `2026-12-04T00:00:0${caseNo}Z`, updated_at: `2026-12-04T00:00:0${caseNo}Z`, user: { id: 7, login: "author", type: "User" } })
+  const runCase = async (denyAtPublish = false) => {
+    const out = join(directory, `R${caseNo}`)
+    const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
+        workerCalls++
+        const path = caseNo <= 2 ? "Service.java" : "Moved.java"
+        const sessions: RuntimeResult["sessions"] = []
+        if (options.recheck) sessions.push({ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+          text: JSON.stringify({ results: options.recheck.due.map((finding) => {
+            const b = finding.id === idB
+            const fixed = b && caseNo === 5
+            return { findingId: finding.id, trackingRevision: finding.trackingRevision, snapshot: options.recheck!.snapshot,
+              verdict: fixed ? "addressed" : "persists", reason: "current evidence", evidence: [{ side: "head", path, startLine: b ? 2 : 1,
+                endLine: b ? 2 : 1, excerpt: b ? fixed ? "Object b = List.of();" : "Object b = null;" : "Object a = null;" }] }
+          }) }) })
+        if (options.prompts.length) {
+          const roots = caseNo === 1 ? ["A"] : caseNo === 3 ? ["A"] : caseNo === 4 ? ["A", "B"] : caseNo === 7 ? ["B"] : []
+          const candidates: Candidate[] = roots.map((name) => ({ id: `C-${name}`, rootCause: `root ${name}`, trigger: "iteration", consequence: "null crash",
+            changeLocation: { side: "head", path, startLine: name === "A" ? 1 : 2, endLine: name === "A" ? 1 : 2, excerpt: `Object ${name.toLowerCase()} = null;` },
+            citations: [{ side: "head", path, startLine: name === "A" ? 1 : 2, endLine: name === "A" ? 1 : 2, excerpt: `Object ${name.toLowerCase()} = null;` }] }))
+          const verifications: Verification[] = candidates.map((candidate) => ({ candidateId: candidate.id, decision: "keep", reason: "independently verified", evidence: [candidate.changeLocation],
+            match: caseNo === 1 || candidate.id === "C-B" && caseNo === 4 ? { kind: "new", reason: "distinct cause" }
+              : { kind: "existing", findingId: findingIdSchema.parse(candidate.id === "C-A" ? idA : idB), reason: "same cause" } }))
+          sessions.push(...completed(candidates, verifications).sessions)
+        }
+        return { ...completed([], []), sessions }
+      },
+    })
+    if (outcome.outcome.kind !== "reviewed") throw new Error(JSON.stringify(outcome))
+    expect(outcome.outcome.kind).toBe("reviewed")
+    expect(outcome.outcome.result.status).toBe("complete")
+    const priorBody = comments[0]?.body
+    if (denyAtPublish) permissionAvailable = false
+    const published = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
+      github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
+    })
+    if (denyAtPublish) {
+      expect(published.exitCode).toBe(1)
+      expect(comments[0]?.body).toBe(priorBody)
+      return parseStateBlock(comments[0]!.body)
+    }
+    expect(published.exitCode).toBe(0)
+    const state = parseStateBlock(comments[0]!.body)
+    expect(state.lastCompleteSnapshot?.snapshot.headSha).toBe(head)
+    expect(state.findings).toEqual(outcome.outcome.result.followUp.findings)
+    const markdown = await readFile(join(out, "replay/report.md"), "utf8")
+    for (const finding of state.findings) { expect(markdown).toContain(finding.id); expect(comments[0]!.body).toContain(finding.id) }
+    evidence.push({ caseNo, outcome: outcome.outcome, state, comment: comments[0], markdown })
+    return state
+  }
+  try {
+    const first = await runCase(); idA = first.findings[0]!.id
+    caseNo = 2; currentExecution = scopeExecution("3002"); reply(idA, "defer")
+    const deferred = await runCase(); expect(deferred.findings[0]?.tracking).toMatchObject({ state: "open", deferredBy: { commentId: "802" } })
+    caseNo = 3; currentExecution = scopeExecution("3003"); head = h2
+    const moved = await runCase(); expect(moved.findings[0]).toMatchObject({ id: idA, path: "Moved.java" })
+    caseNo = 4; currentExecution = scopeExecution("3004"); head = h3; reply(idA, "accept-risk")
+    const accepted = await runCase(); idB = accepted.findings.find(({ id }) => id !== idA)!.id
+    expect(accepted.findings.find(({ id }) => id === idA)?.tracking).toMatchObject({ state: "closed", reason: "accepted-risk" })
+    caseNo = 5; currentExecution = scopeExecution("3005"); head = h4
+    const fixed = await runCase(); expect(fixed.findings.find(({ id }) => id === idB)?.tracking).toMatchObject({ state: "closed", reason: "code-fixed" })
+    caseNo = 6; currentExecution = scopeExecution("3006"); reply(idA, "reopen")
+    const reopened = await runCase(); expect(reopened.findings.find(({ id }) => id === idA)?.tracking.state).toBe("open")
+    caseNo = 7; currentExecution = scopeExecution("3007"); head = h5
+    const recurrence = await runCase(); expect(recurrence.findings.filter(({ tracking }) => tracking.state === "open")).toHaveLength(2)
+    expect(recurrence.findings.map(({ id }) => String(id))).toEqual([idA, idB])
+    caseNo = 8; currentExecution = scopeExecution("3008"); reply(idA, "accept-risk"); permissionAvailable = false
+    const previousCalls = workerCalls
+    const blocked = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out: join(directory, "unavailable") }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async () => { workerCalls++; return completed([], []) },
+    })
+    expect(blocked.outcome.kind).toBe("failed"); expect(workerCalls).toBe(previousCalls)
+    permissionAvailable = true
+    caseNo = 9; currentExecution = scopeExecution("3009")
+    await runCase(true)
+    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+    if (destination) await writeFile(join(destination, "checkpoint-4-local-lifecycle.json"), JSON.stringify(evidence, null, 2))
+  } finally { await rm(directory, { recursive: true, force: true }) }
+}, 30_000)

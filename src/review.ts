@@ -114,7 +114,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
     error = { stage: "preparation", message: "the prepare-init stage exceeded its deadline before model work could start" }
   } else {
     try {
-      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal), phaseDeadlines.prepareInitEpochMs)
+      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal, options.findings), phaseDeadlines.prepareInitEpochMs)
       if (prepared.kind === "timed-out") throw new BudgetExhaustedError("prompt preparation exceeded its deadline", "prepare-init")
       const prompts = prepared.value
       promptVersions = prompts.versions

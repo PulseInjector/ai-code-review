@@ -1,4 +1,4 @@
-import { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
+import { feedbackEventSchema, generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 export { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, codeAssessmentSchema, closureReasonSchema, trackingStateSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 import { createHash } from "node:crypto"
 import { z } from "zod"
@@ -85,6 +85,8 @@ export const reportSummarySchema = z.strictObject({
     z.strictObject({ kind: z.literal("unknown") }),
   ]),
   durationMs: z.int().nonnegative(), summarized: z.boolean(),
+  followUp: z.strictObject({ due: z.array(findingIdSchema), conclusive: z.array(findingIdSchema), unknown: z.array(findingIdSchema),
+    rejections: z.array(z.strictObject({ commentId: commentIdSchema, reason: z.string().max(500) })) }).optional(),
 })
 export const freshnessSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("current") }),
@@ -368,7 +370,7 @@ export function reduceFindingFeedback(input: {
   switch (event.command) {
     case "defer":
       if (tracking.state !== "open") return finding
-      tracking = { state: "open", deferredBy: cursor }
+      tracking = { state: "open", deferredBy: cursor, deferredSource: { ...manualSource(event, "defer"), command: "defer" } }
       break
     case "reopen":
       if (tracking.state === "open" && tracking.deferredBy === null) return { ...finding, feedbackCursor: cursor }
@@ -396,21 +398,7 @@ export function reduceFindingFeedback(input: {
   return findingSchema.parse({ ...finding, trackingRevision: finding.trackingRevision + 1, feedbackCursor: cursor, tracking })
 }
 
-export const feedbackEventSchema = z.discriminatedUnion("command", [
-  z.strictObject({ command: z.enum(["false-positive", "expected", "accept-risk", "defer", "reopen"]), findingId: findingIdSchema,
-    generation: generationIdSchema, commentId: commentIdSchema, updatedAt: instantSchema, bodyDigest: digestSchema,
-    actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
-    permission: z.enum(["write", "admin"]), permissionUserId: z.string().regex(/^[1-9][0-9]{0,19}$/),
-    appliedAt: instantSchema, reason: z.string().trim().min(1).max(240) }),
-  z.strictObject({ command: z.literal("duplicate-of"), findingId: findingIdSchema, generation: generationIdSchema,
-    targetId: findingIdSchema, commentId: commentIdSchema, updatedAt: instantSchema, bodyDigest: digestSchema,
-    actorId: z.string().regex(/^[1-9][0-9]{0,19}$/), actorLogin: z.string().min(1).max(100),
-    permission: z.enum(["write", "admin"]), permissionUserId: z.string().regex(/^[1-9][0-9]{0,19}$/),
-    appliedAt: instantSchema, reason: z.string().trim().min(1).max(240) }),
-]).superRefine((event, ctx) => {
-  if (event.actorId !== event.permissionUserId) ctx.addIssue({ code: "custom", message: "feedback permission must be bound to its actor ID" })
-})
-
+export { feedbackEventSchema } from "./finding"
 function manualSource(event: Extract<z.infer<typeof feedbackEventSchema>, { command: "false-positive" | "expected" | "accept-risk" | "defer" | "reopen" }>, command: string) {
   return { kind: "manual" as const, commentId: event.commentId, updatedAt: event.updatedAt, bodyDigest: event.bodyDigest,
     actorId: event.actorId, actorLogin: event.actorLogin, permission: event.permission, appliedAt: event.appliedAt, command, reason: event.reason }
@@ -422,7 +410,7 @@ function duplicateSource(event: Extract<z.infer<typeof feedbackEventSchema>, { c
     permission: event.permission, appliedAt: event.appliedAt, reason: event.reason }
 }
 
-export function applyFeedback(input: { state: CommentState; events: readonly z.infer<typeof feedbackEventSchema>[] }): CommentState {
+export function applyFeedback<T extends StateCore>(input: { state: T; events: readonly z.infer<typeof feedbackEventSchema>[] }): T {
   const events = [...input.events].sort((left, right) => compareInstants(left.updatedAt, right.updatedAt) ||
     (BigInt(left.commentId) < BigInt(right.commentId) ? -1 : BigInt(left.commentId) > BigInt(right.commentId) ? 1 : 0) ||
     left.bodyDigest.localeCompare(right.bodyDigest))
@@ -439,7 +427,8 @@ export function applyFeedback(input: { state: CommentState; events: readonly z.i
     const next = reduceFindingFeedback({ finding: findings[index]!, event: feedbackEventSchema.parse(event) })
     findings = findings.map((finding, current) => current === index ? next : finding)
   }
-  return commentStateSchema.parse({ ...input.state, findings })
+  stateCoreSchema.parse(coreOf({ ...input.state, findings }))
+  return { ...input.state, findings }
 }
 
 export function proposalDigest(proposal: StateProposal): Sha256 {
@@ -477,6 +466,36 @@ export function initializeState(input: { identity: PullRequestIdentity; receipt:
     nextFindingNumber: 1, findings: [], lastCompleteSnapshot: null })
 }
 
+export function matchVerifiedFindings(input: { state: StateCore; issues: readonly PublishedIssue[]; snapshot: z.infer<typeof snapshotSchema> }) {
+  let findings = [...input.state.findings]
+  const newIssues: PublishedIssue[] = []
+  const pendingMatches: string[] = []
+  const seen = new Set<string>()
+  for (const issue of input.issues) {
+    const match = issue.verification.match
+    if (input.state.findings.length > 0 && (!match || match.kind === "unknown")) {
+      pendingMatches.push(issue.candidate.id)
+      continue
+    }
+    if (match?.kind === "existing") {
+      const primary = primaryFinding({ ...input.state, findings }, match.findingId)
+      if (primary.tracking.state === "closed") {
+        if (primary.tracking.reason === "code-fixed") {
+          if (primary.lastRecheckedAt !== null && primary.code.kind === "addressed" && canonicalJson(primary.code.evidence.snapshot) === canonicalJson(input.snapshot)) {
+            pendingMatches.push(issue.candidate.id)
+          } else findings = findings.map((finding) => finding.id === primary.id ? reopenVerifiedRecurrence({ finding, issue, snapshot: input.snapshot }) : finding)
+        }
+      } else findings = findings.map((finding) => finding.id === primary.id ? { ...primary, path: issue.candidate.changeLocation.path } : finding)
+      continue
+    }
+    const key = JSON.stringify([issue.candidate.changeLocation.path, issue.candidate.changeLocation.startLine, issue.candidate.rootCause.trim().toLowerCase()])
+    if (!seen.has(key)) { newIssues.push(issue); seen.add(key) }
+  }
+  newIssues.sort((left, right) => Buffer.compare(Buffer.from(left.candidate.changeLocation.path), Buffer.from(right.candidate.changeLocation.path)) ||
+    left.candidate.changeLocation.startLine - right.candidate.changeLocation.startLine || hashJson(left.candidate).localeCompare(hashJson(right.candidate)))
+  return { findings, newIssues: newIssues.slice(0, 5), unpublished: newIssues.slice(5).map(({ candidate }) => candidate.id), pendingMatches }
+}
+
 export function buildStateProposal(input: {
   identity: PullRequestIdentity
   execution: Execution
@@ -486,25 +505,31 @@ export function buildStateProposal(input: {
   reviewFingerprint: Sha256
   result: UsableReviewResult
 }): StateProposal {
-  const initial = input.prior ?? initializeState({ identity: input.identity, receipt: input.inputReceipt, execution: input.execution })
+  const prior = input.prior ?? initializeState({ identity: input.identity, receipt: input.inputReceipt, execution: input.execution })
+  const initial = applyFeedback({ state: prior, events: input.result.followUp.feedback.events })
   const dueFindingIds = initial.findings.filter(({ tracking }) => tracking.state === "open").map(({ id }) => id)
-  // Matching and rechecks have later checkpoints. Retain all identities and expose every gap.
-  const pendingMatches = initial.findings.length === 0 ? [] : input.result.issues.map(({ candidate }) => candidate.id)
-  const allocation = allocateFindingIds({ generation: initial.generation, nextFindingNumber: initial.nextFindingNumber,
-    findings: initial.findings.length === 0 ? input.result.issues : [] })
   const rechecks = completeRechecks(initial.findings.filter(({ tracking }) => tracking.state === "open"), input.result.followUp.rechecks, input.result.snapshot)
-  const findings = initial.findings.map((finding): Finding => {
+  let findings = initial.findings.map((finding): Finding => {
     const result = rechecks.find(({ findingId }) => findingId === finding.id)
     return result ? applyRecheck({ finding, result, closedAt: input.execution.startedAt }) : finding
   })
+  const matched = matchVerifiedFindings({ state: { ...initial, findings }, issues: input.result.followUp.verifiedCandidates.length ? input.result.followUp.verifiedCandidates : input.result.issues, snapshot: input.result.snapshot })
+  if (input.result.followUp.verifiedCandidates.length > 0) {
+    if (canonicalJson(input.result.issues) !== canonicalJson(matched.newIssues)) throw new Error("publication selection differs from independently verified matches")
+    if (canonicalJson(input.result.coverage.unpublishedCandidateIds) !== canonicalJson(matched.unpublished)) throw new Error("unpublished candidates differ from the deterministic selection")
+  }
+  const { pendingMatches } = matched
+  findings = matched.findings
+  const allocation = allocateFindingIds({ generation: initial.generation, nextFindingNumber: initial.nextFindingNumber, findings: matched.newIssues })
   findings.push(...allocation.allocated.map(({ id, issue }) => createFinding({ id, generation: initial.generation, issue, snapshot: input.result.snapshot })))
   const draft = stateCoreSchema.parse({ ...initial, findings, nextFindingNumber: allocation.nextFindingNumber })
+  if (input.result.followUp.findings.length && canonicalJson(input.result.followUp.findings) !== canonicalJson(draft.findings)) throw new Error("reported finding state differs from the reducer")
   const fields = { identity: input.identity, inputReceipt: input.inputReceipt, prior: input.prior,
     draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: input.result.snapshot,
     scope: input.result.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
   const complete = input.result.status === "complete" && input.result.coverage.omittedPaths.length === 0 &&
     input.result.coverage.unverifiedCandidateIds.length === 0 && input.result.coverage.unpublishedCandidateIds.length === 0 &&
-    input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0
+    input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0 && matched.unpublished.length === 0
   return stateProposalSchema.parse(complete
     ? { ...fields, kind: "promotable", candidateCheckpoint: { snapshot: input.result.snapshot, reviewFingerprint: input.reviewFingerprint } }
     : { ...fields, kind: "blocked" })

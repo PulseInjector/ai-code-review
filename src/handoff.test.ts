@@ -222,7 +222,7 @@ test("a maximum multibyte result plus its proposal can exceed the bounded packag
       changeLocation: maxReference,
       trigger: "と".repeat(2_000),
       consequence: "こ".repeat(2_000),
-      rootCause: "る".repeat(2_000),
+      rootCause: `${index}${"る".repeat(1_999)}`,
       citations: Array.from({ length: 12 }, () => maxReference),
     }
     return { candidate, verification: { candidateId: id, decision: "keep", reason: "け".repeat(2_000), evidence: Array.from({ length: 12 }, () => maxReference) } }

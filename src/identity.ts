@@ -21,3 +21,6 @@ export type Instant = z.infer<typeof instantSchema>
 export type RepositoryName = z.infer<typeof repositoryNameSchema>
 
 export const canonicalPrInputSchema = z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number).pipe(prNumberSchema)
+
+export const generationIdSchema = z.string().regex(/^G[0-9a-f]{64}$/).brand<"GenerationId">()
+export const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()

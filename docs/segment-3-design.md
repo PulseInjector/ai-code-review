@@ -226,6 +226,15 @@ numeric finding number. Freeze this order before model work. Use one independent
 verification session per batch of at most four findings or candidates. Every due ID
 appears exactly once in final recheck coverage.
 
+The worker carries retained finding records in the independent verification prompt.
+A kept candidate includes a `new`, `existing`, or `unknown` root-cause match.
+Host code applies the match only after verification. The result's `followUp` record
+contains accepted feedback, rechecks, all verified candidates, and the resulting
+finding state. Publication recomputes this state from the captured prior state and
+validates its current-head citations and feedback permissions before writing.
+The verification prompt digest includes the recheck template, so a recheck prompt
+change invalidates the same review fingerprint.
+
 The validator accepts only a requested ID, its exact tracking revision, and the frozen
 snapshot. Reject duplicate, foreign, or unrequested IDs. Return validation errors
 through the current result tool so the same session can correct them within its
@@ -464,14 +473,14 @@ not create a second notice comment. Bound encoded input before decoding.
 | --- | --- | --- |
 | `state.ts` | Transitions, IDs, generation, duplicate graph, coverage, scope decision, proposal reduction, checkpoint eligibility. It performs no Git or network I/O. | 1 through 5 |
 | `finding.ts` and `rechecks.ts` | Shared finding and recheck schemas, due ordering, batch grouping, and current-head result validation. | 3 and 4 |
-| `feedback.ts` | Fixed command grammar and authorized feedback events. | 4 |
+| `feedback.ts` | Fixed command grammar, complete feedback observations, and authorized events. | 4 |
 | `github.ts` | Comment pagination and effective permission reads. | 4 |
 | `context.ts` | Frozen snapshot and full or checkpoint-based Git material. It validates Git observations before passing them to state logic. | 2 |
 | `review.ts` and `pr-review.ts` | Feedback, work selection, rechecks, discovery, candidate verification, scheduling, and proposal orchestration. | 1 through 5 |
 | `budget.ts` and `runtime/*` | Effective policy, request and worker deadlines, retries, accepted-prompt recovery, process termination, and cleanup. | 3 |
 | Result validators and runtime schemas | Current-snapshot citations, one result per request, revisions, material completeness, separate coverage. | 1, 3, 4 |
 | `handoff.ts` | Proposal, receipts, feedback digest, execution, fingerprint, coverage, and result digests bound to the active run. | 1, 4, 5 |
-| `comment.ts` | Parse, encode, size-check, and render state. It does not apply transitions. | 1, 4, 5 |
+| `comment.ts` and `finding-report.ts` | Parse, encode, size-check, and render state categories shared with Markdown reports. They do not apply transitions. | 1, 4, 5 |
 | `publish.ts` | All comment writes, preconditions, exact confirmation, freshness, recovery, and checkpoint promotion. | 1, 3, 5 |
 | `scripts/workflows.ts` and `.github/workflows/review.yml` | Review job timeout of 15 minutes and publish job timeout of 4 minutes. Keep existing permission and secret placement. | 3, 5 |
 

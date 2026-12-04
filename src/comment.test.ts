@@ -54,7 +54,7 @@ const zeroVisible = (status: "complete" | "partial") => `${markerLine(identity)}
 
 Repository: owner&#47;repo. PR 17.
 
-${status === "partial" ? "Partial review. No verified findings in the completed work." : "Complete review. No verified findings."}
+${status === "partial" ? "Partial review. No verified findings in the completed work." : "Complete review. No new verified findings."}
 
 Covered base: ${snapshot.baseSha}. Covered head: ${snapshot.headSha}.
 

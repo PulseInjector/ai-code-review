@@ -13,6 +13,7 @@ import { admitHandoff, type AdmittedRun, type Admission, type ExpectedPublicatio
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha, type Sha256 } from "./identity"
 import { actionsExecutionSchema, identitySchema, recoverableFailureCodes, type ActionsExecution, type Failure } from "./pr-contracts"
 import type { ProgressSink } from "./progress"
+import { parseFeedback } from "./feedback"
 
 export type Freshness = Extract<CommentFreshness, { kind: "current" | "stale" }>
 export type PublishDecision =
@@ -65,6 +66,8 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
     completedAt: run.completedAt, issues, coverage: { included: result.coverage.includedPaths.length, omitted: result.coverage.omittedPaths.length,
       unverified: result.coverage.unverifiedCandidateIds.length, unpublished: result.coverage.unpublishedCandidateIds.length },
     usage: result.usage.kind === "known" ? result.usage : { kind: "unknown" }, durationMs: result.durationMs, summarized: issues.some((issue) => issue.summarized),
+    followUp: { due: result.followUp.due, conclusive: result.followUp.rechecks.filter(({ code }) => code.kind !== "unknown").map(({ findingId }) => findingId),
+      unknown: result.followUp.rechecks.filter(({ code }) => code.kind === "unknown").map(({ findingId }) => findingId), rejections: result.followUp.feedback.rejections },
   }
 }
 
@@ -92,6 +95,9 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
   if (previous.kind === "invalid") return { kind: "reject", failure: failure("comment-state-invalid", "the canonical bot comment has invalid state") }
   if (previous.kind === "valid" && (!commentStateSchema.safeParse(previous.state).success || !sameIdentity(previous.state.identity, expected.identity))) return { kind: "reject", failure: failure("comment-state-invalid", "the canonical bot state differs from the expected identity") }
   const run = admitted.kind === "valid" ? admitted.run : null
+  if (run?.outcome.kind === "failed" && run.outcome.failure.code === "feedback-unavailable") {
+    return { kind: "reject", failure: run.outcome.failure }
+  }
   const digest = run?.artifactDigest ?? null
   if (previous.kind === "valid") {
     const order = compareExecutions(expected.execution, previous.state.lastAttempt.execution)
@@ -250,6 +256,20 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
   const confirmedWrite = async (intent: WriteIntent, existingId: string | null): Promise<ProductComment | null> => {
     if (evidence.writeAttempts >= 3) throw new GitHubError("publication exhausted its three mutations", "comment-write-unknown")
     await active()
+    if (intent.kind !== "annotation" && run?.outcome.kind === "reviewed" && run.outcome.result.followUp.feedback.events.length) {
+      const comments = await read()
+      for (const event of run.outcome.result.followUp.feedback.events) {
+        const source = comments.comments?.find(({ id }) => id === event.commentId)
+        if (!source || source.updatedAt !== event.updatedAt || hashText(source.body) !== event.bodyDigest || source.authorId !== event.actorId || source.authorLogin !== event.actorLogin || !github.readEffectivePermission) {
+          throw new GitHubError("accepted feedback changed before publication", "comment-state-invalid")
+        }
+        const command = parseFeedback(source.body)
+        const permission = await github.readEffectivePermission({ identity: expected.identity, login: source.authorLogin, budget, stage: "publish" })
+        if (!command || command.findingId !== event.findingId || command.command !== event.command || command.reason !== event.reason ||
+          command.command === "duplicate-of" && (event.command !== "duplicate-of" || command.targetId !== event.targetId) ||
+          permission.userId !== event.actorId || permission.permission !== event.permission) throw new GitHubError("feedback permission or command changed before publication", "comment-state-invalid")
+      }
+    }
     budget.assertRemaining("publish")
     evidence.intendedBody = intent.body
     evidence.intendedBodyDigest = sha256(intent.body)

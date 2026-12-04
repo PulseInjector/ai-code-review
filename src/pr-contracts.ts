@@ -56,7 +56,7 @@ export const failureCodeSchema = z.enum([
   "discovery-timeout", "verification-timeout", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
   "artifact-missing", "artifact-invalid", "identity-mismatch", "attempt-mismatch", "artifact-provenance",
   "comment-state-invalid", "comment-list-limit", "comment-write", "comment-write-unknown", "postcheck-unavailable",
-  "writer-context-required", "writer-attempt-inactive",
+  "writer-context-required", "writer-attempt-inactive", "feedback-unavailable",
 ])
 
 export const failureSchema = z.strictObject({
@@ -93,6 +93,13 @@ export const prReviewResultSchema = reviewResultObjectSchema
     message: "complete results cannot have uncovered work or stage errors",
   }).refine(terminalResultPublishesNoIssues, {
     message: "failed and skipped results cannot publish issues",
+  }).refine((result) => result.followUp.due.length === result.followUp.rechecks.length &&
+    result.followUp.rechecks.every((recheck) => result.followUp.due.includes(recheck.findingId) &&
+      recheck.snapshot.baseSha === result.snapshot.baseSha && recheck.snapshot.headSha === result.snapshot.headSha &&
+      recheck.snapshot.mergeBaseSha === result.snapshot.mergeBaseSha), {
+    message: "every due finding needs exactly one result at the frozen snapshot",
+  }).refine((result) => result.status !== "complete" || result.followUp.rechecks.every(({ code }) => code.kind !== "unknown"), {
+    message: "complete results require conclusive rechecks",
   })
 export type PrReviewResult = z.infer<typeof prReviewResultSchema>
 
@@ -166,7 +173,7 @@ type VerifiedAccounting = {
 }
 
 // The checkpoint owns the candidate accounting. The published pairs, the keeps beyond the
-// publication cap, and the candidates without an accepted keep are derived facts, not claims the
+// publication cap, and the candidates without a conclusive verification are derived facts, not claims the
 // assembled result is allowed to contradict.
 function verifiedCheckpointAccounting(checkpoint: VerifiedCheckpoint): VerifiedAccounting {
   const { published, unpublishedCandidateIds } = deriveKeepPublication(
@@ -174,7 +181,7 @@ function verifiedCheckpointAccounting(checkpoint: VerifiedCheckpoint): VerifiedA
     checkpoint.verification.verifications,
   )
   const keptIds = new Set(checkpoint.verification.verifications
-    .filter((verification) => verification.decision === "keep")
+    .filter((verification) => verification.decision !== "unknown")
     .map((verification) => verification.candidateId))
   const unverifiedCandidateIds = checkpoint.discovery.candidates
     .filter((candidate) => !keptIds.has(candidate.id))
@@ -198,7 +205,7 @@ function accountingViolation(result: UsableReviewResult, accounting: VerifiedAcc
     return "coverage must name exactly the accepted keeps beyond the publication cap as unpublished"
   }
   if (!sameIds(result.coverage.unverifiedCandidateIds, accounting.unverifiedCandidateIds)) {
-    return "coverage must name exactly the candidates without an accepted keep as unverified"
+    return "coverage must name exactly the candidates without a conclusive verification as unverified"
   }
   return null
 }

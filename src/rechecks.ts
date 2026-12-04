@@ -1,11 +1,12 @@
 import { z } from "zod"
-import { codeReferenceSchema, snapshotSchema, type Snapshot } from "./contracts"
-import { findingIdSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
-import { canonicalJson } from "./canonical-json"
+import { codeReferenceSchema, snapshotSchema, verifiedIssueSchema, type Snapshot } from "./contracts"
+import { findingIdSchema, findingSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
+import { canonicalJson, compareInstants } from "./canonical-json"
 import { validateReferences } from "./phase-validation"
 import type { PhaseValidation } from "./runtime/contracts"
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
+import { feedbackProcessingSchema, emptyFeedback } from "./feedback"
 
 export const recheckDecisionSchema = z.strictObject({
   findingId: findingIdSchema,
@@ -21,16 +22,19 @@ export const recheckOutputSchema = z.strictObject({ results: z.array(recheckDeci
 export const followUpSchema = z.strictObject({
   due: z.array(findingIdSchema),
   rechecks: z.array(validatedRecheckSchema),
+  feedback: feedbackProcessingSchema.default(emptyFeedback),
+  verifiedCandidates: z.array(verifiedIssueSchema).max(8).default([]),
+  findings: z.array(findingSchema).default([]),
 }).refine(({ due, rechecks }) => new Set(due).size === due.length && new Set(rechecks.map(({ findingId }) => findingId)).size === rechecks.length,
   "follow-up IDs must be unique")
-export const emptyFollowUp = () => ({ due: [], rechecks: [] })
+export const emptyFollowUp = () => ({ due: [], rechecks: [], feedback: emptyFeedback(), verifiedCandidates: [], findings: [] })
 
 export function planDueFindings(findings: readonly Finding[], touchedPaths: readonly string[]): Finding[] {
   const touched = new Set(touchedPaths)
   return findings.filter(({ tracking }) => tracking.state === "open").sort((left, right) =>
     Number(touched.has(right.path)) - Number(touched.has(left.path)) ||
     Number(left.code.kind === "addressed") - Number(right.code.kind === "addressed") ||
-    (left.lastRecheckedAt ?? "").localeCompare(right.lastRecheckedAt ?? "") ||
+    (left.lastRecheckedAt === null ? right.lastRecheckedAt === null ? 0 : -1 : right.lastRecheckedAt === null ? 1 : compareInstants(left.lastRecheckedAt, right.lastRecheckedAt)) ||
     Number(left.id.slice(left.id.lastIndexOf("-") + 1)) - Number(right.id.slice(right.id.lastIndexOf("-") + 1)))
 }
 

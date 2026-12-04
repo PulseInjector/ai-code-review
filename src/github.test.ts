@@ -331,8 +331,8 @@ test("retry delays honor Retry-After as a lower bound and stop when they cannot 
 
   const shortClock = manualClock()
   const shortBudget = budget(shortClock)
-  shortClock.advance(299_000)
-  // The publish stage runs to the total deadline, so this call is still admitted while almost no
+  shortClock.advance(289_000)
+  // The publish stage preserves the final evidence reserve, so this call is admitted while little
   // budget remains, and a delay that cannot fit reports the rate limit without a sleep.
   await expectGitHubError(
     reader({ fetchImpl: delayed, clock: shortClock }).readWorkflow({ repository: REPOSITORY, runId: "987654321", budget: shortBudget, stage: "publish" }),
@@ -501,7 +501,7 @@ test("product comments scan every page before absence and enforce the bot author
   expect(reported).toEqual(["7", "7", "7"])
 
   const wrongPull = listFetch({ [pageUrl(1)]: () => jsonResponse([botComment(7, marker(123456789, 18))]) })
-  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] })
+  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [], comments: [] })
 
   const firstPage = Array.from({ length: 100 }, (_, index) => humanComment(index + 1, "discussion"))
   const found = listFetch({
@@ -1189,4 +1189,12 @@ test("a pending mutation stops at its remaining publish budget and reports uncer
   expect(result.kind).toBe("unknown")
   expect(aborted).toBe(true)
   expect(calls).toBe(1)
+})
+
+test.each([['maintain', 'write'], ['triage', 'read'], ['admin', 'admin'], ['none', 'none']] as const)("effective permission maps %s to %s and retains the returned user ID", async (role, expected) => {
+  const api = reader({ fetchImpl: async (input) => {
+    expect(String(input)).toBe(`${REPO_URL}/collaborators/octocat/permission`)
+    return jsonResponse({ permission: role, user: { id: 71, login: "octocat" } })
+  } })
+  expect(await api.readEffectivePermission!({ identity, login: "octocat", budget: budget() })).toEqual({ userId: "71", permission: expected })
 })
