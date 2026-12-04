@@ -4,3 +4,4 @@ node_modules/
 .audit/
 .claude/*
 !.claude/skills/
+local/
