@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Review current PR
         id: review
-        uses: PulseInjector/ai-code-review@0e51192afba78e8af1bb7ff9d438baf8e56c2a6e
+        uses: PulseInjector/ai-code-review@80278fa9b083decb1033ce8df86c1d4e0fa6483c
         with:
           mode: review
           config: ${{ inputs.config }}
@@ -82,7 +82,7 @@ jobs:
           path: ${{ runner.temp }}/ai-code-review-download
       - name: Publish validated feedback
         if: ${{ !cancelled() }}
-        uses: PulseInjector/ai-code-review@0e51192afba78e8af1bb7ff9d438baf8e56c2a6e
+        uses: PulseInjector/ai-code-review@80278fa9b083decb1033ce8df86c1d4e0fa6483c
         with:
           mode: publish
           config: ${{ inputs.config }}
