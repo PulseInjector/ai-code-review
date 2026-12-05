@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
 import { relativePathSchema, splitLines } from "./contracts"
-import { parseStateBlock, PRODUCT_BOT_POLICY, scanProductComments, type CommentState } from "./comment"
+import { markerLine, parseStateBlock, PRODUCT_MARKER, PRODUCT_BOT_POLICY, scanProductComments, type CommentState } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
 import {
   attemptSchema, canonicalPrInputSchema, commentIdSchema, gitShaSchema, instantSchema, prNumberSchema,
@@ -738,6 +738,10 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         .map(({ id, updatedAt, body, authorId }) => ({ id, updatedAt, bodyDigest: hashJson(body), authorId }))
         .sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1))
       const scanned = scanProductComments(candidates, identity)
+      if (candidates.some((comment) => comment.authorId === PRODUCT_BOT_POLICY.id && comment.authorLogin === PRODUCT_BOT_POLICY.login && comment.authorType === PRODUCT_BOT_POLICY.type &&
+        (comment.body.includes(PRODUCT_MARKER) || comment.body.includes("ai-code-review-state:")) && comment.body.split("\n", 1)[0] !== markerLine(identity))) {
+        throw new GitHubError("the product comment has ambiguous markers or foreign identity", "comment-state-invalid")
+      }
       const comments = humanComments.map(({ id, updatedAt, body, authorId, authorLogin }) => ({ id, updatedAt, body, authorId, authorLogin }))
       if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       const { authorType: _, ...canonical } = scanned.canonical

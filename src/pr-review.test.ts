@@ -1,7 +1,7 @@
 import { findingIdSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
-import { parseStateBlock } from "./comment"
+import { canonicalJson, parseStateBlock } from "./comment"
 import { hashProductSources, readProductCommit } from "./product-identity"
 import { publishReview } from "./publish"
 import { GitHubError, type ProductComment, type GitHubPublisher } from "./github"
@@ -437,7 +437,7 @@ test("a missing captured object fails preparation as snapshot-fetch and invents 
   expect(outcome.handoffDirectory).toBe(join(out, "handoff"))
 })
 
-test("invalid or unavailable prior state stops analysis while preserving bounded backup bytes", async () => {
+test("damaged state rebuilds while unavailable or oversized input preserves bounded backups", async () => {
   const execution = await localExecution()
   const body = `${marker}\nPrevious report text.`
   const present = apiFetch({
@@ -453,7 +453,7 @@ test("invalid or unavailable prior state stops analysis while preserving bounded
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(presentOutcome.outcome.kind).toBe("failed")
+  expect(presentOutcome.outcome.kind).toBe("reviewed")
   const presentHandoff = await readHandoff(join(root, "backup-present"))
   expect(JSON.parse(JSON.stringify(presentHandoff.result.backup))).toEqual({
     kind: "captured",
@@ -1612,4 +1612,93 @@ test("the production PR lifecycle applies authorized feedback before due work an
     const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
     if (destination) await writeFile(join(destination, "checkpoint-4-local-lifecycle.json"), JSON.stringify(evidence, null, 2))
   } finally { await rm(directory, { recursive: true, force: true }) }
+}, 30_000)
+
+test("the public dispatcher initializes, rebuilds, rejects unsafe state and survives deletion and replay", async () => {
+  let currentExecution = scopeExecution("5001")
+  let comments: ProductComment[] = []
+  let workerCalls = 0
+  let writes = 0
+  let unavailable = false
+  let oldCommand = ""
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, commits.defectSha))
+    if (url === COMMENTS_URL) {
+      if (unavailable) return statusResponse(403)
+      return jsonResponse([...comments.map((item) => ({ id: Number(item.id), body: item.body, created_at: item.createdAt,
+        updated_at: item.updatedAt, user: botUser })), ...(oldCommand ? [{ id: 900, body: oldCommand, created_at: currentExecution.startedAt,
+        updated_at: currentExecution.startedAt, user: { id: 7, login: "author", type: "User" } }] : [])])
+    }
+    throw new Error(`unexpected recovery request ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "test" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-1`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      writes++
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? String(700 + writes)),
+        authorId: String(botUser.id), authorLogin: botUser.login, body: input.body,
+        createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const drive = async (name: string) => {
+    const out = join(root, `recovery-${name}`)
+    const exit = await dispatchCommand(["review", "--repository", REPOSITORY, "--pr", "17", "--out", out], {
+      stdout: () => {}, stderr: () => {}, prDependencies: async (_command, budget) => ({ github, execution: currentExecution,
+        progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget,
+        runWorker: async () => { workerCalls++; return completed([candidate], [keep]) } }),
+    })
+    return { out, exit }
+  }
+  const publish = async (out: string) => dispatchCommand(["publish", "--repository", REPOSITORY, "--pr", "17",
+    "--package", join(out, "handoff"), "--review-job-result", "success"], { stdout: () => {}, stderr: () => {},
+    publishDependencies: async (_command, budget) => ({ github, execution: currentExecution, progress: () => {}, budget,
+      productCommit: await readProductCommit(), programHash: await hashProductSources() }) })
+  const first = await drive("first")
+  expect(first.exit).toBe(0); expect(await publish(first.out)).toBe(0)
+  const original = parseStateBlock(comments[0]!.body)
+  const canonicalId = comments[0]!.id
+  currentExecution = scopeExecution("5002")
+  comments[0]!.body = `${marker}\nDamaged owned state`
+  oldCommand = `/ai-review ${original.findings[0]!.id} reopen previous generation`
+  const rebuilt = await drive("damaged")
+  expect(rebuilt.exit).toBe(0); expect(await publish(rebuilt.out)).toBe(0)
+  const repaired = parseStateBlock(comments[0]!.body)
+  expect(comments[0]!.id).toBe(canonicalId)
+  expect(repaired.generation).not.toBe(original.generation)
+  expect(repaired.rebuildReceipt?.commentId).toBe(canonicalId)
+  expect(repaired.lastCompleteSnapshot?.snapshot.headSha).toBe(commits.defectSha)
+  expect(repaired.lastReport?.scope.fallbackReason).toBe("state-rebuilt")
+  expect(repaired.lastReport?.followUp?.rejections).toHaveLength(1)
+  const saved = comments[0]!.body
+  const beforeReplay = writes
+  expect(await publish(rebuilt.out)).toBe(0)
+  expect(writes).toBe(beforeReplay); expect(comments[0]!.body).toBe(saved)
+  for (const [index, value] of [
+    { ...repaired, schemaVersion: 1 }, { ...repaired, identity: { ...repaired.identity, pr: 18 } },
+  ].entries()) {
+    currentExecution = scopeExecution(String(5010 + index))
+    comments[0]!.body = `${marker}\n\n<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(value)).toString("base64url")}\n-->`
+    const before = workerCalls
+    expect((await drive(`unsafe-${index}`)).exit).toBe(1)
+    expect(workerCalls).toBe(before)
+  }
+  comments = [{ ...comments[0]!, body: `${marker}\nDamage` }, { ...comments[0]!, id: commentIdSchema.parse("799"), body: `${marker}\nDamage` }]
+  expect((await drive("ambiguous")).exit).toBe(1)
+  unavailable = true
+  expect((await drive("unavailable")).exit).toBe(1)
+  unavailable = false; comments = []; oldCommand = ""; currentExecution = scopeExecution("5020")
+  const deleted = await drive("deleted")
+  expect(deleted.exit).toBe(0); expect(await publish(deleted.out)).toBe(0)
+  expect(parseStateBlock(comments[0]!.body).generation).not.toBe(repaired.generation)
+  expect(parseStateBlock(comments[0]!.body).rebuildReceipt).toBeNull()
+  expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).not.toBeNull()
 }, 30_000)

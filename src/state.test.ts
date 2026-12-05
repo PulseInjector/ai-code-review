@@ -8,7 +8,7 @@ import {
   allocateFindingIds, applyFeedback, applyRecheck, assertCheckpointReceipt, buildStateProposal, commentStateSchema,
   completeCheckpointSchema, confirmCheckpointWrite, confirmReport, coreOf, createCheckpointWrite, createFinding,
   createGenerationId, feedbackEventSchema, findingIdSchema, findingSchema, initializeState, stateCoreSchema, stateProposalSchema,
-  primaryFinding, reopenVerifiedRecurrence, type CommentState, type StateCore,
+  primaryFinding, reopenVerifiedRecurrence, compactClosedFindings, type CommentState, type StateCore,
 } from "./state"
 
 const instant = "2026-12-02T00:00:00Z"
@@ -49,6 +49,38 @@ function feedback(command: "false-positive" | "expected" | "accept-risk" | "defe
     ...(command === "duplicate-of" ? { targetId } : {}), commentId: "500", updatedAt: `2026-12-02T00:00:0${seconds}Z`, bodyDigest: hashJson([command, seconds]),
     actorId: "7", actorLogin: "maintainer", permission: "write", permissionUserId: "7", appliedAt: instant, reason: "Reviewed and accepted" })
 }
+
+test("closed details compact at exactly 30 UTC days, retaining identity, sources, links and reopening", () => {
+  const closed = applyFeedback({ state: { ...baseCore(), findings: [finding(), finding(2)], nextFindingNumber: 3 },
+    events: [feedback("duplicate-of"), feedback("accept-risk", finding(2).id, finding().id, 2)] })
+  expect(compactClosedFindings(closed.findings, "2026-12-31T23:59:59.999Z")).toEqual(closed.findings)
+  const compacted = compactClosedFindings(closed.findings, "2027-01-01T01:00:00+01:00")
+  expect(compacted[0]!.evidence).toHaveProperty("detailsDigest")
+  expect(compacted[0]!.evidence.reference).not.toHaveProperty("excerpt")
+  for (const [index, record] of compacted.entries()) {
+    expect(record.tracking).toEqual(closed.findings[index]!.tracking)
+    expect(record.id).toBe(closed.findings[index]!.id)
+    expect(record.feedbackCursor).toEqual(closed.findings[index]!.feedbackCursor)
+    expect(record.rootCause).toBe(closed.findings[index]!.rootCause)
+  }
+  expect(compactClosedFindings(compacted, "2027-02-01T00:00:00Z")).toEqual(compacted)
+  const reopened = applyFeedback({ state: { ...closed, findings: compacted }, events: [{ ...feedback("reopen", finding(2).id),
+    updatedAt: "2027-01-01T00:00:01Z", appliedAt: "2027-01-01T00:00:01Z" }] })
+  expect(reopened.findings[1]!.tracking.state).toBe("open")
+  expect(primaryFinding(reopened, finding().id).id).toBe(finding(2).id)
+  expect(compactClosedFindings(reopened.findings, "2027-03-01T00:00:00Z")[1]).toEqual(reopened.findings[1])
+})
+
+test("code-fixed compaction preserves closing evidence equality and recurrence uses the same ID", () => {
+  const before = finding()
+  const addressed = applyRecheck({ finding: before, result: { findingId: before.id, trackingRevision: 0, snapshot,
+    code: { kind: "addressed", evidence: before.evidence } }, closedAt: instant })
+  const compacted = compactClosedFindings([addressed], "2027-01-01T00:00:00Z")[0]!
+  expect(() => stateCoreSchema.parse({ ...baseCore(), nextFindingNumber: 2, findings: [compacted] })).not.toThrow()
+  const recurrence = reopenVerifiedRecurrence({ finding: compacted, issue: issue(), snapshot })
+  expect(recurrence).toMatchObject({ id: before.id, tracking: { state: "open" }, code: { kind: "persists" } })
+  expect(recurrence.evidence).not.toHaveProperty("detailsDigest")
+})
 
 test("generation and number allocation are deterministic across replay and input ordering", () => {
   const first = proposal()

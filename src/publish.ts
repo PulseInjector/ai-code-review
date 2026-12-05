@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Command } from "./cli"
 import { BudgetExhaustedError, type ExecutionBudget } from "./budget"
-import { canonicalJson, commentStateSchema, compareExecutions, PRODUCT_BOT_POLICY, renderComment, runUrl, sanitizeCommentText, truncateSummary, type CommentFreshness, type CommentState, type ReportSummary } from "./comment"
+import { assertCommentCapacity, canRebuildOwnedComment, CommentCapacityError, canonicalJson, commentStateSchema, compareExecutions, PRODUCT_BOT_POLICY, renderComment, runUrl, sanitizeCommentText, truncateSummary, type CommentFreshness, type CommentState, type ReportSummary } from "./comment"
 import { GitHubError, type CommentObservation, type GitHubPublisher, type ProductComment, type PullRequestCapture } from "./github"
 import { admitHandoff, type AdmittedRun, type Admission, type ExpectedPublication } from "./handoff"
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha, type Sha256 } from "./identity"
@@ -92,7 +92,8 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
   if (admitted.kind === "valid" && (!sameIdentity(admitted.run.identity, expected.identity) ||
     admitted.run.execution.workflowRunId !== expected.execution.workflowRunId || admitted.run.execution.attempt !== expected.execution.attempt ||
     canonicalJson({ ...admitted.run.execution, startedAt: null }) !== canonicalJson({ ...expected.execution, startedAt: null }))) return { kind: "reject", failure: failure("identity-mismatch", "the admitted run differs from the expected publication identity") }
-  if (previous.kind === "invalid") return { kind: "reject", failure: failure("comment-state-invalid", "the canonical bot comment has invalid state") }
+  if (previous.kind === "invalid" && !(admitted.kind === "valid" && admitted.run.proposal !== null &&
+    matchesProposalInput(previous, admitted.run.proposal))) return { kind: "reject", failure: failure("comment-state-invalid", "the canonical bot comment cannot authorize a rebuild") }
   if (previous.kind === "valid" && (!commentStateSchema.safeParse(previous.state).success || !sameIdentity(previous.state.identity, expected.identity))) return { kind: "reject", failure: failure("comment-state-invalid", "the canonical bot state differs from the expected identity") }
   const run = admitted.kind === "valid" ? admitted.run : null
   if (run?.outcome.kind === "failed" && run.outcome.failure.code === "feedback-unavailable") {
@@ -155,15 +156,18 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
     return run === null
       ? { kind: "write-failure-note", ...rendered, proposal, expectedHead: current.headSha, expectedBase: current.baseSha, failure: published.status === "failed" ? published.failure : failure("artifact-missing", "no validated artifact exists") }
       : { kind: "write", ...rendered, proposal, expectedHead: current.headSha, expectedBase: current.baseSha }
-  } catch {
-    return { kind: "reject", failure: failure("comment-write", "the bounded comment or proposal could not be validated without losing saved state") }
+  } catch (error) {
+    return { kind: "reject", failure: failure(error instanceof CommentCapacityError ? "comment-capacity" : "comment-write",
+      error instanceof CommentCapacityError ? error.message : "the bounded comment or proposal could not be validated without losing saved state") }
   }
 }
 
 function matchesProposalInput(previous: CommentObservation, proposal: StateProposal): boolean {
   if (previous.feedbackDigest !== proposal.feedbackDigest) return false
-  if (previous.kind === "invalid") return false
   if (proposal.inputReceipt.kind === "absent") return previous.kind === "absent" && proposal.prior === null
+  if (previous.kind === "invalid") return proposal.prior === null && canRebuildOwnedComment(previous.canonical.body, proposal.identity, previous.duplicateIds) &&
+    previous.canonical.id === proposal.inputReceipt.commentId && previous.canonical.updatedAt === proposal.inputReceipt.updatedAt &&
+    hashText(previous.canonical.body) === proposal.inputReceipt.bodyDigest
   return previous.kind === "valid" && previous.canonical.id === proposal.inputReceipt.commentId &&
     previous.canonical.updatedAt === proposal.inputReceipt.updatedAt && hashText(previous.canonical.body) === proposal.inputReceipt.bodyDigest &&
     canonicalJson(coreOf(previous.state)) === canonicalJson(proposal.prior)
@@ -178,10 +182,10 @@ function knownPublication(previous: Extract<CommentObservation, { kind: "valid" 
     canonicalJson(checkpoint.snapshot) === canonicalJson(run.proposal.snapshot) && checkpoint.reviewFingerprint === run.proposal.reviewFingerprint &&
     checkpoint.postcheck.baseSha === checkpoint.snapshot.baseSha && checkpoint.postcheck.headSha === checkpoint.snapshot.headSha) {
     const body = renderComment({ ...reportState, lastCompleteSnapshot: checkpoint,
-      lastAttempt: { ...reportState.lastAttempt, freshness: previous.state.lastAttempt.freshness } }).body
+      lastAttempt: { ...reportState.lastAttempt, freshness: previous.state.lastAttempt.freshness } }, new Map(), { preserveReport: true }).body
     if (body === previous.canonical.body) return "checkpoint"
   }
-  const annotated = renderComment({ ...reportState, lastAttempt: { ...reportState.lastAttempt, freshness: previous.state.lastAttempt.freshness } }).body
+  const annotated = renderComment({ ...reportState, lastAttempt: { ...reportState.lastAttempt, freshness: previous.state.lastAttempt.freshness } }, new Map(), { preserveReport: true }).body
   return annotated === previous.canonical.body ? "report" : "conflict"
 }
 
@@ -197,7 +201,8 @@ function freshnessAfter(capture: PullRequestCapture, base: GitSha, head: GitSha,
 }
 
 function errorFailure(error: unknown, code: Failure["code"] = "comment-write"): Failure {
-  return failure(error instanceof GitHubError ? error.code : error instanceof BudgetExhaustedError ? "github-unavailable" : code, error instanceof GitHubError ? error.message : "the publication operation could not complete")
+  return failure(error instanceof CommentCapacityError ? "comment-capacity" : error instanceof GitHubError ? error.code : error instanceof BudgetExhaustedError ? "github-unavailable" : code,
+    error instanceof GitHubError || error instanceof CommentCapacityError ? error.message : "the publication operation could not complete")
 }
 
 type Evidence = {
@@ -221,6 +226,8 @@ type Evidence = {
   reportConfirmed: boolean
   warnings: string[]
   writeIntents: { kind: WriteIntent["kind"]; existingId: string | null; bodyDigest: Sha256 }[]
+  capacityFailures: { stage: WriteIntent["kind"]; message: string }[]
+  recovery: "absent" | "retained" | "rebuild" | "rejected" | null
 }
 function recordCommentIds(evidence: Evidence, observed: CommentObservation): void {
   evidence.humanMarkerIds = observed.humanMarkerIds.slice(0, 20)
@@ -254,6 +261,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
     return value
   }
   const confirmedWrite = async (intent: WriteIntent, existingId: string | null): Promise<ProductComment | null> => {
+    assertCommentCapacity(intent.body)
     if (evidence.writeAttempts >= 3) throw new GitHubError("publication exhausted its three mutations", "comment-write-unknown")
     await active()
     if (intent.kind !== "annotation" && run?.outcome.kind === "reviewed" && run.outcome.result.followUp.feedback.events.length) {
@@ -304,7 +312,12 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
       evidence.warnings.push("Annotation was not written because the exact last confirmed body changed.")
       return false
     }
-    const rendered = renderComment({ ...state, lastAttempt: { ...state.lastAttempt, freshness } })
+    let rendered: ReturnType<typeof renderComment>
+    try { rendered = renderComment({ ...state, lastAttempt: { ...state.lastAttempt, freshness } }, new Map(), { preserveReport: true }) }
+    catch (error) {
+      if (error instanceof CommentCapacityError) evidence.capacityFailures.push({ stage: "annotation", message: error.message })
+      throw error
+    }
     if (canonicalJson(rendered.state.findings) !== canonicalJson(state.findings) || canonicalJson(rendered.state.lastReport) !== canonicalJson(state.lastReport)) throw new GitHubError("annotation cannot change saved report or findings", "comment-write")
     try {
       return await confirmedWrite({ kind: "annotation", ...rendered, expectedBase: input.current.baseSha, expectedHead: input.current.headSha }, saved.id) !== null
@@ -326,7 +339,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
       const snapshot = input.previous.state.lastAttempt.snapshot
       const freshness = freshnessAfter(evidence.postcheck, snapshot === null ? input.current.baseSha : gitShaSchema.parse(snapshot.baseSha),
         snapshot === null ? input.current.headSha : gitShaSchema.parse(snapshot.headSha), input.current.eligibility)
-      if (freshness.kind === "stale") await annotate(input.previous.canonical, input.previous.state, freshness)
+      if (freshness.kind === "stale" && !await annotate(input.previous.canonical, input.previous.state, freshness)) return fail(failure("comment-write-unknown", "stale annotation was not confirmed"))
       else if (input.previous.state.lastAttempt.freshness.kind === "unconfirmed") {
         await annotate(input.previous.canonical, input.previous.state, snapshot === null ? { kind: "not-reviewed" } : { kind: "current" })
       }
@@ -388,7 +401,12 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
   const candidate: CompleteCheckpoint = { snapshot: proposal.snapshot, scope: proposal.scope, reviewFingerprint: proposal.reviewFingerprint,
     execution: confirmed.execution, resultDigest: proposal.resultDigest, reportBodyDigest: confirmed.reportBodyDigest,
     commentId: saved.id, postcheck: confirmed.postcheck }
-  const checkpoint = renderComment({ ...report.state, lastCompleteSnapshot: candidate })
+  let checkpoint: ReturnType<typeof renderComment>
+  try { checkpoint = renderComment({ ...report.state, lastCompleteSnapshot: candidate }, new Map(), { preserveReport: true }) }
+  catch (error) {
+    if (error instanceof CommentCapacityError) evidence.capacityFailures.push({ stage: "checkpoint", message: error.message })
+    throw error
+  }
   if (canonicalJson(checkpoint.state.lastReport) !== canonicalJson(report.state.lastReport) || canonicalJson(checkpoint.state.findings) !== canonicalJson(report.state.findings)) return fail(failure("comment-write", "checkpoint capacity cannot change the confirmed report"))
   const write = createCheckpointWrite({ confirmedReport: confirmed, priorCheckpoint: proposal.prior?.lastCompleteSnapshot ?? null,
     candidate, intendedBodyDigest: hashText(checkpoint.body) })
@@ -399,7 +417,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
   try {
     current = await capture(); evidence.postcheck = current
     freshness = freshnessAfter(current, decision.expectedBase, decision.expectedHead, input.current.eligibility)
-    if (freshness.kind === "stale") await annotate(savedCheckpoint, checkpoint.state, freshness)
+    if (freshness.kind === "stale" && !await annotate(savedCheckpoint, checkpoint.state, freshness)) return fail(failure("comment-write-unknown", "stale checkpoint annotation was not confirmed"))
   } catch {
     await annotate(savedCheckpoint, checkpoint.state, { kind: "unconfirmed", reason: "postcheck-unavailable" })
     return fail(failure("postcheck-unavailable", "the checkpoint postcheck could not complete"))
@@ -433,6 +451,9 @@ async function writePublicationSummary(result: PublishCommandOutcome, evidence: 
   const lines = ["## AI code review publication", "", `Publication: ${result.publication.kind}.`, `Comment ID: ${result.commentId ?? "none"}.`, `Run: ${sanitizeCommentText(result.runUrl)}.`]
   if (result.publication.kind === "failed" || result.publication.kind === "rejected") lines.push(`Failure: ${sanitizeCommentText(result.publication.failure.message)}`)
   if (result.publication.kind === "retained") lines.push(`Retained: ${result.publication.reason}.`)
+  lines.push(`State recovery: ${evidence.recovery ?? "not observed"}.`, `Report confirmed: ${evidence.reportConfirmed}. Checkpoint confirmed: ${evidence.checkpointConfirmed}.`)
+  for (const entry of evidence.capacityFailures) lines.push(`Capacity failure at ${entry.stage}: ${sanitizeCommentText(entry.message)}`)
+  for (const warning of evidence.warnings) lines.push(`Warning: ${sanitizeCommentText(warning)}`)
   for (const [label, ids, additional] of [["Duplicate bot comments", evidence.duplicateIds, evidence.additionalDuplicateCount], ["Human marker copies", evidence.humanMarkerIds, evidence.additionalHumanMarkerCount]] as const) {
     if (ids.length > 0) lines.push(`${label}: ${ids.map(sanitizeCommentText).join(", ")}${additional > 0 ? ` and ${additional} more` : ""}.`)
   }
@@ -446,7 +467,7 @@ export async function publishReview(command: PublishCommand, deps: PublishDepend
     ? await mkdtemp(join(tmpdir(), "ai-code-review-publish-"))
     : join(runnerTemp, `ai-code-review-${execution.workflowRunId}-${execution.attempt}`, "publish-evidence")
   await mkdir(evidenceDirectory, { recursive: true })
-  const evidence: Evidence = { precheck: null, intendedBodyDigest: null, intendedBody: null, observedCommentId: null, postcheck: null, relistAttempts: 0, uncertainCreateFound: false, writeAttempts: 0, humanMarkerIds: [], duplicateIds: [], additionalDuplicateCount: 0, additionalHumanMarkerCount: 0, previousComment: null, uncertainCreateBodyDigest: null, writeIntents: [], reportReceipt: null, checkpointReceipt: null, reportConfirmed: false, checkpointConfirmed: false, warnings: [] }
+  const evidence: Evidence = { precheck: null, intendedBodyDigest: null, intendedBody: null, observedCommentId: null, postcheck: null, relistAttempts: 0, uncertainCreateFound: false, writeAttempts: 0, humanMarkerIds: [], duplicateIds: [], additionalDuplicateCount: 0, additionalHumanMarkerCount: 0, previousComment: null, uncertainCreateBodyDigest: null, writeIntents: [], reportReceipt: null, checkpointReceipt: null, reportConfirmed: false, checkpointConfirmed: false, warnings: [], capacityFailures: [], recovery: null }
   let publication: PublicationResult
   let admission: Admission | null = null
   let sequence = 0
@@ -473,6 +494,8 @@ export async function publishReview(command: PublishCommand, deps: PublishDepend
         evidence.previousComment = { id: previous.canonical.id, body, bodyDigest: sha256(body), truncated: original.byteLength > end }
       }
       const decision = decidePublish({ expected, admitted: admission, current, previous })
+      evidence.recovery = previous.kind === "absent" ? "absent" : previous.kind === "valid" ? "retained" : decision.kind === "reject" ? "rejected" : "rebuild"
+      if (decision.kind === "reject" && decision.failure.code === "comment-capacity") evidence.capacityFailures.push({ stage: "report", message: decision.failure.message })
       publication = await reconcileComment({ decision, previous, expected, admitted: admission, current, deps, evidence })
     }
   } catch (error) {

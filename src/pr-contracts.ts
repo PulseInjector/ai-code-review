@@ -55,7 +55,7 @@ export const failureCodeSchema = z.enum([
   "model-refusal", "model-format", "citation-invalid", "candidate-set-invalid", "retry-exhausted", "acceptance-unknown",
   "discovery-timeout", "verification-timeout", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
   "artifact-missing", "artifact-invalid", "identity-mismatch", "attempt-mismatch", "artifact-provenance",
-  "comment-state-invalid", "comment-list-limit", "comment-write", "comment-write-unknown", "postcheck-unavailable",
+  "comment-state-invalid", "comment-list-limit", "comment-capacity", "comment-write", "comment-write-unknown", "postcheck-unavailable",
   "writer-context-required", "writer-attempt-inactive", "feedback-unavailable",
 ])
 

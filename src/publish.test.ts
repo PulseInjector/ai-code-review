@@ -203,7 +203,7 @@ afterEach(async () => { await Promise.all(temporaryPaths.splice(0).map((path) =>
 type WriteInput = Parameters<GitHubPublisher["writeComment"]>[0]
 type WriteResponse = Awaited<ReturnType<GitHubPublisher["writeComment"]>>
 const unknownWrite: WriteResponse = { kind: "unknown", failure: { code: "comment-write-unknown", stage: "publish", message: "response lost" } }
-async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" | "findings" | "failed" | "skipped" | "missing" = "complete", failureMessage = "initialization failed") {
+async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" | "findings" | "failed" | "skipped" | "missing" = "complete", failureMessage = "initialization failed", completedAt = time) {
   const directory = await mkdtemp(join(tmpdir(), "ai-code-review-publisher-test-"))
   temporaryPaths.push(directory)
   const ex = execution()
@@ -229,7 +229,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   if (outcomeKind !== "missing") {
     const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
       backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, model: { endpoint: "https://example.invalid/v1", providerId: "fake", modelId: "fake" },
-      artifactName: null, replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
+      artifactName: null, replayArtifactName: null, completedAt, replayDirectory: null, productCommit })
     if (written.handoffDirectory === null) throw new Error(`handoff fixture failed: ${canonicalJson(written)}`)
     packageDirectory = written.handoffDirectory
   }
@@ -290,7 +290,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
       const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
         backup: receipt, backupBody: priorComment?.body ?? null, fingerprintInput, effectiveLimits: fingerprintInput.limits, stateInput: { receipt, prior, feedbackDigest: control.feedbackDigest },
         configSource: { kind: "product-default", digest: configDigest }, model: { endpoint: "https://example.invalid/v1", providerId: "fake", modelId: "fake" }, artifactName: null,
-        replayArtifactName: null, completedAt: time, replayDirectory: null, productCommit })
+        replayArtifactName: null, completedAt, replayDirectory: null, productCommit })
       if (written.handoffDirectory === null) throw new Error("fixture could not freeze review state")
     }
     const result = await publishReview(command, deps)
@@ -991,11 +991,28 @@ test("unexpected minimal-state overflow fails before a write and preserves the p
   const original = comment(prior)
   f.control.comments = [original]
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "rejected", failure: { code: "comment-write" } })
+  expect(result.publication).toMatchObject({ kind: "rejected", failure: { code: "comment-capacity" } })
   expect(result.exitCode).toBe(1)
   expect(f.control.writes).toHaveLength(0)
   expect(f.control.comments[0]!.body).toBe(original.body)
   expect(parseStateBlock(original.body).lastReport).toEqual(prior.lastReport)
+  const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
+  expect(evidence.capacityFailures).toMatchObject([{ stage: "report" }])
+})
+
+test("checkpoint capacity failure retains exact confirmed report bytes and never creates a second comment", async () => {
+  const f = await fixture("complete", "", `2026-11-21T10:00:00.${"0".repeat(13_600)}Z`)
+  const result = await f.publish()
+  expect(result.exitCode).toBe(1)
+  expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "comment-capacity" } })
+  expect(f.control.writes).toHaveLength(1)
+  expect(f.control.comments).toHaveLength(1)
+  expect(f.control.comments[0]!.body).toBe(f.control.writes[0]!.body)
+  expect(parseStateBlock(f.control.comments[0]!.body).lastCompleteSnapshot).toBeNull()
+  const evidence = JSON.parse(await readFile(join(result.evidenceDirectory, "publish-result.json"), "utf8"))
+  expect(evidence.reportConfirmed).toBe(true)
+  expect(evidence.checkpointConfirmed).toBe(false)
+  expect(evidence.capacityFailures).toMatchObject([{ stage: "checkpoint" }])
 })
 
 test.each(["failed", "skipped"] as const)("a %s publication cannot shrink a retained Unicode report to fit new metadata", async (kind) => {
@@ -1014,7 +1031,7 @@ test.each(["failed", "skipped"] as const)("a %s publication cannot shrink a reta
     f.control.comments.push(...Array.from({ length: 20 }, (_, index) => ({ ...original, id: commentIdSchema.parse(`999999999999999999${String(index).padStart(2, "0")}`) })))
   }
   const result = await f.publish()
-  expect(result.publication).toMatchObject({ kind: "rejected", failure: { code: "comment-write" } })
+  expect(result.publication).toMatchObject({ kind: "rejected", failure: { code: "comment-capacity" } })
   expect(result.exitCode).toBe(1)
   expect(f.control.writes).toHaveLength(0)
   expect(f.control.comments[0]!.body).toBe(original.body)

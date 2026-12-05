@@ -13,6 +13,17 @@ export const STATE_BYTE_LIMIT = 16_384
 export const ENCODED_STATE_BYTE_LIMIT = 21_846
 export const VISIBLE_BYTE_LIMIT = 32_000
 export const COMMENT_BYTE_LIMIT = 60_000
+export const COMMENT_CODE_POINT_LIMIT = 40_000
+
+export class CommentCapacityError extends Error {}
+
+export function assertCommentCapacity(body: string): void {
+  const bytes = Buffer.byteLength(body)
+  const codePoints = Array.from(body).length
+  if (bytes > COMMENT_BYTE_LIMIT || codePoints > COMMENT_CODE_POINT_LIMIT) {
+    throw new CommentCapacityError(`comment exceeds capacity: ${codePoints}/${COMMENT_CODE_POINT_LIMIT} code points, ${bytes}/${COMMENT_BYTE_LIMIT} UTF-8 bytes`)
+  }
+}
 
 export { commentStateSchema, type CommentState, type ReportSummary, type CommentFreshness } from "./state"
 import { commentStateSchema, type CommentState } from "./state"
@@ -23,14 +34,14 @@ export function markerLine(identity: PullRequestIdentity): string {
 
 export function encodeStateBlock(state: CommentState): string {
   const bytes = Buffer.from(canonicalJson(commentStateSchema.parse(state)), "utf8")
-  if (bytes.byteLength > STATE_BYTE_LIMIT) throw new Error("comment state exceeds 16 KiB")
+  if (bytes.byteLength > STATE_BYTE_LIMIT) throw new CommentCapacityError("comment state exceeds 16 KiB")
   const encoded = bytes.toString("base64url")
-  if (encoded.length > ENCODED_STATE_BYTE_LIMIT) throw new Error("encoded comment state exceeds its cap")
+  if (encoded.length > ENCODED_STATE_BYTE_LIMIT) throw new CommentCapacityError("encoded comment state exceeds its cap")
   return [`<!-- ${STATE_TOKEN}`, encoded, "-->"].join("\n")
 }
 
 export function parseStateBlock(body: string, identity?: PullRequestIdentity): CommentState {
-  if (Buffer.byteLength(body) > COMMENT_BYTE_LIMIT) throw new Error("comment exceeds its byte cap")
+  assertCommentCapacity(body)
   if (body.split(PRODUCT_MARKER).length !== 2 || body.split(STATE_TOKEN).length !== 2) throw new Error("comment must contain exactly one marker and state block")
   const match = /\n<!-- ai-code-review-state:v1\n([A-Za-z0-9_-]+)\n-->$/u.exec(body)
   if (match === null || !body.endsWith(match[0])) throw new Error("comment state block must be canonical and final")
@@ -45,6 +56,21 @@ export function parseStateBlock(body: string, identity?: PullRequestIdentity): C
   if (identity !== undefined && canonicalJson(state.identity) !== canonicalJson(identity)) throw new Error("comment identity differs from requested PR")
   if (Buffer.byteLength(body.slice(0, match.index).replace(/\n$/u, "")) > VISIBLE_BYTE_LIMIT) throw new Error("visible comment exceeds its byte cap")
   return state
+}
+
+export function canRebuildOwnedComment(body: string, identity: PullRequestIdentity, duplicateIds: readonly string[]): boolean {
+  if (duplicateIds.length || body.split("\n", 1)[0] !== markerLine(identity) || body.split(PRODUCT_MARKER).length !== 2 || body.split(STATE_TOKEN).length > 2) return false
+  try { assertCommentCapacity(body) } catch { return false }
+  // A missing or corrupt block can be rebuilt, but readable unsupported or foreign state cannot.
+  const match = /<!-- ai-code-review-state:v1\n([A-Za-z0-9_-]+)\n-->/u.exec(body)
+  if (match === null) return !/ai-code-review-state:(?!v1(?:\s|$))/u.test(body)
+  const encoded = match[1]!
+  if (encoded.length > ENCODED_STATE_BYTE_LIMIT || Math.floor(encoded.length * 3 / 4) > STATE_BYTE_LIMIT) return false
+  try {
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(encoded, "base64url")))
+    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 2 || !("identity" in value)) return false
+    return canonicalJson(value.identity) === canonicalJson(identity)
+  } catch { return true }
 }
 
 export function sanitizeCommentText(value: string): string {
@@ -72,6 +98,9 @@ export function referenceDigest(reference: CodeReference): Sha256 {
 function visibleBody(state: CommentState): string {
   const published = state.lastAttempt
   const lines = [markerLine(state.identity), "", "## AI code review", "", `Repository: ${sanitizeCommentText(state.identity.repository)}. PR ${state.identity.pr}.`, ""]
+  if (state.lastReport?.scope.fallbackReason === "no-checkpoint" || state.lastReport?.scope.fallbackReason === "state-rebuilt" || state.lastReport === null && state.lastCompleteSnapshot === null) lines.push(state.rebuildReceipt === null
+    ? "Previous finding IDs and decisions are unavailable: no saved state was found (first use or deleted comment)."
+    : "Saved state was damaged. This review starts a new finding generation; previous IDs and decisions are unavailable.", "")
   if (published.status === "failed") {
     lines.push("Review failed. This run has no usable report.", `Failure: ${sanitizeCommentText(published.failure.message)}`)
   } else if (published.status === "skipped") lines.push(`Review skipped. Reason: ${sanitizeCommentText(published.skipReason)}.`)
@@ -117,17 +146,23 @@ function visibleBody(state: CommentState): string {
   return lines.join("\n")
 }
 
-export function renderComment(state: CommentState, references: ReadonlyMap<number, CodeReference> = new Map()): { state: CommentState; body: string } {
+export function renderComment(state: CommentState, references: ReadonlyMap<number, CodeReference> = new Map(), options: { preserveReport?: boolean } = {}): { state: CommentState; body: string } {
   const bounded = commentStateSchema.parse(state)
   // A later stale annotation must fit without changing the already published report summary.
   const fits = () => {
     const stale: CommentState = { ...bounded, lastAttempt: { ...bounded.lastAttempt, freshness: {
       kind: "stale", observedBase: gitShaSchema.parse("f".repeat(40)), observedHead: gitShaSchema.parse("f".repeat(40)), reason: "base-and-head-changed",
     } } }
-    return [bounded, stale].every((candidate) => Buffer.byteLength(canonicalJson(candidate)) <= STATE_BYTE_LIMIT && Buffer.byteLength(visibleBody(candidate)) <= VISIBLE_BYTE_LIMIT)
+    return [bounded, stale].every((candidate) => {
+      if (Buffer.byteLength(canonicalJson(candidate)) > STATE_BYTE_LIMIT || Buffer.byteLength(visibleBody(candidate)) > VISIBLE_BYTE_LIMIT) return false
+      try { assertCommentCapacity(`${visibleBody(candidate)}\n\n${encodeStateBlock(candidate)}`); return true } catch (error) {
+        if (error instanceof CommentCapacityError) return false
+        throw error
+      }
+    })
   }
   const report = bounded.lastReport
-  if (report !== null && (bounded.lastAttempt.status === "complete" || bounded.lastAttempt.status === "partial")) {
+  if (!options.preserveReport && report !== null && (bounded.lastAttempt.status === "complete" || bounded.lastAttempt.status === "partial")) {
     for (const limit of [240, 120, 60, 0]) {
       for (const issue of [...report.issues].reverse()) {
         for (const field of ["verification", "rootCause", "trigger", "consequence"] as const) {
@@ -153,10 +188,10 @@ export function renderComment(state: CommentState, references: ReadonlyMap<numbe
       }
     }
   }
-  if (!fits()) throw new Error("the minimal comment state exceeds its publication byte caps")
+  if (!fits()) throw new CommentCapacityError("the minimal comment state exceeds its publication capacity (40,000 code points, 60,000 bytes, 16 KiB state, 32,000 visible bytes)")
   const visible = visibleBody(bounded)
   const body = `${visible}\n\n${encodeStateBlock(bounded)}`
-  if (Buffer.byteLength(body) > COMMENT_BYTE_LIMIT) throw new Error("comment body exceeds 60,000 bytes")
+  assertCommentCapacity(body)
   return { state: bounded, body }
 }
 

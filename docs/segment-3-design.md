@@ -1,9 +1,9 @@
 # Segment 3: incremental review and finding follow-up
 
 This document defines the Segment 3 product contract, implementation order, and
-acceptance. Checkpoints 1 through 4 are implemented on `feat/segment-3`; Checkpoint 5
-(capacity limits, damaged-state recovery, and two-layer live acceptance) remains
-pending.
+acceptance. Checkpoints 1 through 4 are committed on `feat/segment-3`. Checkpoint 5 adds
+capacity limits and damaged-state recovery; its acceptance remains incomplete
+until the deterministic checks and both live layers have passing evidence.
 
 Segment 3 adds stable finding identities, code rechecks, author feedback, incremental
 discovery, and confirmed checkpoint publication to the existing CI-native PR review
@@ -470,6 +470,39 @@ keep the last confirmed comment. Do not truncate state or drop an open or minimu
 record. Record the stage and capacity failure in `publish-result.json`, keep the
 proposal in run artifacts, explain the failure in the Actions summary, and exit `1`. Do
 not create a second notice comment. Bound encoded input before decoding.
+
+### Checkpoint 5 implementation contracts
+
+Closed evidence has two strict representations: full evidence includes the source
+excerpt; compact evidence retains the snapshot, path, side, line range, bounded
+assessment summary, and digest of the full original evidence. The reducer compacts
+only findings already closed for 30 UTC days at the review attempt start, after
+applying feedback and rechecks. It preserves sub-millisecond timestamp ordering,
+IDs, allocation counters, matching summaries, feedback cursors, closure sources,
+and all duplicate links. Newly conclusive rechecks require full evidence; a compact
+record cannot stand in for new current-code proof. The captured previous body and
+full current results remain in replay artifacts.
+
+The parser bounds the entire body and encoded payload before decoding. Recovery
+accepts a single owned marker with a missing or damaged v2 payload and binds the
+new generation to the exact original receipt. Readable unsupported versions,
+foreign identities, conflicting markers, duplicate owned damage, oversized input,
+and incomplete listings cannot authorize a rebuild. The dispatcher selects full
+scope with `state-rebuilt` when that receipt is present. The publisher rereads and
+matches it before replacing the same comment. No artifact can replace this check.
+
+Report rendering may reduce visible summaries. Checkpoint and annotation rendering
+must preserve the confirmed report and findings byte-for-byte at the data level.
+Each exact body is checked against both whole-comment limits and the inherited
+state and visible-byte limits. Capacity failures use `comment-capacity`; publication
+evidence records the failing write stage, and the Actions summary includes it.
+The renderer retains the conservative reservation for a future stale annotation.
+
+The H1–H5 fixture builder is `src/fixtures/java-lifecycle.ts`. Its independent Java
+oracle lives in `fixtures/java-lifecycle/` and compiles outside the target checkout.
+The existing verifier runs the oracle in the Java area. Private live drivers reuse
+the public dispatcher and a stateful GitHub adapter without replacing the model
+worker. They remain outside the product repository.
 
 ## Module ownership and trust boundaries
 

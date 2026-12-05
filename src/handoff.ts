@@ -9,7 +9,7 @@ import { open, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/pr
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
-import { relativePathSchema } from "./contracts"
+import { codeReferenceSchema, relativePathSchema } from "./contracts"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema } from "./identity"
 import { BudgetExhaustedError, createBudget, systemClock, withinStage, type ExecutionBudget } from "./budget"
 import { GitHubError, type GitHubReader } from "./github"
@@ -771,7 +771,7 @@ function runReferences(outcome: PrOutcome): CodeReference[] {
   return outcome.kind === "reviewed" ? [
     ...outcome.result.issues.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
     ...outcome.result.followUp.verifiedCandidates.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
-    ...outcome.result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [code.evidence.reference]),
+    ...outcome.result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [codeReferenceSchema.parse(code.evidence.reference)]),
   ] : []
 }
 

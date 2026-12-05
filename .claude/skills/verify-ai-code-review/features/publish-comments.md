@@ -4,7 +4,7 @@ The publish command runs inside the review workflow and reconciles exactly one o
 
 ## Sub-features
 
-- `publish-decision` applies the fixed precedence: reject invalid identity, attempt, or package; reject invalid owned state; compare publication order; retain stale results; update `lastReport` only for complete or partial reviews.
+- `publish-decision` applies the fixed precedence: reject invalid identity, attempt, or package; rebuild only captured unambiguous owned damage; reject unsupported or unsafe state; compare publication order; retain stale results; update `lastReport` only for complete or partial reviews.
 - `publish-reconcile` lists all comments with pagination, selects the lowest owned ID as canonical, records duplicates, and never creates when any owned marker exists.
 - `publish-uncertain-write` never repeats a POST after an unknown outcome; it re-lists up to three times, adopts a matching comment, and ends with `comment-write-unknown` when none appears. An uncertain PATCH can be confirmed only by the exact target ID and body. Missing or changed bytes never authorize a POST.
 - `publish-postcheck` re-fetches the PR after a confirmed write and annotates stale or unconfirmed freshness while keeping `lastReport` unchanged.
@@ -33,6 +33,8 @@ Preconditions:
 - Ownership is strict: author ID `41898282`, login `github-actions[bot]`, type `Bot`. A human comment whose first line is the marker is recorded, never updated.
 - At most three mutations per invocation cover the report, checkpoint, and annotation. A complete run confirms the report before it writes a separate checkpoint. An uncertain mutation uses at most three complete listings and is not resent. A deleted captured comment requires a new review.
 - `lastReport` is immutable during failed and skipped publication; a metadata overflow rejects before writing rather than shrinking a retained report.
-- Comment byte caps: 16 KiB decoded state, 21,846 encoded state, 32,000 visible bytes, 60,000 total body bytes. Oversized content shrinks summaries in descending ordinal and field order, then converts citations to artifact digests.
+- Comment byte caps: 16 KiB decoded state, 21,846 encoded state, 32,000 visible bytes, 60,000 total body bytes and 40,000 total Unicode code points. Oversized content shrinks summaries in descending ordinal and field order, then converts citations to artifact digests.
+- **Recovery journey.** The public dispatcher covers first use, damaged-state replacement on the same comment, exact replay, deletion, rejected unsupported or foreign state, ambiguous ownership, and unavailable input. Old-generation feedback is rejected.
+- **Capacity journey.** Tests cover both exact whole-body limits, 30-day compaction, retained duplicate links and reopening, and report or checkpoint overflow without a second comment. Publication evidence names the failing stage.
 - Publishing is single-writer by context: the workflow must be the current `in_progress` attempt before every report write.
 - An evidence file over 1 MiB throws; no `publish-result.json` or stdout JSON is produced for that case.

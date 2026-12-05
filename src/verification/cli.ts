@@ -114,7 +114,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)
     } }],
-    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts"))],
+    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.area ? local[mode.area] : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot")]

@@ -1,7 +1,7 @@
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { initializeState } from "./state"
 import { expect, test } from "bun:test"
-import { canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
+import { assertCommentCapacity, canRebuildOwnedComment, COMMENT_CODE_POINT_LIMIT, canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
 import type { CodeReference } from "./contracts"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 
@@ -48,11 +48,44 @@ test("renderer state round trips exactly and is deterministic", () => {
   expect(first).toContain(`/blob/${snapshot.headSha}/src/OrderService.java#L42-L45`)
 })
 
+test.each([-1, 0, 1])("whole-comment capacity checks both exact boundaries (%i)", (delta) => {
+  const ascii = "a".repeat(COMMENT_CODE_POINT_LIMIT + delta)
+  const unicode = "界".repeat(COMMENT_BYTE_LIMIT / 3 - 1) + "a".repeat(3 + delta)
+  if (delta <= 0) expect(() => assertCommentCapacity(ascii)).not.toThrow()
+  else expect(() => assertCommentCapacity(ascii)).toThrow("code points")
+  if (delta <= 0) expect(() => assertCommentCapacity(unicode)).not.toThrow()
+  else expect(() => assertCommentCapacity(unicode)).toThrow("UTF-8 bytes")
+})
+
+test("a valid state with oversized visible ASCII is rejected by the whole-comment code-point limit", () => {
+  const raw = state()
+  raw.lastReport!.completedAt = `2026-11-21T10:00:00.${"0".repeat(9_000)}Z`
+  const block = encodeStateBlock(raw)
+  const body = `${markerLine(identity)}\n${"x".repeat(30_000)}\n\n${block}`
+  expect(Buffer.byteLength(body)).toBeLessThan(COMMENT_BYTE_LIMIT)
+  expect(Array.from(body).length).toBeGreaterThan(COMMENT_CODE_POINT_LIMIT)
+  expect(() => parseStateBlock(body, identity)).toThrow("code points")
+})
+
+test("only unambiguous owned damage authorizes rebuilding", () => {
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\nbroken`, identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), nextFindingNumber: 0 }), identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 1 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 3 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), identity: { ...identity, pr: 18 } }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, ["502"])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n${markerLine(identity)}`, identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v3\nx\n-->`, identity, [])).toBe(false)
+})
+
 const zeroVisible = (status: "complete" | "partial") => `${markerLine(identity)}
 
 ## AI code review
 
 Repository: owner&#47;repo. PR 17.
+
+Previous finding IDs and decisions are unavailable: no saved state was found (first use or deleted comment).
 
 ${status === "partial" ? "Partial review. No verified findings in the completed work." : "Complete review. No new verified findings."}
 
@@ -81,6 +114,8 @@ test("failed publication has its exact visible golden text", () => {
 ## AI code review
 
 Repository: owner&#47;repo. PR 17.
+
+Previous finding IDs and decisions are unavailable: no saved state was found (first use or deleted comment).
 
 Review failed. This run has no usable report.
 Failure: No artifact exists&#46;

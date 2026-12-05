@@ -13,11 +13,18 @@ export const feedbackCursorSchema = z.strictObject({
   bodyDigest: digestSchema,
 })
 
-export const findingEvidenceSchema = z.strictObject({
+const detailedEvidenceSchema = z.strictObject({
   snapshot: snapshotSchema,
   reference: codeReferenceSchema,
   summary: z.string().trim().min(1).max(2_000),
 })
+const { excerpt: _excerptSchema, ...referenceShape } = codeReferenceSchema.shape
+export const findingEvidenceSchema = z.union([detailedEvidenceSchema, z.strictObject({
+  snapshot: snapshotSchema,
+  reference: z.strictObject(referenceShape).refine((reference) => reference.endLine >= reference.startLine, "endLine must be at least startLine"),
+  summary: z.string().trim().min(1).max(240),
+  detailsDigest: digestSchema,
+})])
 
 export const codeAssessmentSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("persists"), evidence: findingEvidenceSchema }),
@@ -69,7 +76,7 @@ export const findingSchema = z.strictObject({
 export const validatedRecheckSchema = z.strictObject({
   findingId: findingIdSchema, trackingRevision: z.number().int().nonnegative().safe(), snapshot: snapshotSchema,
   code: codeAssessmentSchema,
-})
+}).refine(({ code }) => code.kind === "unknown" || !("detailsDigest" in code.evidence), "new conclusive rechecks require full source evidence")
 export type ValidatedRecheck = z.infer<typeof validatedRecheckSchema>
 
 

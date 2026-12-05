@@ -24,6 +24,7 @@ import { RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
 import type { ReviewFingerprintInput } from "./scope"
 import { completeRechecks, emptyFollowUp } from "./rechecks"
 import { collectFeedback, emptyFeedback, type FeedbackComment } from "./feedback"
+import { canRebuildOwnedComment } from "./comment"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -139,9 +140,9 @@ async function readPreviousReportBackup(input: { identity: PullRequestIdentity; 
       }),
       body: bounded,
       comments: observation.comments,
-      stateInput: observation.kind === "valid" ? { receipt: { kind: "captured", commentId: observation.canonical.id,
+      stateInput: observation.kind === "valid" || canRebuildOwnedComment(observation.canonical.body, input.identity, observation.duplicateIds) ? { receipt: { kind: "captured", commentId: observation.canonical.id,
         bodyDigest: sha256(observation.canonical.body), updatedAt: observation.canonical.updatedAt },
-        prior: coreOf(observation.state), feedbackDigest: observation.feedbackDigest } : null,
+        prior: observation.kind === "valid" ? coreOf(observation.state) : null, feedbackDigest: observation.feedbackDigest } : null,
     }
   } catch (error) {
     const code = error instanceof GitHubError ? error.code : error instanceof BudgetExhaustedError ? "prepare-timeout" : "github-unavailable"
@@ -495,7 +496,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         limits: fixed.config,
         findings: workingState?.findings ?? [],
         scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
-          rebuildReceiptPresent: backup.stateInput.prior?.rebuildReceipt !== null && backup.stateInput.prior?.rebuildReceipt !== undefined,
+          rebuildReceiptPresent: backup.stateInput.prior === null ? backup.stateInput.receipt.kind === "captured" : backup.stateInput.prior.rebuildReceipt !== null,
           requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
         progress: reviewProgress,
         getModelConfiguration: deps.model,

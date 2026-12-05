@@ -462,8 +462,31 @@ export function reopenVerifiedRecurrence(input: { finding: Finding; issue: Publi
 }
 
 export function initializeState(input: { identity: PullRequestIdentity; receipt: CommentReceipt; execution: Execution }): StateCore {
-  return stateCoreSchema.parse({ generation: createGenerationId(input), rebuildReceipt: null,
+  return stateCoreSchema.parse({ generation: createGenerationId(input), rebuildReceipt: input.receipt.kind === "captured" ? {
+    commentId: input.receipt.commentId, updatedAt: input.receipt.updatedAt, bodyDigest: input.receipt.bodyDigest,
+  } : null,
     nextFindingNumber: 1, findings: [], lastCompleteSnapshot: null })
+}
+
+export function compactClosedFindings(findings: readonly Finding[], attemptStartedAt: string): Finding[] {
+  const start = instantSchema.parse(attemptStartedAt)
+  const fraction = /\.(\d+)/u.exec(start)?.[1]
+  const cutoff = new Date(Date.parse(start.replace(/\.\d+(?=Z|[+-])/u, "")) - 30 * 24 * 60 * 60 * 1_000)
+    .toISOString().replace(".000Z", fraction === undefined ? "Z" : `.${fraction}Z`)
+  const compact = (evidence: z.infer<typeof findingEvidenceSchema>): z.infer<typeof findingEvidenceSchema> => {
+    if ("detailsDigest" in evidence) return evidence
+    const { excerpt: _, ...reference } = evidence.reference
+    return { snapshot: evidence.snapshot, reference, summary: Array.from(evidence.summary).slice(0, 120).join(""), detailsDigest: hashJson(evidence) }
+  }
+  return findings.map((finding) => {
+    if (finding.tracking.state !== "closed" || compareInstants(finding.tracking.closedAt, cutoff) > 0) return finding
+    const code = finding.code.kind === "unknown"
+      ? { ...finding.code, lastConclusive: finding.code.lastConclusive === null ? null : compact(finding.code.lastConclusive) }
+      : { ...finding.code, evidence: compact(finding.code.evidence) }
+    const source = finding.tracking.source
+    return findingSchema.parse({ ...finding, evidence: compact(finding.evidence), code,
+      tracking: { ...finding.tracking, source: source.kind === "code-fixed" ? { ...source, evidence: compact(source.evidence) } : source } })
+  })
 }
 
 export function matchVerifiedFindings(input: { state: StateCore; issues: readonly PublishedIssue[]; snapshot: z.infer<typeof snapshotSchema> }) {
@@ -522,7 +545,7 @@ export function buildStateProposal(input: {
   findings = matched.findings
   const allocation = allocateFindingIds({ generation: initial.generation, nextFindingNumber: initial.nextFindingNumber, findings: matched.newIssues })
   findings.push(...allocation.allocated.map(({ id, issue }) => createFinding({ id, generation: initial.generation, issue, snapshot: input.result.snapshot })))
-  const draft = stateCoreSchema.parse({ ...initial, findings, nextFindingNumber: allocation.nextFindingNumber })
+  const draft = stateCoreSchema.parse({ ...initial, findings: compactClosedFindings(findings, input.execution.startedAt), nextFindingNumber: allocation.nextFindingNumber })
   if (input.result.followUp.findings.length && canonicalJson(input.result.followUp.findings) !== canonicalJson(draft.findings)) throw new Error("reported finding state differs from the reducer")
   const fields = { identity: input.identity, inputReceipt: input.inputReceipt, prior: input.prior,
     draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: input.result.snapshot,
