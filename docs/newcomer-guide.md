@@ -1,27 +1,31 @@
 # Prepare to contribute in three hours
 
-This guide helps a senior engineer run ai-code-review, trace a failed result, and review the Segment 3 design before implementation.
+This guide helps a senior engineer run ai-code-review, trace a failed result, understand the CI-native and local-JSONL architecture, and pick up current development cleanly.
 
 ## Follow the three-hour route
 
 1. **0:00-0:45. Run the local product checks.** Follow the [run and debug tutorial](newcomer-tutorial.md). Start with `bun run verify doctor` and `bun run verify --area cli`. These commands need no provider credentials and make no live model or GitHub calls.
 2. **0:45-1:25. Trace a result.** Use the tutorial to inspect the verification evidence and learn which product artifacts distinguish a partial review from a failed review.
-3. **1:25-2:05. Read the architecture explanation.** Follow the local command and GitHub workflow from their public entry points to their output and trust boundaries.
-4. **2:05-3:00. Prepare Segment 3.** Read [the Segment 3 design](segment-3-design.md). Inspect the current comment state in `src/comment.ts` and compare it with the design. Get the design reviewed and approved before changing source code.
+3. **1:25-2:05. Read the architecture explanation.** Follow the local command, GitHub two-job workflow, shared read-only snapshot, and dual-tier storage boundaries in [the architecture explanation](architecture-explanation.md).
+4. **2:05-3:00. Inspect active segment work.** Read [PLAN.md](../PLAN.md#current-state) and [the Segment 3 design](segment-3-design.md#checkpoint-5-capacity-rebuild-and-the-complete-lifecycle) to see what Checkpoints 1 through 4 already implement (`src/state.ts`, `src/comment.ts`, `src/scope.ts`, `src/rechecks.ts`, `src/feedback.ts`), what Checkpoint 5 finishes, and how Segment 4 shifts focus to local JSONL history, concurrent specialist discovery, and eval-driven tuning.
 
 ## Know the current status
 
-The recorded product checks below ran on November 24, 2026. Use [the Segment 3 design](segment-3-design.md) for its current planning status.
+Check `git status --short --branch` and `git log -n 5 --oneline` first so you verify the live checkout. As of the `feat/segment-3` checkpoint state:
 
-| Status | Evidence |
+| Status | Summary |
 | --- | --- |
-| Implemented | Segment 1 passed its recorded acceptance on November 18. Segment 2 merged as pull request #15 on November 22. The product has a local review command, a GitHub Action review and publish flow, and deterministic GitHub-area verification. |
-| Planned | The Segment 3 design is under review. Source implementation has not started. The current comment parser accepts state schema version 1. |
+| Merged on `main` | Segment 1 passed live acceptance on 2026-11-18 (PRs #3, #5). Segment 2 merged on 2026-11-22 (PR #15) with passing deterministic GitHub verification (hosted live acceptance tracked in issue #14). |
+| Implemented on `feat/segment-3` | Segment 3 Checkpoints 1 through 4 (`779ce21`, `d63f9a1`, `66c0197`, `cc95829`): comment state format (`schemaVersion: 2`), confirmed report and checkpoint publication, incremental scope selection, shared 600-second budget and recheck scheduler, authorized PR feedback, and retained-finding matching. |
+| Pending | Segment 3 Checkpoint 5 (30-day closed-history compaction, 40k-code-point / 60k-byte capacity enforcement, damaged-state recovery, and two-layer live acceptance `L1`–`L7` + `G1`–`G3`). Segment 4 (local append-only JSONL history, fixed-case evals, concurrent specialist discovery experiment, prompt and tiered-model tuning) and Segment 5 (versioned release and frictionless independent onboarding). |
 
-On November 24, `bun run verify doctor`, the default `bun run verify` suite, and `bun run verify --area github` passed on `b66f159`. The default suite passed typecheck, tests, SDK lifecycle, Java toolchain, CLI, and snapshot checks. The GitHub area passed its handoff, admission, comment publication, and composite Action journeys. These local checks do not establish provider-backed review or hosted GitHub acceptance.
+Run `bun run verify doctor`, `bun run verify`, and `bun run verify --area github` on your checkout to confirm the deterministic baseline before making changes. Local deterministic checks do not substitute for provider-backed or hosted GitHub evidence.
 
 ## Use the right plan
 
-[The newcomer tutorial](newcomer-tutorial.md) covers running and investigating the product. [The architecture explanation](architecture-explanation.md) explains the existing product. [The Segment 3 design](segment-3-design.md) defines detailed contracts, checkpoints, and acceptance evidence. [PLAN.md](../PLAN.md) holds its short scope, order, and acceptance summary.
+- [The newcomer tutorial](newcomer-tutorial.md) covers running, verifying, and diagnosing the product.
+- [The architecture explanation](architecture-explanation.md) explains the current modules, trust boundaries, and storage boundaries.
+- [The Segment 3 design](segment-3-design.md) defines Segment 3 contracts, checkpoints, and two-layer live acceptance.
+- [PLAN.md](../PLAN.md) is the authority for the foundational architecture, segment order, Segment 4 and Segment 5 scope, and acceptance criteria.
 
-When the plan leaves a product choice open, write the question in the Segment 3 design for the product owner. Do not turn an unresolved preference into an implementation assumption.
+When a design leaves a product choice open, write the question down for the product owner instead of turning an unresolved preference into an implementation assumption.

@@ -65,22 +65,54 @@ The Action separates model credentials from permission to write comments. The Se
 
 ## Understand the design choices
 
-The current PR comment stores a compact summary and the last usable report. Full findings, citations, and traces stay in run artifacts. The Segment 2 design chose this split because comment state must survive after the seven-day artifact retention period. It accepts compact state and a bounded summary to preserve a usable report after later failures.
+The current architecture runs locally through the CLI or inside GitHub Actions
+without a standalone server or database.
 
-The comment parser in `src/comment.ts` accepts schema version 1. Segment 3 source implementation has not started. Its proposed format, behavior, module contracts, and acceptance live in [the Segment 3 implementation plan](segment-3-design.md).
+- **Shared read-only snapshot.** `src/context.ts` prepares fixed text snapshots,
+  numbered patches, and frozen base `REVIEW.md` rules once onto disk outside
+  the target checkout. Discovery, old-finding rechecks, independent
+  verification, and Segment 4's planned concurrent specialist sub-reviewers read
+  this shared material without copying full PR diffs into every prompt.
+- **Dual-tier persistence without a database server.**
+  - **PR-scoped state.** One canonical PR summary comment stores bounded
+    embedded state (`schemaVersion: 2`, implemented on `feat/segment-3` through
+    Checkpoints 1 to 4) so finding IDs, decisions, and checkpoints survive after
+    seven-day Actions artifacts expire. Run artifacts (`handoff`,
+    `replay-export`, `publish-evidence`) carry short-lived transport and
+    diagnostic data only.
+  - **Local durable history (planned in Segment 4).** Local CLI `review` and
+    `eval` runs append immutable JSONL records under a user-local data directory
+    outside any target repository (`~/.local/share/ai-code-review/`). Developers
+    and maintainers keep permanent local history and cross-version comparisons
+    without operating a database.
+- **Bounded PR-comment state and an I/O-free core.** Segment 3 completes the
+  PR-comment state-machine scope for the first release. Checkpoint 5 adds
+  capacity guards, damaged-state recovery, and two-layer live acceptance. Pure
+  state reducers (`src/state.ts`) and core review orchestration
+  (`src/review.ts`) perform no GitHub or storage I/O, keeping state transitions
+  deterministic, testable in memory, and isolated from the comment adapter.
 
 ## Find the owning code
 
 - `src/cli.ts` parses and dispatches local review, PR review, and publish commands.
 - `src/review.ts` owns the local review budget, preparation, analysis, and artifact creation.
-- `src/context.ts` owns Git revision resolution, snapshot preparation, and coverage omissions.
+- `src/context.ts` owns Git revision resolution, shared read-only snapshot preparation, and coverage omissions.
+- `src/scope.ts` owns review fingerprints and incremental-versus-full scope selection.
+- `src/budget.ts` and `src/budget-policy.ts` own the shared 600-second review and 120-second publish deadlines.
 - `src/discovery.ts` connects prompts, worker execution, phase results, and validation.
-- `src/runtime/worker-process.ts` owns the isolated process, deadline enforcement, and shutdown.
-- `src/report.ts` writes the local run records.
+- `src/finding.ts` and `src/rechecks.ts` own due-finding ordering, four-item recheck batching, and current-head recheck validation.
+- `src/feedback.ts` owns the fixed PR feedback command grammar and authorized event selection.
+- `src/state.ts` owns embedded comment state (`schemaVersion: 2`), generation and finding IDs, lifecycle transitions, duplicate links, and checkpoint eligibility without performing Git or network I/O.
+- `src/runtime/worker-process.ts` owns the isolated SDK process, deadline enforcement, and shutdown.
+- `src/report.ts` and `src/finding-report.ts` write local run records and shared finding state categories.
+- `src/github.ts` owns GitHub REST calls, comment pagination, and effective permission reads.
 - `src/pr-review.ts` captures a PR, runs the review, and writes the handoff and replay export.
 - `src/handoff.ts` validates and writes the package passed to publication.
-- `src/publish.ts` validates the package and reconciles the canonical comment.
-- `src/comment.ts` parses and renders the current compact comment state.
+- `src/publish.ts` validates the package and reconciles confirmed report and checkpoint writes on the canonical comment.
+- `src/comment.ts` parses and renders canonical PR comment state (`schemaVersion: 2`).
 - `src/verification/` drives public CLI journeys and saves deterministic evidence.
 
-Start a change at the boundary that owns its input and invariant. For Segment 3, use the module ownership and contracts in [the implementation plan](segment-3-design.md). That plan defines how comment input, feedback, code assessment, tracking state, and checkpoint publication interact.
+Start a change at the boundary that owns its input and invariant. For remaining
+Segment 3 work (Checkpoint 5), use [the Segment 3 design](segment-3-design.md).
+For Segment 4 (local JSONL history, concurrent specialist discovery, and
+eval-driven tuning) and Segment 5, see [PLAN.md](../PLAN.md).

@@ -1,13 +1,17 @@
 # Segment 3: incremental review and finding follow-up
 
 This document defines the Segment 3 product contract, implementation order, and
-acceptance. The implementation does not start until this design is reviewed and approved
-under [CONTRIBUTING.md](../CONTRIBUTING.md).
+acceptance. Checkpoints 1 through 4 are implemented on `feat/segment-3`; Checkpoint 5
+(capacity limits, damaged-state recovery, and two-layer live acceptance) remains
+pending.
 
 Segment 3 adds stable finding identities, code rechecks, author feedback, incremental
-discovery, and confirmed checkpoint publication to the existing PR review flow. It keeps
-the current review and publish commands. It adds no backend, database, automatic fixes,
-generated target tests, fork support, or merge gate.
+discovery, and confirmed checkpoint publication to the existing CI-native PR review
+flow. It keeps the current review and publish commands. Consistent with the
+foundational architecture in [PLAN.md](../PLAN.md#foundational-architecture), it
+adds no backend, database, automatic fixes, generated target tests, fork support,
+or merge gate. Durable local review and evaluation history belongs in Segment 4's
+append-only JSONL store rather than PR comments or short-lived Actions artifacts.
 
 ## Baseline
 
@@ -509,11 +513,14 @@ Use production entry points with temporary Git repositories, the installed SDK a
 scripted provider, injected GitHub adapters, fake clocks, and real child processes.
 Reducer tests alone do not complete a checkpoint. Keep fault injection in test adapters.
 
-Local checks prove rules and injected failures. Checkpoint 5 adds live evidence for
-model judgments, effective permission access, actual comment writes, and confirmed
-checkpoints. Keep these evidence types separate. A live exit code, zero new findings,
-or HTTP success alone does not prove acceptance. Rerun affected checks after a change.
-Reuse results only while their inputs and represented behavior remain unchanged.
+Local checks prove rules and injected failures. Checkpoint 5 separates live evidence into
+two sequential layers: local live-model lifecycle cases (L1 through L7) for full A/B
+model judgments, and hosted GitHub Actions integration cases (G1 through G3) for real
+workflow triggers, effective permission access, actual comment writes, and confirmed
+checkpoints. Keep deterministic, local live-model, and hosted evidence separate. A live
+exit code, zero new findings, or HTTP success alone does not prove acceptance. Rerun
+affected checks after a change. Reuse results only while their inputs and represented
+behavior remain unchanged.
 
 ### Checkpoint 1: state and publication receipts
 
@@ -525,10 +532,10 @@ confirmation and checkpoint publication through the existing review and publish 
 
 | Acceptance row | Deterministic check and required result | Live evidence in checkpoint 5 |
 | --- | --- | --- |
-| State has valid identities and separate code and tracking facts. | Exercise legal and rejected schema and reducer transitions, foreign ownership, forged receipts, duplicate links, and counter limits. Manual closure never changes the code assessment. | R1, R2, R4, R5, R6, and R7 confirm their named transitions. Schema rejection is local only. |
-| IDs survive retry and replay. | Drive first publication and repeated handoffs through the PR dispatcher and publisher. The generation, allocated IDs, counter, and canonical comment ID remain stable. | R1 through R7 check stable finding and comment IDs. Retry and replay faults are local only. |
-| Only complete, confirmed publication advances the checkpoint. | Run complete first discovery with no due findings, partial discovery, and a nonempty due set without recheck results. Only the complete case can advance. Inject crashes around each write, lost responses, changed inputs, and unavailable postchecks. Confirm exact bytes or retain the old checkpoint. | R1 through R7 each require confirmed report and checkpoint writes to pass. Partial results and write faults are local only. |
-| Untrusted input cannot authorize a write. | Reject the wrong PR, run, or attempt, bad package digests, comment injection, symlinks, and forged receipts at the owning boundary. Check secret sentinels in artifacts and rendered output. Rejection preserves the valid comment. | R1 through R7 record the executing workflow and its job bindings. Tampering and rejection cases are local only. |
+| State has valid identities and separate code and tracking facts. | Exercise legal and rejected schema and reducer transitions, foreign ownership, forged receipts, duplicate links, and counter limits. Manual closure never changes the code assessment. | L1, L2, L4, L5, L6, and L7 confirm their named transitions locally with the real model; G1 and G2 confirm initial and deferred transitions on GitHub. Schema rejection is local only. |
+| IDs survive retry and replay. | Drive first publication and repeated handoffs through the PR dispatcher and publisher. The generation, allocated IDs, counter, and canonical comment ID remain stable. | L1 through L7 and G1 through G3 check stable finding and comment IDs. Retry and replay faults are local only. |
+| Only complete, confirmed publication advances the checkpoint. | Run complete first discovery with no due findings, partial discovery, and a nonempty due set without recheck results. Only the complete case can advance. Inject crashes around each write, lost responses, changed inputs, and unavailable postchecks. Confirm exact bytes or retain the old checkpoint. | L1 through L7 and G1 through G3 each require confirmed report and checkpoint writes to pass. Partial results and write faults are local only. |
+| Untrusted input cannot authorize a write. | Reject the wrong PR, run, or attempt, bad package digests, comment injection, symlinks, and forged receipts at the owning boundary. Check secret sentinels in artifacts and rendered output. Rejection preserves the valid comment. | G1 through G3 record the executing workflow and its job bindings. Tampering and rejection cases are local only. |
 
 Run:
 
@@ -560,7 +567,7 @@ discovery range.
 | --- | --- | --- |
 | Partial work does not skip a discovery range. | Use temporary Git repositories and the PR flow for a complete snapshot, a partial snapshot, then a later snapshot. The last run starts at the complete snapshot. Failed or stale publication also retains that boundary. | Local only. |
 | Fallback keeps identity and records its cause. | Exercise changed base and merge base, force-push, missing Git objects, changed fingerprint, and a missing checkpoint. Assert the selected range and first applicable reason without changing finding IDs or saved decisions. | Local only. |
-| Same-head and renamed paths retain required work. | Exercise same head with and without a complete matching snapshot, an empty discovery range with due findings, renames, and missing supporting material. Manifest source SHAs and current-head citations remain correct. Missing material makes coverage incomplete. | R2 and R6 cover same head with a complete checkpoint. R3 covers a rename. Missing material and exceptional fallback are local only. |
+| Same-head and renamed paths retain required work. | Exercise same head with and without a complete matching snapshot, an empty discovery range with due findings, renames, and missing supporting material. Manifest source SHAs and current-head citations remain correct. Missing material makes coverage incomplete. | L2, L6, and G2 cover same head with a complete checkpoint. L3 and G3 cover a rename. Missing material and exceptional fallback are local only. |
 
 Run:
 
@@ -571,8 +578,8 @@ bun run verify --area snapshot
 
 Retain fixture commit SHAs, manifests, selected ranges, fallback reasons, and publication
 records. Pass only when every scope case matches its expected range and coverage and
-the common checks pass. Checkpoint 5 observes normal incremental advancement in R3 and
-R4. Partial snapshots and exceptional fallback conditions remain local-only cases.
+the common checks pass. Checkpoint 5 observes normal incremental advancement in L3, L4,
+and G3. Partial snapshots and exceptional fallback conditions remain local-only cases.
 
 ### Checkpoint 3: shared budget and old-finding rechecks
 
@@ -585,11 +592,11 @@ Update `ENVIRONMENT.md` in this checkpoint to describe the effective policy.
 
 | Acceptance row | Deterministic check and required result | Live evidence in checkpoint 5 |
 | --- | --- | --- |
-| Every due ID has one current result or an explicit gap. | Exercise 0, 1, 4, and 5 due IDs, ordering, duplicate and foreign IDs, stale revisions, missing results, valid `unknown`, and unstarted or interrupted batches. Accept only requested IDs, revisions, snapshots, and citations. Record every missing ID as `unknown` with a `not-run` reason and keep prior evidence. | R1 through R7 record due and conclusive IDs. Four-item and five-item batches and invalid results are local only. |
-| Stage reservations and admission limits hold. | Use a fake clock for all three profiles and early completion. Test batch admission with 29 and 30 seconds remaining and send admission with 14 and 15 seconds remaining. Check the earliest deadline before every send and after backoff. Five IDs require more than one batch. No batch exceeds four items or 90 seconds. | R1, R2, and R3 observe the three profiles. Admission boundaries and multiple batches are local only. |
-| A logical request cannot extend its deadline. | Use the installed SDK with a scripted HTTP provider for delayed headers, slow response bodies, stalled streams, backoff, and transient retries. The complete stream and at most two retries share 60 seconds and the earlier batch, stage, and analysis deadlines. Never resend an accepted prompt or restart a failed batch. | R1 through R7 record request timing and attempts. Deadline faults and retry boundaries are local only. |
+| Every due ID has one current result or an explicit gap. | Exercise 0, 1, 4, and 5 due IDs, ordering, duplicate and foreign IDs, stale revisions, missing results, valid `unknown`, and unstarted or interrupted batches. Accept only requested IDs, revisions, snapshots, and citations. Record every missing ID as `unknown` with a `not-run` reason and keep prior evidence. | L1 through L7 and G1 through G3 record due and conclusive IDs. Four-item and five-item batches and invalid results are local only. |
+| Stage reservations and admission limits hold. | Use a fake clock for all three profiles and early completion. Test batch admission with 29 and 30 seconds remaining and send admission with 14 and 15 seconds remaining. Check the earliest deadline before every send and after backoff. Five IDs require more than one batch. No batch exceeds four items or 90 seconds. | L1, L2, and L3 (and G1, G2, and G3 on GitHub) observe the three profiles. Admission boundaries and multiple batches are local only. |
+| A logical request cannot extend its deadline. | Use the installed SDK with a scripted HTTP provider for delayed headers, slow response bodies, stalled streams, backoff, and transient retries. The complete stream and at most two retries share 60 seconds and the earlier batch, stage, and analysis deadlines. Never resend an accepted prompt or restart a failed batch. | L1 through L7 and G1 through G3 record request timing and attempts. Deadline faults and retry boundaries are local only. |
 | Budget stops preserve evidence and publication safety. | Drive the PR flow with incomplete rechecks, unfinished discovery, an unverified candidate, and more than five verified new findings. Keep explicit coverage gaps and the old checkpoint. Use real child processes and hung descendants to prove analysis stops at 570 seconds, worker cleanup ends by 590, and the parent retains its final 10 seconds. Shortened equivalent clocks may test these boundaries. | Local only. Any naturally incomplete live result fails its acceptance case. |
-| Publish and workflow limits match the policy. | Assert rendered workflow timeouts, the 120-second publish limit, 20-second GitHub request caps, the 110-second operation boundary, and the final evidence reserve. A timeout alone never proves write confirmation. An unavailable postcheck cannot authorize checkpoint advancement. | R1 through R7 retain publication timing and receipts. Exact deadline boundaries are local only. |
+| Publish and workflow limits match the policy. | Assert rendered workflow timeouts, the 120-second publish limit, 20-second GitHub request caps, the 110-second operation boundary, and the final evidence reserve. A timeout alone never proves write confirmation. An unavailable postcheck cannot authorize checkpoint advancement. | G1 through G3 retain hosted publication timing and receipts. Exact deadline boundaries are local only. |
 
 Update the formal request-policy model and its code mapping at this checkpoint. Run it
 for request admission, retry, and deadline behavior. The model covers one serial model
@@ -606,7 +613,7 @@ bun run scripts/check-request-policy-model.ts
 Retain fake-clock traces, SDK request and retry records, model-check output, process
 cleanup records, coverage, and publication results. Pass only when all profiles obey
 their limits, every due ID is accounted for, incomplete work cannot advance the
-checkpoint, and the common checks pass. R1, R2, and R3 later observe the three profiles
+checkpoint, and the common checks pass. L1–L3 and G1–G3 later observe the three profiles
 without a separate paid budget matrix.
 
 ### Checkpoint 4: feedback and matching
@@ -618,11 +625,11 @@ Require independent verification before a code-fixed recurrence can reopen its I
 
 | Acceptance row | Deterministic check and required result | Live evidence in checkpoint 5 |
 | --- | --- | --- |
-| Only valid, authorized feedback changes tracking. | Exercise all six commands and reasons with 0, 240, and 241 Unicode code points. Test malformed or quoted text, missing pages, actor ID mismatch, permission mapping, unauthorized input, and unavailable permission reads. Unavailable input stops before model analysis. Known rejections leave unrelated valid work available. | R2, R4, and R6 cover defer, accept-risk, and reopen with real permissions and actor IDs. Other commands and rejections are local only. |
+| Only valid, authorized feedback changes tracking. | Exercise all six commands and reasons with 0, 240, and 241 Unicode code points. Test malformed or quoted text, missing pages, actor ID mismatch, permission mapping, unauthorized input, and unavailable permission reads. Unavailable input stops before model analysis. Known rejections leave unrelated valid work available. | L2, L4, and L6 cover defer, accept-risk, and reopen with the real model; G2 confirms real GitHub permissions and actor ID on defer. Other commands and rejections are local only. |
 | Repeated and edited feedback has defined effects. | Exercise edits, deletion, duplicate events, timestamp and digest conflicts, no-ops, old generations, and stale revisions. Assert event order and cursor updates. Deleting or invalidating a reply does not undo an accepted decision. Each actual tracking change increments its revision once. | Local only. |
-| Due work follows tracking state. | Drive closure, defer, reopen, and code-fix transitions through the PR flow. Human closure leaves code evidence unchanged. Deferred and reopened findings remain due. Closed findings leave routine rechecks. | R2 confirms deferral, R4 human closure, R5 code-fix closure, and R6 reopening. |
-| Matching keeps root-cause identity. | Exercise a moved root cause, an unrelated edit, a distinct root cause in the same file, human-closed matches, verified and unverified recurrence, duplicate chains, cycles, and reopening. Uncertain or incomplete match input remains pending and blocks checkpoint advancement. | R3 checks relocation, R4 distinct root causes, R5 suppression, and R7 recurrence. Duplicate and uncertain matches are local only. |
-| Reports expose the same state facts. | Compare Markdown, comment, and JSON output for active and closed counts, tracking and code assessment, deferred state, feedback source, due and conclusive IDs, old evidence snapshots, and rejected commands. | R1 through R7 retain all three output forms and their expected state. |
+| Due work follows tracking state. | Drive closure, defer, reopen, and code-fix transitions through the PR flow. Human closure leaves code evidence unchanged. Deferred and reopened findings remain due. Closed findings leave routine rechecks. | L2 and G2 confirm deferral; L4 confirms human closure, L5 code-fix closure, and L6 reopening. |
+| Matching keeps root-cause identity. | Exercise a moved root cause, an unrelated edit, a distinct root cause in the same file, human-closed matches, verified and unverified recurrence, duplicate chains, cycles, and reopening. Uncertain or incomplete match input remains pending and blocks checkpoint advancement. | L3 and G3 check relocation; L4 checks distinct root causes, L5 suppression, and L7 recurrence. Duplicate and uncertain matches are local only. |
+| Reports expose the same state facts. | Compare Markdown, comment, and JSON output for active and closed counts, tracking and code assessment, deferred state, feedback source, due and conclusive IDs, old evidence snapshots, and rejected commands. | L1 through L7 and G1 through G3 retain all three output forms and their expected state. |
 
 Run:
 
@@ -633,9 +640,9 @@ bun run verify --area github
 
 Retain paginated API fixtures, actor and permission observations, before and after state,
 planned due lists, match decisions, and rendered results. Pass only when these records
-prove every table row through the production path and the common checks pass. R2, R4,
-and R6 later confirm real feedback permissions. R4 through R7 confirm suppression,
-code fixes, reopening, and recurrence on current code.
+prove every table row through the production path and the common checks pass. G2 later
+confirms real GitHub feedback permissions. L4 through L7 confirm suppression, code fixes,
+reopening, and recurrence on current code with the real model.
 
 ### Checkpoint 5: capacity, rebuild, and the complete lifecycle
 
@@ -652,9 +659,9 @@ development contracts with their callers. Extend the existing verifier journeys.
 | --- | --- | --- |
 | Retention preserves usable minimum records. | Test the 30-day UTC boundary with a frozen clock, reopening, and incoming duplicate links. Compact only eligible details. Minimum identities, sources, matching data, and reopen commands remain usable. | Local only. |
 | Every intended body respects both limits. | Test below, at, and above 40,000 code points and 60,000 UTF-8 bytes for report, checkpoint, and annotation bodies. Bound encoded input before decoding. Capacity failure never truncates state, drops minimum records, or creates a second comment. | Local only. |
-| Recovery distinguishes absence, damage, and unavailable input. | Drive first use, deletion, damaged owned state, unsupported schema, foreign identity, ambiguous ownership, and partial or failed reads through the dispatcher. Reject unsupported or unsafe input. Rebuild only unambiguous owned damage or confirmed absence. A complete rebuilt run may promote in the same attempt; old-generation commands and replay cannot allocate new IDs. | R1 covers first initialization. Damage, deletion, and rejected or unavailable state are local only. |
-| The final lifecycle survives interrupted publication. | Reuse the checkpoint 1 publisher tests with the final feedback and capacity path. Inject crashes before and after both writes, lost create and update responses, changed comment, feedback or permission, changed head, unavailable postcheck, and repeated handoffs. Confirm exact remote bytes, preserve valid decisions and the old checkpoint when promotion fails, and never overwrite newer work. | Interruption and recovery faults are local only. R1 through R7 confirm the normal two-write path. |
-| The complete Action path keeps trust boundaries. | Exercise review, handoff, publication, cleanup, replay export, and the composite-equivalent runner. Reject tampering and secret sentinels. Preserve the replay allowlist, 64 MiB cap, omission record, and fixed references. Keep review and publish permissions and credentials separate. | R1 through R7 retain hosted workflow, handoff, and publication evidence. R2, R4, and R6 read real permissions. Injected attacks are local only. |
+| Recovery distinguishes absence, damage, and unavailable input. | Drive first use, deletion, damaged owned state, unsupported schema, foreign identity, ambiguous ownership, and partial or failed reads through the dispatcher. Reject unsupported or unsafe input. Rebuild only unambiguous owned damage or confirmed absence. A complete rebuilt run may promote in the same attempt; old-generation commands and replay cannot allocate new IDs. | L1 and G1 cover first initialization. Damage, deletion, and rejected or unavailable state are local only. |
+| The final lifecycle survives interrupted publication. | Reuse the checkpoint 1 publisher tests with the final feedback and capacity path. Inject crashes before and after both writes, lost create and update responses, changed comment, feedback or permission, changed head, unavailable postcheck, and repeated handoffs. Confirm exact remote bytes, preserve valid decisions and the old checkpoint when promotion fails, and never overwrite newer work. | Interruption and recovery faults are local only. L1 through L7 and G1 through G3 confirm the normal two-write path. |
+| The complete Action path keeps trust boundaries. | Exercise review, handoff, publication, cleanup, replay export, and the composite-equivalent runner. Reject tampering and secret sentinels. Preserve the replay allowlist, 64 MiB cap, omission record, and fixed references. Keep review and publish permissions and credentials separate. | G1 through G3 retain hosted workflow, handoff, and publication evidence. G2 reads real GitHub permissions. Injected attacks are local only. |
 
 Run the affected tests while implementing this checkpoint:
 
@@ -681,50 +688,103 @@ verification summaries, reports, cleanup records, and formal evidence. Retain th
 records for the frozen candidate. Proceed to the live cases only when every local row
 and the common checks pass.
 
-#### Seven live lifecycle cases
+#### Two-layer live acceptance
 
-Create or adjust one dedicated private Java acceptance fixture. Root cause A returns
-`null` for an empty collection while the caller continues to iterate. Add root cause B
-in the same service file. It omits a filter and returns orders that should have been
-excluded. Give each root cause its own Java assertion and human code explanation.
+Decouple real-model semantic lifecycle verification from hosted GitHub Actions
+verification so model or prompt issues are diagnosed locally before running hosted
+workflows.
+
+Create or adjust one dedicated Java acceptance fixture (`H1` through `H5`). Root cause A
+returns `null` for an empty collection while the caller continues to iterate. Add root
+cause B in the same service file. It omits a filter and returns orders that should have
+been excluded. Give each root cause its own Java assertion and human code explanation.
 Keep truth labels and controller-only assertions out of model material. Include a normal
-path and inspect every unexpected candidate.
-Build and verify the fixture before the live batch.
+path and inspect every unexpected candidate. Build and verify the fixture before either
+live layer starts.
 
-Use one PR and change it only as the table specifies. Each case must finish complete,
-match the expected code and tracking state, and confirm both its report and complete
-checkpoint. Save that evidence before starting the next case. A reply does not trigger
-a run, so R4's reply and push produce one workflow call. Do not make unrelated PR edits
-during the batch.
+##### Layer 1: seven local live-model lifecycle cases (L1 through L7)
+
+Run `L1` through `L7` locally against the frozen candidate using the real configured
+model, the verified local Git fixture (`H1` through `H5`), and a local stateful GitHub
+adapter driving the production review, handoff, and publish pipeline. Each case must
+finish complete, match the expected code and tracking state, and confirm both its report
+and complete checkpoint before advancing to the next case.
 
 | Case | Fixture action and work profile | Required result |
 | --- | --- | --- |
-| R1, H1 | Open a PR with A and run automatic review. New discovery only. | Discover and independently verify A. Save its full finding ID. Confirm the report and first complete checkpoint. |
-| R2, H1 | Reply `defer` for A without changing code, then run review manually. Old findings only. | A remains open and due. Current evidence says `persists`. Keep the finding ID and canonical comment ID. |
-| R3, H2 | Move or rename A's file while its root cause remains, then push. Old findings and new discovery. | A remains `persists`, its citation follows the current path, and its ID does not change. |
-| R4, H3 | Reply `accept-risk` for A, add B in the same service file, then push. New discovery only after feedback. | Close tracking for A while retaining its last `persists` assessment. Keep A out of due work. Independently discover and verify B under a new ID. |
-| R5, H4 | Fix B while A's code remains unchanged, then push. Old findings and new discovery. | Current evidence marks B `addressed` and closes its original ID. A remains human-closed and is not reopened. |
-| R6, H4 | Reply `reopen` for A without changing code, then run review manually. Old findings only. | A returns to open and due with the same ID. Its current recheck says `persists`. B remains closed as `code-fixed`. |
-| R7, H5 | Reintroduce B's original root cause, then push. Old findings and new discovery. | Recheck A. Discover and independently verify B's recurrence, reopen its original ID, and leave both findings open. |
+| L1, H1 | Start from H1 with A and run initial review. New discovery only. | Discover and independently verify A. Save its full finding ID. Confirm the report and first complete checkpoint. |
+| L2, H1 | Record `defer` for A without changing code, then rerun review. Old findings only. | A remains open and due. Current evidence says `persists`. Keep the finding ID and canonical comment ID. |
+| L3, H2 | Advance to H2 (move or rename A's file while its root cause remains). Old findings and new discovery. | A remains `persists`, its citation follows the current path, and its ID does not change. |
+| L4, H3 | Record `accept-risk` for A and advance to H3 (add B in the same service file). New discovery only after feedback. | Close tracking for A while retaining its last `persists` assessment. Keep A out of due work. Independently discover and verify B under a new ID. |
+| L5, H4 | Advance to H4 (fix B while A's code remains unchanged). Old findings and new discovery. | Current evidence marks B `addressed` and closes its original ID. A remains human-closed and is not reopened. |
+| L6, H4 | Record `reopen` for A without changing code, then rerun review. Old findings only. | A returns to open and due with the same ID. Its current recheck says `persists`. B remains closed as `code-fixed`. |
+| L7, H5 | Advance to H5 (reintroduce B's original root cause). Old findings and new discovery. | Recheck A. Discover and independently verify B's recurrence, reopen its original ID, and leave both findings open. |
 
 `A`, `B`, and `H1` through `H5` are case labels only. Records use full finding IDs and
-Git SHAs. R7 starts with A due. B enters through discovery and must pass independent
-verification and matching before the original B ID can reopen.
+Git SHAs. `L7` starts with A due. B enters through discovery and must pass independent
+verification and matching before the original B ID can reopen. Proceed to Layer 2 only
+after `L1` through `L7` pass on the frozen candidate.
 
-For every case, retain:
+##### Layer 2: three hosted GitHub Actions integration cases (G1 through G3)
 
-- Action SHA, reusable workflow SHA, caller digest, dependency-lock digest, and review
-  fingerprint for the fixed candidate.
-- Run ID and attempt, case ID, full base, head, and merge-base SHAs, input comment digest,
-  feedback versions and effective permissions, selected discovery range, planned due
-  IDs, conclusive IDs, and unknown IDs.
+Push the same verified fixture (`H1` and `H2`) to one dedicated private GitHub
+acceptance repository with immutable pinned workflow and Action SHAs. Before starting
+`G1`, verify that the repository's Actions token ceiling, Secrets/Variables, and model
+endpoint reachability are configured.
+
+Use one PR and change it only as the table specifies. Each case must finish complete,
+match the expected code and tracking state, and confirm both its report and complete
+checkpoint. Save that evidence before starting the next case. Do not make unrelated PR
+edits during the batch.
+
+| Case | Fixture action and work profile | Required result |
+| --- | --- | --- |
+| G1, H1 | Open a PR with A and run automatic `pull_request` review. New discovery only. | Prove pinned Action/workflow execution, two-job secret and permission separation, artifact handoff, initial canonical comment creation, and confirmed report + first complete checkpoint with A verified. |
+| G2, H1 | Reply `defer` for A without changing code, then run review manually via `workflow_dispatch`. Old findings only. | Prove the real `GITHUB_TOKEN` reads effective permissions with the expected actor ID and complete comment pagination. A remains open and due (`persists`), keeping the same finding ID and canonical comment ID. |
+| G3, H2 | Push H2 (move or rename A's file while its root cause remains) for automatic `synchronize` review. Old findings and new discovery. | Prove incremental discovery scope from the confirmed GitHub checkpoint and two-write promotion on an existing comment. A remains `persists`, its citation follows the new path, and both finding ID and canonical comment ID remain continuous. |
+
+##### Hosted execution protocol (human-gated agent workflow)
+
+Run `G1` through `G3` as a human-gated workflow rather than an unsupervised agent loop:
+
+- **Owner preflight (once before `G1`)**: Verify the private acceptance repository's
+  Actions permission ceiling (`Read and write`), configured Secrets
+  (`REVIEW_MODEL_API_KEY`) and Variables (`REVIEW_MODEL_PROVIDER_ID`,
+  `REVIEW_MODEL_BASE_URL`, `REVIEW_MODEL_ID`), provider balance and endpoint
+  reachability, and local `gh` authentication with `repo` and `workflow` scopes. Do not
+  ask an agent to troubleshoot or work around missing repository settings, secrets, or
+  billing.
+- **Agent-executed mechanical steps**: Using existing `git` and `gh` CLI tools, the
+  agent prepares fixture commits `H1` and `H2`, updates and pushes the immutable SHA
+  pins (Action commit, reusable workflow commit, and caller workflow reference), opens
+  the PR (`G1`), posts the exact `/ai-review <FINDING_ID> defer <reason>` comment and
+  triggers `workflow_dispatch` (`G2`), pushes `H2` (`G3`), downloads each run's
+  artifacts, and extracts the canonical comment ID, finding IDs, digests, and timing
+  into the private acceptance record.
+- **Per-step human gate**: Advance only one case at a time (`G1` -> owner check -> `G2`
+  -> owner check -> `G3`). After each hosted run settles, the agent stops and presents
+  the observed state and artifact summary for owner approval before starting the next
+  case. On any failure, partial outcome, or unplanned trigger, stop immediately instead
+  of retrying or editing product code autonomously.
+- **Optional private helper script**: A small script kept in the private acceptance
+  directory (outside this repository) may wrap the preflight checks and post-run
+  artifact download/verification to avoid ad-hoc `gh api` command errors. Do not add a
+  product command for this.
+
+For every live case (`L1`–`L7` and `G1`–`G3`), retain:
+
+- Candidate identity: commit SHA, dependency-lock digest, review fingerprint, and (for
+  `G1`–`G3`) pinned Action SHA, reusable workflow SHA, and caller digest.
+- Case ID, full base, head, and merge-base SHAs, input comment digest, feedback versions
+  and effective permissions, selected discovery range, planned due IDs, conclusive IDs,
+  and unknown IDs, plus (for `G1`–`G3`) Actions run ID and attempt.
 - Logical model requests, transport attempts, token use, timing, cleanup, outcome, and
   any unavailable measurement. Use `null` with a reason when a value cannot be read. Do
   not estimate it.
 - Current code path, line, trigger, and root-cause adjudication for every reported
-  finding. R4 distinguishes A from B. R7 proves B is the same root cause as before.
-- Actual comment ID and complete body, report and checkpoint digests, workflow result,
-  and all available handoff and publication records.
+  finding. `L4` distinguishes A from B. `L7` proves B is the same root cause as before.
+- Canonical comment ID and complete body, report and checkpoint digests, handoff and
+  publication records, and (for `G1`–`G3`) workflow results.
 
 Store the case list and adjudications as ordinary JSON in a private acceptance
 directory. Reuse product artifacts and receipts. Do not add a product command, database,
@@ -733,58 +793,62 @@ of the repository.
 
 #### Batch limits, cost, and stop rules
 
-Plan seven workflow invocations. Count a full review plus publish as one invocation. It
-may include multiple model requests, retries, tool calls, and GitHub operations. Count
-failures, partial results, cancellations, uncertain outcomes, and unplanned automatic
-triggers. The batch limit is eight total invocations, with at most one replacement for
-a diagnosed infrastructure failure.
+Track Layer 1 and Layer 2 as separate ordered batches on the same frozen candidate:
 
-Before the first invocation, record the candidate identity, ordered cases, maximum
+- **Layer 1 (`L1`–`L7`)**: Plan 7 local live-model runs. The batch limit is 8 total runs,
+  with at most 1 replacement for a diagnosed infrastructure or provider outage.
+- **Layer 2 (`G1`–`G3`)**: Plan 3 hosted workflow invocations (counting one review plus
+  publish as one invocation). Count failures, partial results, cancellations, uncertain
+  outcomes, and unplanned automatic triggers. The batch limit is 4 total hosted
+  invocations, with at most 1 replacement for a diagnosed infrastructure failure.
+
+Before starting either live batch, record the candidate identity, ordered cases, maximum
 attempts, and spending limit with its amount and currency in the private batch record.
 Use a provider hard limit when available and retain evidence that it is active. Without
 a hard limit, record the amount and currency at which no new invocation may start.
 Obtain and record the owner's explicit acceptance that the current request may exceed
-that amount and that spending cannot be hard-capped. Do not start the batch without
-this record. Mark actual cost unknown when reliable prices or billing data are
-unavailable. Do not treat request, time, or invocation limits as a currency limit.
+that amount and that spending cannot be hard-capped. Do not start a batch without this
+record. Mark actual cost unknown when reliable prices or billing data are unavailable.
+Do not treat request, time, or invocation limits as a currency limit.
 
-Replace a case only after the infrastructure failure is understood, remote state has
-been read, evidence is saved, the fixture and inputs still match the planned case, and
-the candidate has not changed. Do not use the replacement for a missed finding, wrong
-root-cause match, bad citation, `unknown`, timeout, or failed semantic judgment. Those
-are failed acceptance cases. Do not rerun them to seek a favorable answer.
+Replace a case only after the infrastructure failure is understood, state has been read,
+evidence is saved, the fixture and inputs still match the planned case, and the
+candidate has not changed. Do not use the replacement for a missed finding, wrong
+root-cause match, bad citation, `unknown`, timeout, permission-configuration defect, or
+failed semantic judgment. Those are failed acceptance cases. Do not rerun them to seek a
+favorable answer.
 
 Stop the dependent chain when a prerequisite is partial, failed, or uncertain. Resolve
-an uncertain write by reading and checking the exact remote body before any new paid
-invocation. If a code, prompt, model route, rule, dependency, workflow, caller, or
+an uncertain remote write by reading and checking the exact remote body before any new
+paid invocation. If a code, prompt, model route, rule, dependency, workflow, caller, or
 budget changes, freeze the old batch. Record which evidence no longer applies and
-prepare a new candidate and run scope. At the eighth invocation, stop and report any
-open acceptance row as incomplete.
+prepare a new candidate and run scope. When a batch reaches its invocation limit, stop
+and report any open acceptance row as incomplete.
 
-The theoretical command-time sum is 84 minutes for seven review-plus-publish invocations
-and 96 minutes for eight. These are upper bounds from `600 + 120` seconds per
-invocation, not estimates. Queue time, setup, artifact transfer, and human review are
+The theoretical command-time upper bound for Layer 2 is 36 minutes for 3 hosted
+review-plus-publish invocations and 48 minutes for 4 (from `600 + 120` seconds per
+invocation, not estimates). Queue time, setup, artifact transfer, and human review are
 separate.
 
-Observe each of the three work profiles in the live cases and record planned versus
-completed work, stage durations, model requests, transport attempts, token use, and stop
-reasons. Do not compute a speedup or completion rate from seven cases. Do not run extra
-repeated samples to tune the 600-second limit. Change a limit only after the acceptance
-batch, with the specific limiting operation identified and a new candidate and run
-scope.
+Observe each of the three work profiles in both Layer 1 (`L1`–`L3`) and Layer 2
+(`G1`–`G3`), and record planned versus completed work, stage durations, model requests,
+transport attempts, token use, and stop reasons. Do not compute a speedup or completion
+rate from these cases. Do not run extra repeated samples to tune the 600-second limit.
+Change a limit only after acceptance, with the specific limiting operation identified
+and a new candidate and run scope.
 
 #### Reuse after merge
 
-Use immutable Action and workflow references throughout the batch. Pin both workflow
-jobs to the accepted Action SHA. Pin the fixture caller to the accepted
+Use immutable Action and workflow references throughout Layer 2 (`G1`–`G3`). Pin both
+workflow jobs to the accepted Action SHA. Pin the fixture caller to the accepted
 reusable-workflow SHA. Record all three bindings in the candidate identity.
 
 After merge, compare the merged product source, dependencies, prompts, rules, model
 route, effective budget, workflow permissions, and caller binding with the accepted
 candidate. A merge SHA change alone does not invalidate evidence when the executed
 content and references are identical. If relevant content or binding changed, rerun
-affected local and live evidence. If the affected scope cannot be established, rerun R1
-through R7 under a new batch.
+affected local, Layer 1, and Layer 2 evidence. If the affected scope cannot be
+established, rerun `L1` through `L7` and `G1` through `G3` under a new batch.
 
 If only the commit identity changes the review fingerprint, prove the resulting
 full-range fallback locally before reusing live evidence. Keep the tested Action SHA
@@ -792,12 +856,14 @@ and its content relationship to the merge. Report only the evidence that actuall
 
 #### Checkpoint completion
 
-Checkpoint 5 passes only when its local checks pass, R1 through R7 each have a passing
-record for the same candidate, and the real workflow token reads effective permissions
-with the expected actor ID. Inspect the pinned workflow's permission and secret
-separation. Keep the canonical comment and finding IDs continuous through the batch.
-A partial, failed, blocked, or uncertain case leaves this checkpoint incomplete. Fixture
-tests cannot substitute for hosted evidence.
+Checkpoint 5 passes only when its local deterministic checks pass, `L1` through `L7`
+each have a passing local live-model record for the same frozen candidate, `G1` through
+`G3` each have a passing hosted record for that candidate, and the real workflow token
+reads effective permissions with the expected actor ID in `G2`. Inspect the pinned
+workflow's permission and secret separation. Keep the canonical comment and finding IDs
+continuous within each batch. A partial, failed, blocked, or uncertain case leaves this
+checkpoint incomplete. Local adapter runs (`L1`–`L7`) cannot substitute for hosted
+evidence (`G1`–`G3`).
 
 ## Design decisions and limits
 
@@ -815,8 +881,20 @@ already ended tracking. Discovery still matches against their retained records. 
 unreleased schema has one version 2 read path, which avoids a development-only
 migration and its extra states.
 
-The seven live cases prove the named lifecycle on one fixed fixture. They do not test
-model quality for four findings in one batch, multiple real batches, large-PR
+Decoupling local live-model lifecycle acceptance (`L1`–`L7`) from hosted GitHub Actions
+integration (`G1`–`G3`) preserves full real-model coverage of the A/B lifecycle and real
+hosted coverage of GitHub permissions, pinning, triggers, and comment writes, while
+avoiding a brittle seven-step serial chain over remote workflow runs. These cases do not
+test model quality for four findings in one batch, multiple real batches, large-PR
 throughput, or overall accuracy. Local tests prove the four-item batch boundary and
-multi-batch scheduler behavior. These seven cases do not calibrate the fixed time
-limits. A performance or model-quality study requires a separate scope and budget.
+multi-batch scheduler behavior. These cases do not calibrate the fixed time limits. A
+performance or model-quality study requires a separate scope and budget.
+
+Segment 3 completes the PR-comment state-machine scope for the first release.
+Because a GitHub comment has strict size bounds and no compare-and-swap lock,
+later segments do not add further comment-embedded state protocols or slash
+commands. Segment 4 adds durable local append-only JSONL history outside target
+repositories and focuses on review accuracy, orchestration, and model tuning.
+Because `src/state.ts` and the core review pipeline perform no GitHub or storage
+I/O, state transitions remain deterministic, testable in memory, and decoupled
+from the publication adapter.

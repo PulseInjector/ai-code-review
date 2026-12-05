@@ -61,7 +61,7 @@ The run directory also contains `report.md` for the human-readable result. The f
 
 For a verifier failure, use the verifier's own `summary.json` and the named command's `.stdout.txt` and `.stderr.txt` files. Preserve the evidence before another run. [The verification skill](../.claude/skills/verify-ai-code-review/SKILL.md) describes the evidence contract and the limits of each area.
 
-## Start Segment 3
+## Continue active segment work
 
 Check the checkout before you work:
 
@@ -70,6 +70,6 @@ git status --short --branch
 git rev-parse HEAD
 ```
 
-The recorded starting branch is `feat/segment-3`. Recheck the branch and commit because the checkout can change after this guide was written. Read [the repository rules](../AGENTS.md), [the contributing workflow](../CONTRIBUTING.md), and [the Segment 3 implementation plan](segment-3-design.md).
+Segment 3 Checkpoints 1 through 4 are already implemented on `feat/segment-3` (with schema version 2 state in `src/state.ts` and `src/comment.ts`). Read [the repository rules](../AGENTS.md), [the contributing workflow](../CONTRIBUTING.md), [PLAN.md](../PLAN.md), and [Checkpoint 5 in the Segment 3 design](segment-3-design.md#checkpoint-5-capacity-rebuild-and-the-complete-lifecycle) before changing code.
 
-Inspect `src/comment.ts` and compare its state format with the implementation plan. Review and approve that plan before source changes. Keep all Segment 3 implementation decisions and acceptance updates in that document. Follow its checkpoint order and required checks.
+Run the deterministic suite (`bun run verify` and `bun run verify --area github`) before editing, follow the checkpoint's local and two-layer live (`L1`–`L7`, then human-gated `G1`–`G3`) sequence, and keep all design and acceptance updates recorded in the segment design document. Once Segment 3 merges, move on to Segment 4 (local append-only JSONL history, fixed-case evals, concurrent specialist discovery, and tiered-model tuning) following [PLAN.md](../PLAN.md#segment-4-local-jsonl-history-orchestration-and-eval-driven-tuning).
