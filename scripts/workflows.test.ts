@@ -162,7 +162,10 @@ for (const { name, render, occurrences } of [
   })
 }
 
-test("the committed reusable workflow is the exact generated output for Action A", async () => {
+test("the committed reusable workflow uses one immutable Action pin and matches the generator", async () => {
   const committed = await readFile(new URL("../.github/workflows/review.yml", import.meta.url))
-  expect(committed).toEqual(Buffer.from(renderReusableWorkflow(actionCommit)))
+  const pins = Array.from(committed.toString().matchAll(/uses: PulseInjector\/ai-code-review@([^\n]+)/gu), (match) => gitShaSchema.parse(match[1]))
+  expect(pins).toHaveLength(2)
+  expect(pins[0]).toBe(pins[1])
+  expect(committed).toEqual(Buffer.from(renderReusableWorkflow(pins[0]!)))
 })

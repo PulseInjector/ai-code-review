@@ -181,7 +181,7 @@ test("trigger kinds stay isolated between local and Actions executions", () => {
 })
 
 test("the failure code enum is closed and the failure record is bounded", () => {
-  expect(failureCodeSchema.options).toHaveLength(39)
+  expect(failureCodeSchema.options).toHaveLength(40)
   expect(failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_000) }).message).toHaveLength(2_000)
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_001) })).toThrow()
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "report", message: "x" })).toThrow()
@@ -461,7 +461,7 @@ test("every recoverable failure code yields partial from a checkpoint and failed
 
 test("every other failure code fails the run even after a verified checkpoint with a complete result", () => {
   const failingCodes = failureCodeSchema.options.filter((code) => !recoverableCodes.has(code))
-  expect(failingCodes).toHaveLength(31)
+  expect(failingCodes).toHaveLength(32)
   for (const code of failingCodes) {
     const failure: Failure = { code, stage: "discovery", message: "stopped" }
     expectFailed(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: keptResult, failure, pendingToolPages: 0 }))

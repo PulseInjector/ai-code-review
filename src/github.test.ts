@@ -501,7 +501,7 @@ test("product comments scan every page before absence and enforce the bot author
   expect(reported).toEqual(["7", "7", "7"])
 
   const wrongPull = listFetch({ [pageUrl(1)]: () => jsonResponse([botComment(7, marker(123456789, 18))]) })
-  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [], comments: [] })
+  await expectGitHubError(reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() }), "comment-state-invalid")
 
   const firstPage = Array.from({ length: 100 }, (_, index) => humanComment(index + 1, "discussion"))
   const found = listFetch({
@@ -579,8 +579,11 @@ test("comment ownership requires the complete first marker line and reports fore
       expect(observation.humanMarkerIds).toEqual(expectIds)
     }
   }
-  // Extra text after the marker on the first line means the comment is not the product comment.
-  await trailing(`${marker()} trailing text on the first line`, false, [])
+  // A bot marker with ambiguous ownership cannot authorize a new comment or a rebuild.
+  for (const body of [`${marker()} trailing text on the first line`, `prefix\n${marker()}`, ` ${marker()}`]) {
+    await expectGitHubError(reader({ fetchImpl: async () => jsonResponse([botComment(7, body)]) })
+      .readProductComment({ identity, budget: budget() }), "comment-state-invalid")
+  }
   // An exact first line followed by more lines is owned.
   await trailing(`${marker()}\nPrevious report.`, true, [])
   // A human's exact marker copy is never owned, but its ID stays available for the job summary.
