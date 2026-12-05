@@ -31,7 +31,7 @@ Preconditions:
 ## Gotchas
 
 - Exit code `0` for the legacy form includes `skipped` and `partial`; inspect `result.status` and coverage. The PR and publish forms have their own exit mappings; see the PR review handoff and publish comment feature files.
-- The help text names the subcommands as `bun run src/cli.ts review ...` while the legacy line uses `bun run review -- ...`; both spellings invoke the same entry point.
+- All printed help forms use `bun run src/cli.ts ...`. The documented `bun run review -- ...` commands invoke the same entry point.
 - `--out` must be a new directory outside the target repository.
 - The uncommitted edit must not appear in the snapshot, and Git refs and status must remain unchanged by review.
 - The CLI and snapshot verification areas drive the legacy local form. `bun run verify --area github` covers PR review and publish dispatch through injected adapters. A full live workflow run requires an Actions context.
