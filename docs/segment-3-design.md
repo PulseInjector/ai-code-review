@@ -64,6 +64,15 @@ SDK probe proves that `glob` and `grep` return file results. Model POST redirect
 tests and the request-policy model must still pass. A stalled live request is
 not replaced as an infrastructure failure; its batch remains failed.
 
+Discovery instructions distinguish the selected patch range from the supporting
+merge-base tree. Each `changes[].patch` compares its `sourceSha` with the current
+head. In an incremental review, the merge-base tree can be older than that source.
+Discovery follows the current patches and their affected callers, rather than
+treating every merge-base difference as a new change. A patch with no supported
+new or newly exposed defect produces an empty candidate array. Older defects
+remain subject to the separate due-finding recheck and retained-finding match
+rules. Prompt changes require a new candidate and both live acceptance layers.
+
 ### Finding state
 
 Store code assessment and tracking as separate facts. `code.kind` is `persists`,
