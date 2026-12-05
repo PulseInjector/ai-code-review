@@ -8,6 +8,7 @@ const DEADLINE_HEADER = "x-ai-review-request-deadline"
 // OpenCode's HTTP middleware converts the Web Request back to an Effect request and loses redirect mode.
 export const modelTransportFetch = (input: RequestInfo | URL, init?: RequestInit) => {
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  if (!headers.has(DEADLINE_HEADER)) return fetch(input, init)
   const deadline = Number(headers.get(DEADLINE_HEADER))
   headers.delete(DEADLINE_HEADER)
   const signals = [init?.signal, input instanceof Request ? input.signal : undefined].filter((signal): signal is AbortSignal => signal != null)

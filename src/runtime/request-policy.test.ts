@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createRequestPolicyPlugin, isRetriableRequestError, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
+import { createRequestPolicyPlugin, isRetriableRequestError, modelTransportFetch, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
 import { emptyRequestLedger, REQUEST_LEDGER_CAP, requestLedgerSchema, type RequestLedger, type RequestRecord } from "./contracts"
 
 type Hooks = Record<string, (event: never) => void>
@@ -25,6 +25,28 @@ const requestEvent = (kind: RequestRecord["kind"], sessionId = "session") =>
   ({ sessionID: sessionId, kind, request: { url: `https://provider.test/${kind}/${sessionId}` } })
 const retryEvent = (error: { type: string; status?: number; retryAfterMs?: number }, sessionId = "session", attempt = 2) =>
   ({ sessionID: sessionId, attempt, error, decision: { retry: false } as { retry: false } | { retry: true; delay: number } })
+
+for (const modelRequest of [false, true]) {
+  test(`the shared transport ${modelRequest ? "blocks model" : "allows SDK dependency"} redirects`, async () => {
+    const paths: string[] = []
+    const headers: Headers[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      paths.push(new URL(request.url).pathname)
+      headers.push(request.headers)
+      return paths.length === 1
+        ? new Response(null, { status: 307, headers: { location: "/binary" } })
+        : new Response("dependency bytes")
+    } })
+    try {
+      const response = await modelTransportFetch(`http://127.0.0.1:${server.port}/download`, {
+        ...(modelRequest ? { headers: { "x-ai-review-request-deadline": String(Date.now() + 10_000) } } : {}),
+      })
+      expect(response.status).toBe(modelRequest ? 307 : 200)
+      expect(paths).toEqual(modelRequest ? ["/download"] : ["/download", "/binary"])
+      expect(headers.every((value) => !value.has("x-ai-review-request-deadline"))).toBe(true)
+    } finally { await server.stop(true) }
+  })
+}
 
 describe("request admission", () => {
   test("a late request cannot borrow the next session's stage deadline", async () => {

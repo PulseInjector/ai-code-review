@@ -55,6 +55,15 @@ identity, and publication behavior remain unchanged. A live batch interrupted
 by the direct-route failure stays failed; the repaired product starts a new
 candidate and reruns both required acceptance layers.
 
+The SDK shares its HTTP transport between model requests and dependency
+downloads. Only model requests carry the request-policy deadline header and
+receive the no-redirect rule. Other SDK requests retain standard fetch behavior.
+This allows the SDK's checksum-verified search binary download to follow its
+release redirect. Local HTTP tests prove both redirect paths, and an installed
+SDK probe proves that `glob` and `grep` return file results. Model POST redirect
+tests and the request-policy model must still pass. A stalled live request is
+not replaced as an infrastructure failure; its batch remains failed.
+
 ### Finding state
 
 Store code assessment and tracking as separate facts. `code.kind` is `persists`,

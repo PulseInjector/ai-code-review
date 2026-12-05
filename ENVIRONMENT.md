@@ -27,6 +27,10 @@ own home and configuration directories and does not inherit other ambient
 configuration. Proxy values stay in the process environment, outside run
 inputs and configuration artifacts.
 
+The redirect restriction applies to model requests. SDK dependency downloads
+retain normal redirect handling so the SDK can install its checksum-verified
+search binary for `glob` and `grep` in the isolated runtime.
+
 ## Install and Check
 
 From the repository root:
