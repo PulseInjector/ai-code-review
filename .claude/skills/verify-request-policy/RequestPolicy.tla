@@ -1,26 +1,18 @@
 -------------------- MODULE RequestPolicy --------------------
 EXTENDS Naturals, TLC
 
-CONSTANTS
-  MaxAttempts,
-  ExpectedAttemptLimit,
-  AdmissionMs,
-  InitialRemaining,
-  RetryAfterValues,
-  RetryDelay2,
-  RetryDelay3,
-  ExtraFourthDelay,
-  RetryDelay4
+CONSTANTS MaxAttempts, ExpectedAttemptLimit, AdmissionSeconds, RequestSeconds,
+          InitialRemaining, LaterRemaining, RetryAfterValues,
+          RetryDelay2, RetryDelay3, ExtraFourthDelay, RetryDelay4
 
-ASSUME MaxAttempts \in 1..4
-ASSUME ExpectedAttemptLimit = 3
-ASSUME AdmissionMs = 2
-ASSUME InitialRemaining \in 6..10
+\* Seconds; production milliseconds and fractional boundaries need real-hook tests.
+ASSUME MaxAttempts \in 1..4 /\ ExpectedAttemptLimit = 3
+ASSUME AdmissionSeconds = 15 /\ RequestSeconds = 60
+ASSUME InitialRemaining \in {30, 90}
+ASSUME LaterRemaining \in {InitialRemaining + 30, InitialRemaining + 60}
 ASSUME RetryAfterValues = {0, 3}
-ASSUME RetryDelay2 = 1
-ASSUME RetryDelay3 = 2
+ASSUME RetryDelay2 = 1 /\ RetryDelay3 = 2 /\ RetryDelay4 = 3
 ASSUME ExtraFourthDelay \in BOOLEAN
-ASSUME RetryDelay4 = 3
 
 Errors == {
   [kind |-> "provider.transport", status |-> 0],
@@ -43,17 +35,16 @@ NonRetriableKinds == {
   "provider.invalid-request", "provider.unsupported-operation"
 }
 RetriableStatuses == {429, 500, 502, 503, 504, 529}
-Phases == {"modelCall", "prepared", "inFlight", "retryHook", "done"}
+Phases == {"modelCall", "prepared", "inFlight", "retryHook", "backoff", "done"}
 Outcomes == {"none", "success", "failed", "timeout", "retry-exhausted", "retry-refused"}
 NoError == [kind |-> "none", status |-> 0]
 
-VARIABLES phase, lastAttempt, wireAttempts, retrying, approvals, remaining,
-          pendingError, pendingRetryAfter, lastDelay, outcome, elapsed, admittedRemaining, approvedRemaining
-vars == <<phase, lastAttempt, wireAttempts, retrying, approvals, remaining,
-          pendingError, pendingRetryAfter, lastDelay, outcome, elapsed, admittedRemaining, approvedRemaining>>
-
+VARIABLES s, wireAttempts, approvals
+vars == <<s, wireAttempts, approvals>>
 Max(a, b) == IF a >= b THEN a ELSE b
-NextAttempt == lastAttempt + 1
+Min(a, b) == IF a <= b THEN a ELSE b
+NextAttempt == s.lastAttempt + 1
+Deadline == Min(s.sessionDeadline, s.requestDeadline)
 IsRetriable(error) ==
   /\ error.kind \notin NonRetriableKinds
   /\ (error.kind \in RetriableKinds \/ error.status \in RetriableStatuses)
@@ -62,211 +53,118 @@ DelayFor(attempt, retryAfter) ==
   ELSE IF attempt = 3 THEN Max(RetryDelay3, retryAfter)
   ELSE IF ExtraFourthDelay THEN Max(RetryDelay4, retryAfter) ELSE 0
 HasDelay(attempt) == attempt = 2 \/ attempt = 3 \/ (attempt = 4 /\ ExtraFourthDelay)
+RetryDelay == DelayFor(NextAttempt, s.pendingRetryAfter)
+RetryEligible == IsRetriable(s.pendingError) /\ NextAttempt <= MaxAttempts /\ HasDelay(NextAttempt)
 
 Init ==
-  /\ phase = "modelCall"
-  /\ lastAttempt = 0
-  /\ wireAttempts = 0
-  /\ retrying = FALSE
-  /\ approvals = 0
-  /\ remaining = InitialRemaining
-  /\ pendingError = NoError
-  /\ pendingRetryAfter = 0
-  /\ lastDelay = 0
-  /\ outcome = "none"
-  /\ elapsed = 0
-  /\ admittedRemaining = 0
-  /\ approvedRemaining = 0
+  /\ wireAttempts = 0 /\ approvals = 0
+  /\ s = [phase |-> "modelCall", lastAttempt |-> 0, retrying |-> FALSE, now |-> 0,
+           pendingError |-> NoError, pendingRetryAfter |-> 0, lastDelay |-> 0,
+           outcome |-> "none", activeDeadline |-> InitialRemaining,
+           sessionDeadline |-> 0, requestDeadline |-> 0, backoffUntil |-> 0,
+           admissionSafe |-> TRUE, approvalSafe |-> TRUE, delaySafe |-> TRUE]
 
+\* request-policy.ts: modelHook and phaseFor. The first hook is time zero.
+\* Each synchronous hook is indivisible. An approved retry keeps both deadlines.
 ModelRequest ==
-  /\ phase = "modelCall"
-  /\ phase' = "prepared"
-  /\ IF retrying
-       THEN /\ UNCHANGED lastAttempt
-            /\ UNCHANGED retrying
-       ELSE /\ lastAttempt' = 0
-            /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay, outcome, elapsed, admittedRemaining, approvedRemaining>>
+  /\ s.phase = "modelCall"
+  /\ s' = [s EXCEPT !.phase = "prepared",
+             !.sessionDeadline = IF s.sessionDeadline = 0 THEN s.activeDeadline ELSE s.sessionDeadline,
+             !.requestDeadline = IF s.retrying THEN s.requestDeadline ELSE s.now + RequestSeconds,
+             !.lastAttempt = IF s.retrying THEN s.lastAttempt ELSE 0]
+  /\ UNCHANGED <<wireAttempts, approvals>>
 
+\* opencode-v227.ts: runPhase advances the shared callback while an old session's
+\* late hook may still run. Other sessions' requests and the ledger are excluded.
+AdvancePhase ==
+  /\ s.phase # "done" /\ s.sessionDeadline # 0 /\ s.activeDeadline = InitialRemaining
+  /\ s' = [s EXCEPT !.activeDeadline = LaterRemaining]
+  /\ UNCHANGED <<wireAttempts, approvals>>
+
+\* request-policy.ts: requestHook. Ghost booleans remember violations at sends;
+\* their promises use the ORIGINAL bounds, independently of the current guards.
 SendRequest ==
-  /\ phase = "prepared"
-  /\ NextAttempt <= MaxAttempts
-  /\ remaining >= AdmissionMs
-  /\ (NextAttempt = 1 \/ retrying)
-  /\ phase' = "inFlight"
-  /\ admittedRemaining' = remaining
-  /\ lastAttempt' = NextAttempt
-  /\ wireAttempts' = wireAttempts + 1
-  /\ retrying' = FALSE
-  /\ pendingError' = NoError
-  /\ pendingRetryAfter' = 0
-  /\ UNCHANGED <<approvedRemaining, elapsed, approvals, remaining, lastDelay, outcome>>
+  /\ s.phase = "prepared" /\ NextAttempt <= MaxAttempts
+  /\ s.now + AdmissionSeconds <= Deadline /\ (NextAttempt = 1 \/ s.retrying)
+  /\ wireAttempts' = wireAttempts + 1 /\ UNCHANGED approvals
+  /\ s' = [s EXCEPT !.phase = "inFlight", !.lastAttempt = NextAttempt,
+             !.admissionSafe = @ /\ s.now + AdmissionSeconds <= Min(InitialRemaining, RequestSeconds),
+             !.delaySafe = @ /\ (NextAttempt = 1 \/ s.now >= s.backoffUntil),
+             !.retrying = FALSE, !.pendingError = NoError,
+             !.pendingRetryAfter = 0, !.lastDelay = 0, !.backoffUntil = 0]
 
-RejectRequestCap ==
-  /\ phase = "prepared"
-  /\ NextAttempt > MaxAttempts
-  /\ phase' = "done"
-  /\ outcome' = "retry-exhausted"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
-RejectAdmission ==
-  /\ phase = "prepared"
-  /\ NextAttempt <= MaxAttempts
-  /\ remaining < AdmissionMs
-  /\ phase' = "done"
-  /\ outcome' = "timeout"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
-RejectUnapprovedRetry ==
-  /\ phase = "prepared"
-  /\ NextAttempt > 1
-  /\ ~retrying
-  /\ NextAttempt <= MaxAttempts
-  /\ remaining >= AdmissionMs
-  /\ phase' = "done"
-  /\ outcome' = "failed"
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, retrying, approvals, remaining,
-                 pendingError, pendingRetryAfter, lastDelay>>
-
-ReturnSuccess ==
-  /\ phase = "inFlight"
-  /\ remaining > 0
-  /\ phase' = "done"
-  /\ outcome' = "success"
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, retrying, approvals, remaining,
-                 pendingError, pendingRetryAfter, lastDelay>>
-
+Stop(result) ==
+  /\ s' = [s EXCEPT !.phase = "done", !.outcome = result, !.retrying = FALSE]
+  /\ UNCHANGED <<wireAttempts, approvals>>
+RejectRequestCap == s.phase = "prepared" /\ NextAttempt > MaxAttempts /\ Stop("retry-exhausted")
+RejectAdmission == s.phase = "prepared" /\ NextAttempt <= MaxAttempts /\
+                   s.now + AdmissionSeconds > Deadline /\ Stop("timeout")
+RejectUnapprovedRetry == s.phase = "prepared" /\ NextAttempt > 1 /\ ~s.retrying /\
+                        NextAttempt <= MaxAttempts /\ s.now + AdmissionSeconds <= Deadline /\ Stop("failed")
+ReturnSuccess == s.phase = "inFlight" /\ s.now < Deadline /\ Stop("success")
 ReturnError(error, retryAfter) ==
-  /\ phase = "inFlight"
-  /\ error \in Errors
-  /\ retryAfter \in RetryAfterValues
-  /\ phase' = "retryHook"
-  /\ pendingError' = error
-  /\ pendingRetryAfter' = retryAfter
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, retrying, approvals, remaining,
-                 lastDelay, outcome>>
+  /\ s.phase = "inFlight" /\ error \in Errors /\ retryAfter \in RetryAfterValues
+  /\ s' = [s EXCEPT !.phase = "retryHook", !.pendingError = error, !.pendingRetryAfter = retryAfter]
+  /\ UNCHANGED <<wireAttempts, approvals>>
+RejectNonRetriable == s.phase = "retryHook" /\ ~IsRetriable(s.pendingError) /\ Stop("failed")
+RejectRetryCap == s.phase = "retryHook" /\ IsRetriable(s.pendingError) /\
+                  NextAttempt > MaxAttempts /\ Stop("retry-exhausted")
+RejectRetryDelay == s.phase = "retryHook" /\ IsRetriable(s.pendingError) /\
+                   NextAttempt <= MaxAttempts /\ ~HasDelay(NextAttempt) /\ Stop("retry-refused")
+RejectRetryDeadline == s.phase = "retryHook" /\ RetryEligible /\
+                      s.now + RetryDelay + AdmissionSeconds > Deadline /\ Stop("timeout")
 
-RejectNonRetriable ==
-  /\ phase = "retryHook"
-  /\ ~IsRetriable(pendingError)
-  /\ phase' = "done"
-  /\ outcome' = "failed"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
-RejectRetryCap ==
-  /\ phase = "retryHook"
-  /\ IsRetriable(pendingError)
-  /\ (NextAttempt > MaxAttempts \/ lastAttempt >= MaxAttempts)
-  /\ phase' = "done"
-  /\ outcome' = "retry-exhausted"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
-RejectRetryDelay ==
-  /\ phase = "retryHook"
-  /\ IsRetriable(pendingError)
-  /\ NextAttempt <= MaxAttempts
-  /\ lastAttempt < MaxAttempts
-  /\ ~HasDelay(NextAttempt)
-  /\ phase' = "done"
-  /\ outcome' = "retry-refused"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
-RejectRetryDeadline ==
-  /\ phase = "retryHook"
-  /\ IsRetriable(pendingError)
-  /\ NextAttempt <= MaxAttempts
-  /\ lastAttempt < MaxAttempts
-  /\ HasDelay(NextAttempt)
-  /\ remaining < DelayFor(NextAttempt, pendingRetryAfter) + AdmissionMs
-  /\ phase' = "done"
-  /\ outcome' = "timeout"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<approvedRemaining, admittedRemaining, elapsed, lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                 pendingRetryAfter, lastDelay>>
-
+\* request-policy.ts: retryHook only approves a delay; it does not sleep.
 ApproveRetry ==
-  /\ phase = "retryHook"
-  /\ IsRetriable(pendingError)
-  /\ NextAttempt <= MaxAttempts
-  /\ lastAttempt < MaxAttempts
-  /\ HasDelay(NextAttempt)
-  /\ remaining >= DelayFor(NextAttempt, pendingRetryAfter) + AdmissionMs
-  /\ phase' = "modelCall"
-  /\ approvedRemaining' = remaining
-  /\ retrying' = TRUE
-  /\ approvals' = approvals + 1
-  /\ remaining' = remaining - DelayFor(NextAttempt, pendingRetryAfter)
-  /\ lastDelay' = DelayFor(NextAttempt, pendingRetryAfter)
-  /\ UNCHANGED <<admittedRemaining, elapsed, lastAttempt, wireAttempts, pendingError, pendingRetryAfter, outcome>>
+  /\ s.phase = "retryHook" /\ RetryEligible
+  /\ s.now + RetryDelay + AdmissionSeconds <= Deadline
+  /\ approvals' = approvals + 1 /\ UNCHANGED wireAttempts
+  /\ s' = [s EXCEPT !.phase = "backoff", !.retrying = TRUE,
+             !.lastDelay = RetryDelay, !.backoffUntil = s.now + RetryDelay,
+             !.approvalSafe = @ /\ s.now + RetryDelay + AdmissionSeconds <= Min(InitialRemaining, RequestSeconds)]
 
-Done ==
-  /\ phase = "done"
-  /\ UNCHANGED vars
-
+\* SDK delay completion is a separate step. Tick may also run AFTER this step
+\* and before either retry hook, requiring another admission check.
+FinishBackoff ==
+  /\ s.phase = "backoff" /\ s.now >= s.backoffUntil
+  /\ s' = [s EXCEPT !.phase = "modelCall"]
+  /\ UNCHANGED <<wireAttempts, approvals>>
 Tick ==
-  /\ phase \in {"prepared", "inFlight", "retryHook"}
-  /\ remaining > 0
-  /\ remaining' = remaining - 1
-  /\ elapsed' = elapsed + 1
-  /\ UNCHANGED <<phase, lastAttempt, wireAttempts, retrying, approvals,
-                  pendingError, pendingRetryAfter, lastDelay, outcome, admittedRemaining, approvedRemaining>>
-Expire ==
-  /\ phase # "done"
-  /\ remaining = 0
-  /\ phase' = "done"
-  /\ outcome' = "timeout"
-  /\ retrying' = FALSE
-  /\ UNCHANGED <<lastAttempt, wireAttempts, approvals, remaining, pendingError,
-                  pendingRetryAfter, lastDelay, elapsed, admittedRemaining, approvedRemaining>>
-
-Next == Tick \/ Expire \/ ModelRequest \/ SendRequest \/ RejectRequestCap \/ RejectAdmission \/
-        RejectUnapprovedRetry \/ ReturnSuccess \/
+  /\ s.phase # "done" /\ s.requestDeadline # 0 /\ s.now < LaterRemaining
+  /\ s' = [s EXCEPT !.now = @ + 1]
+  /\ UNCHANGED <<wireAttempts, approvals>>
+\* Abstract transport expiry; fetch/header/stream behavior needs scripted tests.
+Expire == s.phase = "inFlight" /\ s.now >= Deadline /\ Stop("timeout")
+Done == s.phase = "done" /\ UNCHANGED vars
+Next == Tick \/ AdvancePhase \/ ModelRequest \/ SendRequest \/ RejectRequestCap \/
+        RejectAdmission \/ RejectUnapprovedRetry \/ ReturnSuccess \/
         (\E error \in Errors, retryAfter \in RetryAfterValues : ReturnError(error, retryAfter)) \/
-        RejectNonRetriable \/
-        RejectRetryCap \/ RejectRetryDelay \/ RejectRetryDeadline \/ ApproveRetry \/ Done
+        RejectNonRetriable \/ RejectRetryCap \/ RejectRetryDelay \/ RejectRetryDeadline \/
+        ApproveRetry \/ FinishBackoff \/ Expire \/ Done
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-  /\ phase \in Phases
-  /\ lastAttempt \in 0..MaxAttempts
-  /\ wireAttempts \in 0..(ExpectedAttemptLimit + 1)
-  /\ retrying \in BOOLEAN
-  /\ approvals \in Nat
-  /\ remaining \in 0..InitialRemaining
-  /\ pendingError \in Errors \cup {NoError}
-  /\ pendingRetryAfter \in RetryAfterValues
-  /\ lastDelay \in Nat
-  /\ outcome \in Outcomes
-
+  /\ s.phase \in Phases /\ s.outcome \in Outcomes
+  /\ s.lastAttempt \in 0..MaxAttempts /\ wireAttempts \in 0..(ExpectedAttemptLimit + 1)
+  /\ s.retrying \in BOOLEAN /\ approvals \in 0..MaxAttempts
+  /\ s.now \in 0..LaterRemaining
+  /\ s.pendingError \in Errors \cup {NoError} /\ s.pendingRetryAfter \in RetryAfterValues
+  /\ s.lastDelay \in 0..3 /\ s.backoffUntil \in 0..(LaterRemaining + 3)
+  /\ s.activeDeadline \in {InitialRemaining, LaterRemaining}
+  /\ s.sessionDeadline \in {0, InitialRemaining, LaterRemaining}
+  /\ s.requestDeadline \in 0..(LaterRemaining + RequestSeconds)
+  /\ s.admissionSafe \in BOOLEAN /\ s.approvalSafe \in BOOLEAN /\ s.delaySafe \in BOOLEAN
 AttemptLimit == wireAttempts <= ExpectedAttemptLimit
 OnlyApprovedRetries == wireAttempts <= approvals + 1
-AdmissionWindow == wireAttempts > 0 => admittedRemaining >= AdmissionMs
+AdmissionWindow == s.admissionSafe
 RetryApprovalHasEvidence ==
-  retrying =>
-    /\ phase \in {"modelCall", "prepared"}
-    /\ IsRetriable(pendingError)
-    /\ approvedRemaining >= AdmissionMs
+  /\ s.approvalSafe
+  /\ s.retrying => /\ s.phase \in {"backoff", "modelCall", "prepared"}
+                    /\ IsRetriable(s.pendingError)
 RetryDelayHonored ==
-  retrying =>
-    /\ lastDelay >= DelayFor(lastAttempt + 1, pendingRetryAfter)
-    /\ lastDelay >= pendingRetryAfter
-PolicyInvariant ==
-  /\ AttemptLimit
-  /\ OnlyApprovedRetries
-  /\ AdmissionWindow
-  /\ RetryApprovalHasEvidence
-  /\ RetryDelayHonored
-  /\ elapsed + remaining <= InitialRemaining
-
+  /\ s.delaySafe
+  /\ s.retrying => s.lastDelay >= DelayFor(s.lastAttempt + 1, s.pendingRetryAfter)
+DeadlineIdentity == s.requestDeadline \in {0, RequestSeconds} /\ s.sessionDeadline \in {0, InitialRemaining}
+PolicyInvariant == AttemptLimit /\ OnlyApprovedRetries /\ AdmissionWindow /\
+                   RetryApprovalHasEvidence /\ RetryDelayHonored /\ DeadlineIdentity
 ===============================================================
