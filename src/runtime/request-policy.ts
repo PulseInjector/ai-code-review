@@ -1,11 +1,20 @@
 import { Plugin } from "@opencode/plugin"
 import type { Failure } from "../pr-contracts"
 import { REQUEST_LEDGER_CAP, type PhaseKind, type RequestLedger, type RequestRecord } from "./contracts"
+import { requestLimits } from "../budget-policy"
 
-export const MODEL_ADMISSION_MS = 2_000
+export const MODEL_ADMISSION_MS = 15_000
+const DEADLINE_HEADER = "x-ai-review-request-deadline"
 // OpenCode's HTTP middleware converts the Web Request back to an Effect request and loses redirect mode.
-export const modelTransportFetch = (input: RequestInfo | URL, init?: RequestInit) =>
-  fetch(input, { ...init, redirect: "manual", keepalive: false })
+export const modelTransportFetch = (input: RequestInfo | URL, init?: RequestInit) => {
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  if (!headers.has(DEADLINE_HEADER)) return fetch(input, init)
+  const deadline = Number(headers.get(DEADLINE_HEADER))
+  headers.delete(DEADLINE_HEADER)
+  const signals = [init?.signal, input instanceof Request ? input.signal : undefined].filter((signal): signal is AbortSignal => signal != null)
+  if (deadline > 0) signals.push(AbortSignal.timeout(Math.max(1, Math.floor(deadline - Date.now()))))
+  return fetch(input, { ...init, headers, signal: AbortSignal.any(signals), redirect: "manual", keepalive: false })
+}
 const RETRY_DELAYS_MS = [1_000, 2_000] as const
 const MAX_ATTEMPTS = 3
 const RETRIABLE_STATUSES = new Set([429, 500, 502, 503, 504, 529])
@@ -42,7 +51,7 @@ export class RequestPolicyStop extends Error {
   }
 }
 
-type CallSlot = { lastAttempt: number; retrying: boolean; record?: RequestRecord }
+type CallSlot = { lastAttempt: number; retrying: boolean; logicalCall?: number; deadline?: number; record?: RequestRecord }
 
 export type RequestPolicy = {
   plugin: Plugin.Plugin
@@ -59,17 +68,26 @@ export function createRequestPolicyPlugin(options: {
   wallTime?: () => string
   now?: () => number
   suppressTitle?: boolean
+  limits?: { requestMs: number; sendAdmissionMs: number }
 }): RequestPolicy {
   const { ledger, phase, onChange } = options
   const wallTime = options.wallTime ?? (() => new Date().toISOString())
   const now = options.now ?? (() => Date.now())
+  const limits = options.limits ?? requestLimits
   let sequence = 0
+  let logicalCall = 0
   const slots = new Map<string, CallSlot>()
   // http.response carries the same Request instance http.request observed, so each response closes
   // its own attempt. Concurrent requests in one session can never land on each other's records.
   const openRecords = new WeakMap<object, RequestRecord>()
   const activeRetryKind = new Map<string, "primary" | "compaction">()
   const stops = new Map<string, { code: Failure["code"]; error?: SessionRequestError; message?: string }>()
+  const phases = new Map<string, PhaseState>()
+  const phaseFor = (sessionId: string): PhaseState => {
+    let state = phases.get(sessionId)
+    if (state === undefined) { state = { ...phase() }; phases.set(sessionId, state) }
+    return state
+  }
   const stopRequest = (event: { sessionID: string; kind: RequestRecord["kind"] }, code: Failure["code"], message: string): never => {
     stops.set(event.sessionID, { code, message })
     onChange()
@@ -86,10 +104,13 @@ export function createRequestPolicyPlugin(options: {
     return slot
   }
   const modelHook = (event: { sessionID: string; kind: RequestRecord["kind"] }): void => {
+    phaseFor(event.sessionID)
     const slot = slotFor(event.sessionID, event.kind)
     // The SDK prepares each primary attempt anew. Keep the slot when the retry hook authorized it.
     if (!slot.retrying) {
       slot.lastAttempt = 0
+      slot.deadline = now() + limits.requestMs
+      slot.logicalCall = ++logicalCall
       delete slot.record
     }
     if (event.kind === "primary" || event.kind === "compaction") activeRetryKind.set(event.sessionID, event.kind)
@@ -100,13 +121,15 @@ export function createRequestPolicyPlugin(options: {
     if (event.kind === "generate") {
       stopRequest(event, "model-config", "standalone model generation is not supported by the review runtime")
     }
-    const state = phase()
+    const state = phaseFor(event.sessionID)
     const slot = slotFor(event.sessionID, event.kind)
+    slot.deadline ??= now() + limits.requestMs
+    const deadline = Math.min(slot.deadline, state.deadlineEpochMs)
     const attempt = slot.lastAttempt + 1
     if (attempt > MAX_ATTEMPTS) {
       stopRequest(event, "retry-exhausted", "a logical model call cannot exceed three attempts on the wire")
     }
-    if (now() + MODEL_ADMISSION_MS > state.deadlineEpochMs) {
+    if (now() + limits.sendAdmissionMs > deadline) {
       stopRequest(event, stageTimeoutCode(state.phase), "the active phase deadline stops a new model request")
     }
     if (attempt > 1 && !slot.retrying) {
@@ -122,6 +145,8 @@ export function createRequestPolicyPlugin(options: {
       sessionId: event.sessionID,
       kind: event.kind,
       attempt,
+      logicalCall: slot.logicalCall ?? ++logicalCall,
+      deadlineEpochMs: Math.floor(deadline),
       startedAt: wallTime(),
       finishedAt: null,
       status: null,
@@ -136,6 +161,9 @@ export function createRequestPolicyPlugin(options: {
       stops.delete(event.sessionID)
     }
     if (typeof event.request === "object" && event.request !== null) openRecords.set(event.request, record)
+    if (event.request instanceof Request) {
+      event.request.headers.set(DEADLINE_HEADER, String(deadline))
+    }
     onChange()
   }
 
@@ -194,9 +222,9 @@ export function createRequestPolicyPlugin(options: {
       event.decision = { retry: false }
       return
     }
-    const state = phase()
+    const state = phaseFor(event.sessionID)
     const delay = Math.max(RETRY_DELAYS_MS[delayIndex]!, event.error.retryAfterMs ?? 0)
-    if (now() + delay + MODEL_ADMISSION_MS > state.deadlineEpochMs) {
+    if (now() + delay + limits.sendAdmissionMs > Math.min(state.deadlineEpochMs, slot?.deadline ?? now() + limits.requestMs)) {
       stops.set(event.sessionID, { code: stageTimeoutCode(state.phase), error: event.error })
       event.decision = { retry: false }
       return

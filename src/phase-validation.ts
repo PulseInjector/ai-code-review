@@ -64,5 +64,11 @@ export async function validateVerificationValue(raw: unknown, candidates: Candid
     throw new Error(`verification candidate IDs do not match discovery output (${details})`)
   }
   await validateReferences(verifications.flatMap((verification) => verification.evidence), materialReader(validation, materialDirectory))
+  for (const verification of verifications) {
+    if (verification.decision !== "keep" || !validation.retainedFindingIds?.length) continue
+    if (verification.match === undefined) throw new Error("verified candidate requires a root-cause match decision against retained findings")
+    if (validation.matchInputComplete === false && verification.match.kind !== "unknown") throw new Error("incomplete matching material requires an unknown match")
+    if (verification.match.kind === "existing" && !validation.retainedFindingIds.includes(verification.match.findingId)) throw new Error("candidate match names a foreign finding")
+  }
   return verifications
 }

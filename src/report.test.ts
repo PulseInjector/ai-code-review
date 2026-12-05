@@ -1,3 +1,4 @@
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { createRunArtifacts, renderMarkdown } from "./report"
 import { candidateSchema, verificationSchema, type Candidate, type Verification } from "./contracts"
@@ -8,10 +9,11 @@ import { emptyRequestLedger, runtimeResultSchema } from "./runtime/contracts"
 const sha = "a".repeat(40)
 const context: ContextManifest = {
   snapshot: { baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha },
+  scope: scopeFixture({ baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha }), fingerprintInput: fingerprintFixture(),
   status: "complete",
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 },
   files: [],
-  changes: [{ status: "M", newPath: "src/A.java", included: true }],
+  changes: [{ sourceSha: sha, status: "M", newPath: "src/A.java", included: true }],
   coverage: { includedPaths: ["src/A.java"], omittedPaths: [] },
 }
 
@@ -28,7 +30,7 @@ test("renders a complete zero-finding review with explicit snapshot and coverage
   const artifacts = createRunArtifacts(common)
   expect(artifacts.result.status).toBe("complete")
   expect(artifacts.markdown).toContain(`base \`${sha}\``)
-  expect(artifacts.markdown).toContain("No verified findings.")
+  expect(artifacts.markdown).toContain("No new verified findings.")
   expect(artifacts.markdown).toContain("Included paths: 1.")
 })
 
@@ -43,7 +45,7 @@ test("marks omitted material partial and model errors failed without publishing 
   expect(renderMarkdown(failed.result)).toContain("model unavailable")
 })
 
-test("local assembly names rejected candidates as unverified and the PR reducer accepts them", () => {
+test("local assembly treats rejected candidates as conclusive verification", () => {
   const candidate: Candidate = candidateSchema.parse({
     id: "C-1",
     changeLocation: { side: "head", path: "src/A.java", startLine: 1, endLine: 1, excerpt: "class A {}" },
@@ -63,7 +65,7 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
     ...common,
     runId,
     discovery: {
-      candidates: [candidate], verifications: [verification], issues: [], unknownCandidateIds: [], unreportedCandidateIds: [],
+      rechecks: [], candidates: [candidate], verifications: [verification], issues: [], unknownCandidateIds: [], unreportedCandidateIds: [],
       versions: { discoverPrompt: "b".repeat(64), verifyPrompt: "c".repeat(64) },
       runtime: runtimeResultSchema.parse({
         status: "complete", sessions: [], usage: { kind: "known", inputTokens: 0, outputTokens: 0 },
@@ -73,8 +75,8 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
       }),
     },
   })
-  expect(artifacts.result.status).toBe("partial")
-  expect(artifacts.result.coverage.unverifiedCandidateIds).toEqual([candidate.id])
+  expect(artifacts.result.status).toBe("complete")
+  expect(artifacts.result.coverage.unverifiedCandidateIds).toEqual([])
   const result = prReviewResultSchema.parse(artifacts.result)
   const execution = localExecutionSchema.parse({
     kind: "local", reviewRunId: runId, trigger: { kind: "local" },
@@ -88,5 +90,5 @@ test("local assembly names rejected candidates as unverified and the PR reducer 
   })
   expect(reduced.kind).toBe("reduced")
   if (reduced.kind !== "reduced") throw new Error("the valid rejected-candidate result was rejected")
-  expect(reduced.review).toMatchObject({ kind: "reviewed", status: "partial" })
+  expect(reduced.review).toMatchObject({ kind: "reviewed", status: "complete" })
 })

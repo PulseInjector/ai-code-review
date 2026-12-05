@@ -18,7 +18,7 @@ test("parses the minimal review contracts", () => {
   expect(parseCandidate(candidate).id).toBe("C-1")
   expect(parseVerification(verification).decision).toBe("keep")
   expect(parseReviewResult({
-    runId: "run-1",
+    runId: "run-1", scope: null,
     snapshot,
     status: "complete",
     issues: [{ candidate, verification }],
@@ -59,7 +59,7 @@ test("verification output has unique candidate IDs and a fixed limit", () => {
 
 test("rejects published issues without a matching keep decision", () => {
   const result = {
-    runId: "run-1",
+    runId: "run-1", scope: null,
     snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
     status: "complete",
     issues: [{ candidate, verification: { ...verification, candidateId: "C-2" } }],

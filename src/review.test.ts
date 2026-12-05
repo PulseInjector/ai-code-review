@@ -33,7 +33,7 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
     status: "complete",
     sessions: [
       { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
+      ...Array.from({ length: Math.max(1, Math.ceil(verifications.length / 4)) }, (_, index) => ({ name: index === 0 ? "verify" : `verify-${index}`, status: "complete" as const, text: JSON.stringify({ verifications: verifications.slice(index * 4, index * 4 + 4) }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 })),
     ],
     usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
     checkpointSequence: 1, submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 },
@@ -51,7 +51,7 @@ test("writes replayable reports and exact verified evidence from a fixed snapsho
     if (deadlines === undefined) throw new Error("the review must pass absolute phase deadlines to the worker")
     expect(deadlines.analysisStopEpochMs).toBeGreaterThan(Date.now())
     expect(deadlines.prepareInitEpochMs).toBeLessThanOrEqual(deadlines.analysisStopEpochMs)
-    expect(options.timeoutMs).toBeLessThanOrEqual(300_000)
+    expect(options.timeoutMs).toBeLessThanOrEqual(600_000)
     return completed([candidate], [keep])
   } })
   expect(run.artifacts.result.status).toBe("complete")

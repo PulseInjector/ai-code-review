@@ -1,5 +1,7 @@
+import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
+import { initializeState } from "./state"
 import { expect, test } from "bun:test"
-import { canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
+import { assertCommentCapacity, canRebuildOwnedComment, COMMENT_CODE_POINT_LIMIT, canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
 import type { CodeReference } from "./contracts"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 
@@ -10,14 +12,14 @@ const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "c".repeat(40) }
 const digest = "d".repeat(64)
 function rawState(status: "complete" | "partial" = "complete") {
-  return { schemaVersion: 1, identity, lastReport: { status, snapshot, execution, resultDigest: digest, completedAt: instant, issues: [],
+  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 2, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
     coverage: { included: 2, omitted: 0, unverified: 0, unpublished: 0 }, usage: { kind: "known", inputTokens: 10, outputTokens: 20 }, durationMs: 25, summarized: false },
-  lastPublishedRun: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
+  lastAttempt: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest, artifactDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
 }
 const state = (status: "complete" | "partial" = "complete") => commentStateSchema.parse(rawState(status))
 const reference: CodeReference = { side: "head", path: "src/OrderService.java", startLine: 42, endLine: 45, excerpt: "return null;" }
 function issue(ordinal: number, text = "reason", path = reference.path) {
-  return { ordinal, trigger: text, consequence: text, rootCause: text, verification: text,
+  return { ordinal, findingId: null, trigger: text, consequence: text, rootCause: text, verification: text,
     location: { kind: "inline", side: "head", path, startLine: 42, endLine: 45 }, summarized: false }
 }
 function withIssues(issues: ReturnType<typeof issue>[]): CommentState {
@@ -46,13 +48,46 @@ test("renderer state round trips exactly and is deterministic", () => {
   expect(first).toContain(`/blob/${snapshot.headSha}/src/OrderService.java#L42-L45`)
 })
 
+test.each([-1, 0, 1])("whole-comment capacity checks both exact boundaries (%i)", (delta) => {
+  const ascii = "a".repeat(COMMENT_CODE_POINT_LIMIT + delta)
+  const unicode = "界".repeat(COMMENT_BYTE_LIMIT / 3 - 1) + "a".repeat(3 + delta)
+  if (delta <= 0) expect(() => assertCommentCapacity(ascii)).not.toThrow()
+  else expect(() => assertCommentCapacity(ascii)).toThrow("code points")
+  if (delta <= 0) expect(() => assertCommentCapacity(unicode)).not.toThrow()
+  else expect(() => assertCommentCapacity(unicode)).toThrow("UTF-8 bytes")
+})
+
+test("a valid state with oversized visible ASCII is rejected by the whole-comment code-point limit", () => {
+  const raw = state()
+  raw.lastReport!.completedAt = `2026-11-21T10:00:00.${"0".repeat(9_000)}Z`
+  const block = encodeStateBlock(raw)
+  const body = `${markerLine(identity)}\n${"x".repeat(30_000)}\n\n${block}`
+  expect(Buffer.byteLength(body)).toBeLessThan(COMMENT_BYTE_LIMIT)
+  expect(Array.from(body).length).toBeGreaterThan(COMMENT_CODE_POINT_LIMIT)
+  expect(() => parseStateBlock(body, identity)).toThrow("code points")
+})
+
+test("only unambiguous owned damage authorizes rebuilding", () => {
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\nbroken`, identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), nextFindingNumber: 0 }), identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 1 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 3 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), identity: { ...identity, pr: 18 } }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, ["502"])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n${markerLine(identity)}`, identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v3\nx\n-->`, identity, [])).toBe(false)
+})
+
 const zeroVisible = (status: "complete" | "partial") => `${markerLine(identity)}
 
 ## AI code review
 
 Repository: owner&#47;repo. PR 17.
 
-${status === "partial" ? "Partial review. No verified findings in the completed work." : "Complete review. No verified findings."}
+Previous finding IDs and decisions are unavailable: no saved state was found (first use or deleted comment).
+
+${status === "partial" ? "Partial review. No verified findings in the completed work." : "Complete review. No new verified findings."}
 
 Covered base: ${snapshot.baseSha}. Covered head: ${snapshot.headSha}.
 
@@ -60,20 +95,27 @@ Covered base: ${snapshot.baseSha}. Covered head: ${snapshot.headSha}.
 
 Coverage: 2 included, 0 omitted, 0 unverified, 0 unpublished.
 Usage: 10 input tokens, 20 output tokens.
-Duration: 25 ms.`
+Duration: 25 ms.
+
+Discovery range: ${snapshot.mergeBaseSha}..${snapshot.headSha} (full; no-checkpoint).
+No additional fallback conditions.
+Review fingerprint: ${scopeFixture(snapshot).reviewFingerprint}.
+Prior checkpoint: none.`
 
 test.each(["complete", "partial"] as const)("%s zero findings has its exact visible golden text", (status) => {
   expect(renderCommentBody(state(status)).split("\n\n<!-- ai-code-review-state:v1")[0]).toBe(zeroVisible(status))
 })
 
 test("failed publication has its exact visible golden text", () => {
-  const failed = commentStateSchema.parse({ ...rawState(), lastReport: null, lastPublishedRun: { status: "failed", execution,
-    snapshot: null, resultDigest: null, freshness: { kind: "not-reviewed" }, failure: { code: "artifact-missing", stage: "publish", message: "No artifact exists." } } })
+  const failed = commentStateSchema.parse({ ...rawState(), lastReport: null, lastAttempt: { status: "failed", execution,
+    snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" }, failure: { code: "artifact-missing", stage: "publish", message: "No artifact exists." } } })
   expect(renderCommentBody(failed).split("\n\n<!-- ai-code-review-state:v1")[0]).toBe(`${markerLine(identity)}
 
 ## AI code review
 
 Repository: owner&#47;repo. PR 17.
+
+Previous finding IDs and decisions are unavailable: no saved state was found (first use or deleted comment).
 
 Review failed. This run has no usable report.
 Failure: No artifact exists&#46;
@@ -84,8 +126,8 @@ This run did not review the current PR.
 })
 
 test("retained reports show their own status, commit, and run", () => {
-  const failed = commentStateSchema.parse({ ...rawState(), lastPublishedRun: { status: "failed", execution: { ...execution, reviewRunId: "gh-1234-2", attempt: 2,
-    runUrl: "https://github.com/owner/repo/actions/runs/1234/attempts/2" }, snapshot: null, resultDigest: null,
+  const failed = commentStateSchema.parse({ ...rawState(), lastAttempt: { status: "failed", execution: { ...execution, reviewRunId: "gh-1234-2", attempt: 2,
+    runUrl: "https://github.com/owner/repo/actions/runs/1234/attempts/2" }, snapshot: null, resultDigest: null, artifactDigest: null,
   freshness: { kind: "not-reviewed" }, failure: { code: "artifact-missing", stage: "publish", message: "No artifact exists." } } })
   const body = renderCommentBody(failed)
   expect(body).toContain("### Last usable report")
@@ -94,19 +136,19 @@ test("retained reports show their own status, commit, and run", () => {
 })
 
 test.each([
-  ["wrong schema", (s: ReturnType<typeof rawState>) => ({ ...s, schemaVersion: 2 })],
+  ["wrong schema", (s: ReturnType<typeof rawState>) => ({ ...s, schemaVersion: 1 })],
   ["wrong repository ID", (s: ReturnType<typeof rawState>) => ({ ...s, identity: { ...s.identity, repositoryId: "00123" } })],
   ["wrong PR", (s: ReturnType<typeof rawState>) => ({ ...s, identity: { ...s.identity, pr: 0 } })],
   ["missing report", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: null })],
-  ["wrong URL origin", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, execution: { ...execution, runUrl: "https://evil.invalid/" } } })],
+  ["wrong URL origin", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, execution: { ...execution, runUrl: "https://evil.invalid/" } } })],
   ["wrong URL repository", (s: ReturnType<typeof rawState>) => ({ ...s, identity: { ...identity, repository: "other/repo" } })],
-  ["wrong URL attempt", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, execution: { ...execution, runUrl: "https://github.com/owner/repo/actions/runs/1234/attempts/2" } } })],
-  ["wrong run ID", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, execution: { ...execution, reviewRunId: "gh-1234-2" } } })],
-  ["local trigger", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, execution: { ...execution, trigger: { kind: "local" } } } })],
+  ["wrong URL attempt", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, execution: { ...execution, runUrl: "https://github.com/owner/repo/actions/runs/1234/attempts/2" } } })],
+  ["wrong run ID", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, execution: { ...execution, reviewRunId: "gh-1234-2" } } })],
+  ["local trigger", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, execution: { ...execution, trigger: { kind: "local" } } } })],
   ["bad SHA", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, snapshot: { ...snapshot, headSha: "x".repeat(40) } } })],
   ["non-GitHub SHA", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, snapshot: { ...snapshot, headSha: "a".repeat(64) } } })],
-  ["missing digest", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, resultDigest: undefined } })],
-  ["missing snapshot", (s: ReturnType<typeof rawState>) => ({ ...s, lastPublishedRun: { ...s.lastPublishedRun, snapshot: null } })],
+  ["missing digest", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, resultDigest: undefined } })],
+  ["missing snapshot", (s: ReturnType<typeof rawState>) => ({ ...s, lastAttempt: { ...s.lastAttempt, snapshot: null } })],
   ["conflicting report digest", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, resultDigest: "e".repeat(64) } })],
   ["conflicting report status", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, status: "partial" } })],
   ["noncontinuous ordinals", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, issues: [issue(2)] } })],
@@ -119,8 +161,8 @@ test.each([
   ["duplicate IDs", (s: ReturnType<typeof rawState>) => ({ ...s, duplicateCommentIds: ["9", "9"] })],
   ["negative extra duplicates", (s: ReturnType<typeof rawState>) => ({ ...s, additionalDuplicateCount: -1 })],
   ["completion before start", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: { ...s.lastReport, completedAt: "2026-11-21T09:59:59Z" } })],
-  ["failed without failure", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: null, lastPublishedRun: { status: "failed", execution, freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null } })],
-  ["skipped without reason", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: null, lastPublishedRun: { status: "skipped", execution, freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: digest } })],
+  ["failed without failure", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: null, lastAttempt: { status: "failed", execution, freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null } })],
+  ["skipped without reason", (s: ReturnType<typeof rawState>) => ({ ...s, lastReport: null, lastAttempt: { status: "skipped", execution, freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: digest, artifactDigest: digest } })],
 ])("parsed state rejects %s", (_name, mutate) => {
   const value = mutate(rawState())
   expect(() => parseStateBlock(rawBody(value), identity)).toThrow()
@@ -222,7 +264,7 @@ test("oversized visible citations become digests of the canonical original refer
   expect(parseStateBlock(rendered.body)).toEqual(rendered.state)
 })
 
-test("maximum legal identities, URLs, IDs, and failure text fit the minimal retained state", () => {
+test("oversized retained metadata fails without shrinking the previous report", () => {
   const maxIdentity = identitySchema.parse({ repositoryId: "9".repeat(20), repository: `${"o".repeat(39)}/${"r".repeat(100)}`, pr: 2_147_483_647 })
   const maxTime = "2026-11-21T23:59:59.999999999+14:00"
   const prior = actionsExecutionSchema.parse({ ...execution, triggeredAt: maxTime, startedAt: maxTime, trigger: { kind: "pull-request", action: "ready_for_review" }, workflowRunId: "9".repeat(20), reviewRunId: `gh-${"9".repeat(20)}-999999`, attempt: 999_999,
@@ -230,12 +272,11 @@ test("maximum legal identities, URLs, IDs, and failure text fit the minimal reta
   const current = actionsExecutionSchema.parse({ ...prior, attempt: 1_000_000, reviewRunId: `gh-${"9".repeat(20)}-1000000`, runUrl: runUrl(maxIdentity, { ...prior, attempt: actionsExecutionSchema.parse({ ...prior, attempt: 1_000_000, reviewRunId: `gh-${"9".repeat(20)}-1000000` }).attempt }) })
   const maximum = commentStateSchema.parse({ ...rawState(), identity: maxIdentity,
     lastReport: { ...rawState().lastReport, execution: prior, completedAt: maxTime, durationMs: Number.MAX_SAFE_INTEGER, coverage: { included: Number.MAX_SAFE_INTEGER, omitted: Number.MAX_SAFE_INTEGER, unverified: 8, unpublished: 8 }, usage: { kind: "known", inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }, issues: Array.from({ length: 5 }, (_, i) => ({ ...issue(i + 1, ""), summarized: true, location: { kind: "artifact", referenceDigest: digest } })), summarized: true },
-    lastPublishedRun: { status: "failed", execution: current, snapshot, resultDigest: digest, freshness: { kind: "not-reviewed" }, failure: { code: "github-unavailable", stage: "publish", message: "\u0000".repeat(2_000) } },
+    lastAttempt: { status: "failed", execution: current, snapshot, resultDigest: digest, artifactDigest: digest, freshness: { kind: "not-reviewed" }, failure: { code: "github-unavailable", stage: "publish", message: "\u0000".repeat(2_000) } },
     duplicateCommentIds: Array.from({ length: 20 }, (_, i) => `${"9".repeat(18)}${String(i + 1).padStart(2, "0")}`), additionalDuplicateCount: Number.MAX_SAFE_INTEGER })
-  const rendered = renderComment(maximum)
-  expect(parseStateBlock(rendered.body)).toEqual(rendered.state)
-  expect(Buffer.byteLength(canonicalJson(rendered.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
-  expect(rendered.state.lastReport).not.toBeNull()
+  const original = canonicalJson(maximum)
+  expect(() => renderComment(maximum)).toThrow("minimal comment state")
+  expect(canonicalJson(maximum)).toBe(original)
 })
 
 test("unexpected minimal serialization overflow fails and preserves its input report", () => {
@@ -299,11 +340,11 @@ test("noncanonical base64url trailing bits and invalid UTF-8 cannot enter state"
 test("the bounded summary reserves enough room for a stale annotation without changing the report", () => {
   const original = withIssues(Array.from({ length: 5 }, (_, i) => issue(i + 1, "\u0000".repeat(240))))
   const initial = renderComment(original)
-  const stale = commentStateSchema.parse({ ...initial.state, lastPublishedRun: { ...initial.state.lastPublishedRun,
+  const stale = commentStateSchema.parse({ ...initial.state, lastAttempt: { ...initial.state.lastAttempt,
     freshness: { kind: "stale", observedBase: "e".repeat(40), observedHead: "f".repeat(40), reason: "base-and-head-changed" } } })
   const annotated = renderComment(stale)
   expect(annotated.state.lastReport).toEqual(initial.state.lastReport)
-  expect(annotated.state.lastPublishedRun.execution).toEqual(initial.state.lastPublishedRun.execution)
-  expect(annotated.state.lastPublishedRun.resultDigest).toBe(initial.state.lastPublishedRun.resultDigest)
+  expect(annotated.state.lastAttempt.execution).toEqual(initial.state.lastAttempt.execution)
+  expect(annotated.state.lastAttempt.resultDigest).toBe(initial.state.lastAttempt.resultDigest)
   expect(Buffer.byteLength(canonicalJson(annotated.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
 })

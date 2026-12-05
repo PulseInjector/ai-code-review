@@ -1,3 +1,10 @@
+import { findingIdSchema } from "./identity"
+import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
+import { commentIdSchema } from "./identity"
+import { canonicalJson, parseStateBlock } from "./comment"
+import { hashProductSources, readProductCommit } from "./product-identity"
+import { publishReview } from "./publish"
+import { GitHubError, type ProductComment, type GitHubPublisher } from "./github"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdirSync } from "node:fs"
 import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
@@ -128,7 +135,7 @@ beforeAll(async () => {
 afterAll(async () => { await rm(root, { recursive: true, force: true }) })
 
 const localExecution = () => readExecutionContext({}, freshBudget(), { fetch: failingFetch }).then((resolved) => resolved.execution)
-const testModelIdentity = () => ({ providerId: "test", modelId: "reviewer" })
+const testModelIdentity = () => ({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
 const failingModel = (): never => { throw new Error("the model credential must not load before included changes are proven") }
 
 function trackFixedRepository(reader: GitHubReader, dispose = (fixed: FixedRepository) => fixed.dispose()) {
@@ -266,7 +273,7 @@ test("a PR review reproduces the local review over the same fixed objects", asyn
   expect(JSON.parse(JSON.stringify(handoff.result.identity))).toEqual({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 })
   expect(handoff.result.backup).toEqual({ kind: "absent" })
   expect(handoff.manifest.config?.kind).toBe("product-default")
-  expect(handoff.manifest.model).toEqual({ providerId: "test", modelId: "reviewer" })
+  expect(handoff.manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
   expect(handoff.manifest.artifactName).toBeNull()
   expect(String(handoff.manifest.captured?.mergeBaseSha)).toBe(local.artifacts.result.snapshot.mergeBaseSha)
 
@@ -430,7 +437,7 @@ test("a missing captured object fails preparation as snapshot-fetch and invents 
   expect(outcome.handoffDirectory).toBe(join(out, "handoff"))
 })
 
-test("a previous owned comment backs up bounded bytes and a read failure degrades to unavailable", async () => {
+test("damaged state rebuilds while unavailable or oversized input preserves bounded backups", async () => {
   const execution = await localExecution()
   const body = `${marker}\nPrevious report text.`
   const present = apiFetch({
@@ -480,7 +487,7 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(truncatedOutcome.outcome.kind).toBe("reviewed")
+  expect(truncatedOutcome.outcome.kind).toBe("failed")
   const truncatedBody = (JSON.parse(await readFile(join(root, "backup-truncated", "replay", "previous-comment.json"), "utf8")) as { body: string }).body
   expect(Buffer.byteLength(truncatedBody, "utf8")).toBeLessThanOrEqual(60_000)
   // The character straddling the cap is dropped whole, so the cut stays clean.
@@ -513,7 +520,7 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(crossOriginOutcome.outcome.kind).toBe("reviewed")
+  expect(crossOriginOutcome.outcome.kind).toBe("failed")
   expect((await readHandoff(join(root, "backup-cross-origin"))).result.backup).toEqual({ kind: "unavailable", code: "comment-list-limit" })
 
   const unavailable = apiFetch({
@@ -529,9 +536,9 @@ test("a previous owned comment backs up bounded bytes and a read failure degrade
     budget: freshBudget(),
     runWorker: worker,
   })
-  expect(unavailableOutcome.outcome.kind).toBe("reviewed")
+  expect(unavailableOutcome.outcome.kind).toBe("failed")
   expect((await readHandoff(join(root, "backup-unavailable"))).result.backup).toEqual({ kind: "unavailable", code: "github-unavailable" })
-  expect(unavailableOutcome.exitCode).toBe(0)
+  expect(unavailableOutcome.exitCode).toBe(1)
   expect(unavailable.requests.filter((url) => url === COMMENTS_URL)).toHaveLength(3)
 })
 
@@ -732,7 +739,7 @@ test("an all-omitted change reviews without ever loading the model credential", 
     expect(outcome.outcome.result.issues).toHaveLength(0)
     expect(outcome.outcome.result.coverage.omittedPaths).toContain("secrets/token.txt")
     expect(outcome.exitCode).toBe(0)
-    expect((await readHandoff(join(root, "all-omitted"))).manifest.model).toEqual({ providerId: "test", modelId: "reviewer" })
+    expect((await readHandoff(join(root, "all-omitted"))).manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
@@ -977,7 +984,7 @@ test("a real hung worker finishes inside the run budget and exports no sentinels
         apiKey: "model-sentinel-key",
         model: { providerID: "scripted", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "stalled" },
       }),
-      modelIdentity: () => ({ providerId: "scripted", modelId: "stalled" }),
+      modelIdentity: () => ({ providerId: "scripted", modelId: "stalled", endpoint: "https://example.invalid/v1" }),
       budget: createBudget(systemClock, 20_000),
     })
     const elapsed = Date.now() - started
@@ -1264,3 +1271,434 @@ test.each(["skipped", "preparation-failed"] as const)("a captured canonical body
   expect(saved.body).toBe(body)
   expect(saved.receipt.bodyDigest).toBe(sha256(body))
 })
+
+test("the PR dispatcher keeps the last confirmed complete range through partial, failed and stale publications", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "segment-3-pr-scope-"))
+  const fixtureRepo = join(directory, "repo")
+  const fixtureOrigin = join(directory, "origin.git")
+  const git = (...args: string[]) => {
+    const child = Bun.spawnSync(["git", "-C", fixtureRepo, ...args], { stdout: "pipe", stderr: "pipe" })
+    if (child.exitCode !== 0) throw new Error(new TextDecoder().decode(child.stderr))
+    return new TextDecoder().decode(child.stdout).trim()
+  }
+  await mkdir(fixtureRepo)
+  git("init", "--quiet", "--initial-branch=main")
+  git("config", "user.name", "Scope Test")
+  git("config", "user.email", "scope@example.invalid")
+  const commit = (message: string) => { git("add", "-A"); git("commit", "--quiet", "-m", message); return git("rev-parse", "HEAD") }
+  try {
+    await writeFile(join(fixtureRepo, "A.java"), "class A { int n = 0; }\n")
+    await writeFile(join(fixtureRepo, "B.java"), "class B { int n = 0; }\n")
+    await writeFile(join(fixtureRepo, "review.config.json"), JSON.stringify({ maxChangedFiles: 1, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }))
+    const base = commit("base")
+    await writeFile(join(fixtureRepo, "A.java"), "class A { int n = 1; }\n")
+    const firstHead = commit("H1 complete")
+    await writeFile(join(fixtureRepo, "A.java"), "class A { int n = 2; }\n")
+    await writeFile(join(fixtureRepo, "B.java"), "class B { int n = 2; }\n")
+    const secondHead = commit("H2 partial")
+    await writeFile(join(fixtureRepo, "A.java"), "class A { int n = 3; }\n")
+    const thirdHead = commit("H3 later")
+    const cloned = Bun.spawnSync(["git", "clone", "--bare", "--quiet", fixtureRepo, fixtureOrigin], { stdout: "pipe", stderr: "pipe" })
+    if (cloned.exitCode !== 0) throw new Error(new TextDecoder().decode(cloned.stderr))
+    let currentHead = firstHead
+    let currentExecution = scopeExecution("1000")
+    let comments: ProductComment[] = []
+    let writes = 0
+    let failWrite = false
+    let staleAfterWrite = false
+    const api: FetchLike = async (input) => {
+      const url = String(input)
+      if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+      if (url === PULLS_URL) return jsonResponse(pullFixture(base, currentHead))
+      if (url === COMMENTS_URL) return jsonResponse(comments.map((comment) => ({ id: Number(comment.id), body: comment.body,
+        created_at: comment.createdAt, updated_at: comment.updatedAt, user: botUser })))
+      throw new Error(`unexpected scope API read ${url}`)
+    }
+    const reader = createGitHubReader({ GITHUB_TOKEN: "local-test-token" }, { fetch: api, gitRemoteUrl: () => fixtureOrigin })
+    const github: GitHubPublisher = {
+      ...reader,
+      async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+        runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+        attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+      async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-${currentExecution.attempt}`,
+        workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+      async writeComment(input) {
+        writes++
+        if (failWrite) throw new GitHubError("injected write failure", "github-forbidden", 403)
+        const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "501"), authorId: botUser.id.toString(), authorLogin: botUser.login,
+          body: input.body, createdAt: "2026-12-02T00:00:00Z", updatedAt: "2026-12-02T00:00:00Z" }
+        comments = [saved]
+        if (staleAfterWrite) currentHead = thirdHead
+        return { kind: "confirmed", comment: { ...saved } }
+      },
+    }
+    const firstReview = async (label: string, model = () => configuration) => {
+      const stdout: string[] = []
+      const out = join(directory, label)
+      const exit = await dispatchCommand(["review", "--repository", REPOSITORY, "--pr", "17", "--out", out], {
+        env: {}, stdout: (line) => stdout.push(line), stderr: () => {},
+        prDependencies: async (_command, budget) => ({ github, execution: currentExecution, progress: () => {}, budget,
+          model, modelIdentity: testModelIdentity, runWorker: async () => completed([], []), productCommit: await readProductCommit() }),
+      })
+      expect(exit).toBe(0)
+      expect(stdout).toHaveLength(1)
+      const handoff = await readHandoff(out)
+      const manifest = JSON.parse(await readFile(join(out, "replay", "manifest.json"), "utf8"))
+      return { out, handoff, manifest }
+    }
+    const publish = async (out: string) => publishReview({ kind: "publish", repository: REPOSITORY, pr: 17,
+      packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, { github, execution: currentExecution,
+      progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources() })
+    const first = await firstReview("H1")
+    expect(first.manifest.scope).toMatchObject({ kind: "full", fromSha: base, fallbackReason: "no-checkpoint" })
+    expect((await publish(first.out)).exitCode).toBe(0)
+    expect(writes).toBe(2)
+    const firstState = parseStateBlock(comments[0]!.body)
+    expect(firstState.lastCompleteSnapshot?.snapshot.headSha).toBe(firstHead)
+    currentExecution = scopeExecution("1001")
+    currentHead = secondHead
+    const partial = await firstReview("H2")
+    expect(partial.handoff.result.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial" } })
+    expect(partial.manifest.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: secondHead })
+    expect((await publish(partial.out)).exitCode).toBe(0)
+    expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).toEqual(firstState.lastCompleteSnapshot)
+    currentExecution = scopeExecution("1002")
+    currentHead = thirdHead
+    const later = await firstReview("H3")
+    expect(later.manifest.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: thirdHead })
+    failWrite = true
+    expect((await publish(later.out)).exitCode).toBe(1)
+    expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).toEqual(firstState.lastCompleteSnapshot)
+    failWrite = false
+    currentExecution = scopeExecution("1003")
+    currentHead = secondHead
+    const stale = await firstReview("stale")
+    staleAfterWrite = true
+    expect((await publish(stale.out)).publication).toMatchObject({ kind: "published", freshness: { kind: "stale" } })
+    expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).toEqual(firstState.lastCompleteSnapshot)
+    staleAfterWrite = false
+    currentExecution = scopeExecution("1004")
+    currentHead = firstHead
+    const same = await firstReview("same", failingModel)
+    expect(same.handoff.result.outcome.kind).toBe("skipped")
+    expect(same.manifest.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: firstHead })
+    expect(same.manifest.changes).toEqual([])
+    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-pr-lifecycle.json"), `${JSON.stringify({ base, firstHead, secondHead, thirdHead,
+      manifests: [first.manifest, partial.manifest, later.manifest, stale.manifest, same.manifest], state: parseStateBlock(comments[0]!.body) }, null, 2)}\n`)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+function scopeExecution(id: string) {
+  return actionsExecutionSchema.parse({ kind: "actions", reviewRunId: `gh-${id}-1`, workflowRunId: id, attempt: 1,
+    trigger: { kind: "manual" }, triggeredAt: "2026-12-02T00:00:00Z", startedAt: "2026-12-02T00:00:00Z",
+    runUrl: `https://github.com/${REPOSITORY}/actions/runs/${id}` })
+}
+
+test("the PR flow rechecks the same head and closes a code-fixed finding without changing its ID", async () => {
+  let currentExecution = scopeExecution("2000")
+  let head = commits.defectSha
+  let comments: ProductComment[] = []
+  let unknown = false
+  const observations: unknown[] = []
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, head))
+    if (url === COMMENTS_URL) return jsonResponse(comments.map((comment) => ({ id: Number(comment.id), body: comment.body,
+      created_at: comment.createdAt, updated_at: comment.updatedAt, user: botUser })))
+    throw new Error(`unexpected recheck API read ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "local-test" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-${currentExecution.attempt}`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "601"), authorId: String(botUser.id), authorLogin: botUser.login,
+        body: input.body, createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const journey = async (label: string) => {
+    const out = join(root, `c3-${label}`)
+    const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
+        if (!options.recheck) return completed([candidate], [keep])
+        observations.push({ profile: options.phaseDeadlines?.profile, due: options.recheck.due.map(({ id }) => id) })
+        const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+          text: JSON.stringify({ results: options.recheck.due.map((finding) => ({ findingId: finding.id, trackingRevision: finding.trackingRevision,
+            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: "checked current code",
+            evidence: unknown ? [] : [{ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt }] })) }) }]
+        if (options.prompts.length) sessions.push(...completed([], []).sessions)
+        return { ...completed([], []), sessions }
+      },
+    })
+    expect(outcome.outcome.kind).toBe("reviewed")
+    const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
+      github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
+    })
+    expect(publication.exitCode).toBe(0)
+    return { outcome, state: parseStateBlock(comments[0]!.body), out }
+  }
+  const first = await journey("first")
+  const originalId = first.state.findings[0]!.id
+  currentExecution = scopeExecution("2001")
+  const same = await journey("same")
+  expect(same.state.findings[0]?.id).toBe(originalId)
+  expect(same.state.findings[0]?.code.kind).toBe("persists")
+  expect(same.state.lastCompleteSnapshot?.execution.reviewRunId).toBe(currentExecution.reviewRunId)
+  expect(observations).toEqual([{ profile: "old-only", due: [originalId] }])
+  unknown = true
+  currentExecution = scopeExecution("2002")
+  const incomplete = await journey("unknown")
+  expect(incomplete.state.findings[0]?.code).toMatchObject({ kind: "unknown", notRun: false })
+  expect(incomplete.state.lastCompleteSnapshot).toEqual(same.state.lastCompleteSnapshot)
+  unknown = false
+  head = commits.fixSha
+  currentExecution = scopeExecution("2003")
+  const fixed = await journey("fixed")
+  expect(fixed.state.findings[0]).toMatchObject({ id: originalId, tracking: { state: "closed", reason: "code-fixed" }, code: { kind: "addressed" } })
+  const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+  if (destination) await writeFile(join(destination, "checkpoint-3-pr-rechecks.json"), JSON.stringify({ observations, states: [first.state, same.state, incomplete.state, fixed.state] }, null, 2))
+})
+
+test("the production PR lifecycle applies authorized feedback before due work and preserves root-cause identity", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "segment-3-feedback-"))
+  const fixtureRepo = join(directory, "repo")
+  const fixtureOrigin = join(directory, "origin.git")
+  await mkdir(fixtureRepo)
+  const git = (...args: string[]) => {
+    const child = Bun.spawnSync(["git", "-C", fixtureRepo, ...args], { stdout: "pipe", stderr: "pipe" })
+    if (child.exitCode !== 0) throw new Error(new TextDecoder().decode(child.stderr))
+    return new TextDecoder().decode(child.stdout).trim()
+  }
+  git("init", "--quiet", "--initial-branch=main")
+  git("config", "user.name", "Feedback Test"); git("config", "user.email", "feedback@example.invalid")
+  const commit = (message: string) => { git("add", "-A"); git("commit", "--quiet", "-m", message); return git("rev-parse", "HEAD") }
+  await writeFile(join(fixtureRepo, "Service.java"), "Object a = List.of();\nObject b = List.of();\n")
+  const base = commit("base")
+  await writeFile(join(fixtureRepo, "Service.java"), "Object a = null;\nObject b = List.of();\n")
+  const h1 = commit("root A")
+  git("mv", "Service.java", "Moved.java")
+  const h2 = commit("move A")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = null;\n")
+  const h3 = commit("root B")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = List.of();\n")
+  const h4 = commit("fix B")
+  await writeFile(join(fixtureRepo, "Moved.java"), "Object a = null;\nObject b = null;\n")
+  const h5 = commit("B recurs")
+  const clone = Bun.spawnSync(["git", "clone", "--bare", "--quiet", fixtureRepo, fixtureOrigin], { stdout: "pipe", stderr: "pipe" })
+  expect(clone.exitCode).toBe(0)
+  let currentExecution = scopeExecution("3001")
+  let head = h1
+  let caseNo = 1
+  let comments: ProductComment[] = []
+  const replies: unknown[] = []
+  const evidence: unknown[] = []
+  let permissionAvailable = true
+  let workerCalls = 0
+  let idA = ""
+  let idB = ""
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(base, head))
+    if (url === COMMENTS_URL) return jsonResponse([...comments.map((item) => ({ id: Number(item.id), body: item.body,
+      created_at: item.createdAt, updated_at: item.updatedAt, user: botUser })), ...replies])
+    if (url === `${REPO_URL}/collaborators/author/permission`) {
+      if (!permissionAvailable) return statusResponse(403)
+      return jsonResponse({ permission: "maintain", user: { id: 7, login: "author" } })
+    }
+    throw new Error(`unexpected lifecycle read ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "scripted-token" }, { fetch: api, gitRemoteUrl: () => fixtureOrigin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-${currentExecution.attempt}`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "701"), authorId: String(botUser.id), authorLogin: botUser.login,
+        body: input.body, createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const reply = (id: string, command: string) => replies.push({ id: 800 + caseNo, body: `/ai-review ${id} ${command} reviewed by author`,
+    created_at: `2026-12-04T00:00:0${caseNo}Z`, updated_at: `2026-12-04T00:00:0${caseNo}Z`, user: { id: 7, login: "author", type: "User" } })
+  const runCase = async (denyAtPublish = false) => {
+    const out = join(directory, `R${caseNo}`)
+    const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
+        workerCalls++
+        const path = caseNo <= 2 ? "Service.java" : "Moved.java"
+        const sessions: RuntimeResult["sessions"] = []
+        if (options.recheck) sessions.push({ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+          text: JSON.stringify({ results: options.recheck.due.map((finding) => {
+            const b = finding.id === idB
+            const fixed = b && caseNo === 5
+            return { findingId: finding.id, trackingRevision: finding.trackingRevision, snapshot: options.recheck!.snapshot,
+              verdict: fixed ? "addressed" : "persists", reason: "current evidence", evidence: [{ side: "head", path, startLine: b ? 2 : 1,
+                endLine: b ? 2 : 1, excerpt: b ? fixed ? "Object b = List.of();" : "Object b = null;" : "Object a = null;" }] }
+          }) }) })
+        if (options.prompts.length) {
+          const roots = caseNo === 1 ? ["A"] : caseNo === 3 ? ["A"] : caseNo === 4 ? ["A", "B"] : caseNo === 7 ? ["B"] : []
+          const candidates: Candidate[] = roots.map((name) => ({ id: `C-${name}`, rootCause: `root ${name}`, trigger: "iteration", consequence: "null crash",
+            changeLocation: { side: "head", path, startLine: name === "A" ? 1 : 2, endLine: name === "A" ? 1 : 2, excerpt: `Object ${name.toLowerCase()} = null;` },
+            citations: [{ side: "head", path, startLine: name === "A" ? 1 : 2, endLine: name === "A" ? 1 : 2, excerpt: `Object ${name.toLowerCase()} = null;` }] }))
+          const verifications: Verification[] = candidates.map((candidate) => ({ candidateId: candidate.id, decision: "keep", reason: "independently verified", evidence: [candidate.changeLocation],
+            match: caseNo === 1 || candidate.id === "C-B" && caseNo === 4 ? { kind: "new", reason: "distinct cause" }
+              : { kind: "existing", findingId: findingIdSchema.parse(candidate.id === "C-A" ? idA : idB), reason: "same cause" } }))
+          sessions.push(...completed(candidates, verifications).sessions)
+        }
+        return { ...completed([], []), sessions }
+      },
+    })
+    if (outcome.outcome.kind !== "reviewed") throw new Error(JSON.stringify(outcome))
+    expect(outcome.outcome.kind).toBe("reviewed")
+    expect(outcome.outcome.result.status).toBe("complete")
+    const priorBody = comments[0]?.body
+    if (denyAtPublish) permissionAvailable = false
+    const published = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
+      github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
+    })
+    if (denyAtPublish) {
+      expect(published.exitCode).toBe(1)
+      expect(comments[0]?.body).toBe(priorBody)
+      return parseStateBlock(comments[0]!.body)
+    }
+    expect(published.exitCode).toBe(0)
+    const state = parseStateBlock(comments[0]!.body)
+    expect(state.lastCompleteSnapshot?.snapshot.headSha).toBe(head)
+    expect(state.findings).toEqual(outcome.outcome.result.followUp.findings)
+    const markdown = await readFile(join(out, "replay/report.md"), "utf8")
+    for (const finding of state.findings) { expect(markdown).toContain(finding.id); expect(comments[0]!.body).toContain(finding.id) }
+    evidence.push({ caseNo, outcome: outcome.outcome, state, comment: comments[0], markdown })
+    return state
+  }
+  try {
+    const first = await runCase(); idA = first.findings[0]!.id
+    caseNo = 2; currentExecution = scopeExecution("3002"); reply(idA, "defer")
+    const deferred = await runCase(); expect(deferred.findings[0]?.tracking).toMatchObject({ state: "open", deferredBy: { commentId: "802" } })
+    caseNo = 3; currentExecution = scopeExecution("3003"); head = h2
+    const moved = await runCase(); expect(moved.findings[0]).toMatchObject({ id: idA, path: "Moved.java" })
+    caseNo = 4; currentExecution = scopeExecution("3004"); head = h3; reply(idA, "accept-risk")
+    const accepted = await runCase(); idB = accepted.findings.find(({ id }) => id !== idA)!.id
+    expect(accepted.findings.find(({ id }) => id === idA)?.tracking).toMatchObject({ state: "closed", reason: "accepted-risk" })
+    caseNo = 5; currentExecution = scopeExecution("3005"); head = h4
+    const fixed = await runCase(); expect(fixed.findings.find(({ id }) => id === idB)?.tracking).toMatchObject({ state: "closed", reason: "code-fixed" })
+    caseNo = 6; currentExecution = scopeExecution("3006"); reply(idA, "reopen")
+    const reopened = await runCase(); expect(reopened.findings.find(({ id }) => id === idA)?.tracking.state).toBe("open")
+    caseNo = 7; currentExecution = scopeExecution("3007"); head = h5
+    const recurrence = await runCase(); expect(recurrence.findings.filter(({ tracking }) => tracking.state === "open")).toHaveLength(2)
+    expect(recurrence.findings.map(({ id }) => String(id))).toEqual([idA, idB])
+    caseNo = 8; currentExecution = scopeExecution("3008"); reply(idA, "accept-risk"); permissionAvailable = false
+    const previousCalls = workerCalls
+    const blocked = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out: join(directory, "unavailable") }, {
+      github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
+      budget: createBudget(systemClock, 600_000), runWorker: async () => { workerCalls++; return completed([], []) },
+    })
+    expect(blocked.outcome.kind).toBe("failed"); expect(workerCalls).toBe(previousCalls)
+    permissionAvailable = true
+    caseNo = 9; currentExecution = scopeExecution("3009")
+    await runCase(true)
+    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
+    if (destination) await writeFile(join(destination, "checkpoint-4-local-lifecycle.json"), JSON.stringify(evidence, null, 2))
+  } finally { await rm(directory, { recursive: true, force: true }) }
+}, 30_000)
+
+test("the public dispatcher initializes, rebuilds, rejects unsafe state and survives deletion and replay", async () => {
+  let currentExecution = scopeExecution("5001")
+  let comments: ProductComment[] = []
+  let workerCalls = 0
+  let writes = 0
+  let unavailable = false
+  let oldCommand = ""
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, commits.defectSha))
+    if (url === COMMENTS_URL) {
+      if (unavailable) return statusResponse(403)
+      return jsonResponse([...comments.map((item) => ({ id: Number(item.id), body: item.body, created_at: item.createdAt,
+        updated_at: item.updatedAt, user: botUser })), ...(oldCommand ? [{ id: 900, body: oldCommand, created_at: currentExecution.startedAt,
+        updated_at: currentExecution.startedAt, user: { id: 7, login: "author", type: "User" } }] : [])])
+    }
+    throw new Error(`unexpected recovery request ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "test" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId,
+      runId: currentExecution.workflowRunId, currentAttempt: currentExecution.attempt, createdAt: currentExecution.triggeredAt,
+      attemptStartedAt: currentExecution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${currentExecution.workflowRunId}-1`,
+      workflowRunId: currentExecution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      writes++
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? String(700 + writes)),
+        authorId: String(botUser.id), authorLogin: botUser.login, body: input.body,
+        createdAt: currentExecution.startedAt, updatedAt: currentExecution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const drive = async (name: string) => {
+    const out = join(root, `recovery-${name}`)
+    const exit = await dispatchCommand(["review", "--repository", REPOSITORY, "--pr", "17", "--out", out], {
+      stdout: () => {}, stderr: () => {}, prDependencies: async (_command, budget) => ({ github, execution: currentExecution,
+        progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget,
+        runWorker: async () => { workerCalls++; return completed([candidate], [keep]) } }),
+    })
+    return { out, exit }
+  }
+  const publish = async (out: string) => dispatchCommand(["publish", "--repository", REPOSITORY, "--pr", "17",
+    "--package", join(out, "handoff"), "--review-job-result", "success"], { stdout: () => {}, stderr: () => {},
+    publishDependencies: async (_command, budget) => ({ github, execution: currentExecution, progress: () => {}, budget,
+      productCommit: await readProductCommit(), programHash: await hashProductSources() }) })
+  const first = await drive("first")
+  expect(first.exit).toBe(0); expect(await publish(first.out)).toBe(0)
+  const original = parseStateBlock(comments[0]!.body)
+  const canonicalId = comments[0]!.id
+  currentExecution = scopeExecution("5002")
+  comments[0]!.body = `${marker}\nDamaged owned state`
+  oldCommand = `/ai-review ${original.findings[0]!.id} reopen previous generation`
+  const rebuilt = await drive("damaged")
+  expect(rebuilt.exit).toBe(0); expect(await publish(rebuilt.out)).toBe(0)
+  const repaired = parseStateBlock(comments[0]!.body)
+  expect(comments[0]!.id).toBe(canonicalId)
+  expect(repaired.generation).not.toBe(original.generation)
+  expect(repaired.rebuildReceipt?.commentId).toBe(canonicalId)
+  expect(repaired.lastCompleteSnapshot?.snapshot.headSha).toBe(commits.defectSha)
+  expect(repaired.lastReport?.scope.fallbackReason).toBe("state-rebuilt")
+  expect(repaired.lastReport?.followUp?.rejections).toHaveLength(1)
+  const saved = comments[0]!.body
+  const beforeReplay = writes
+  expect(await publish(rebuilt.out)).toBe(0)
+  expect(writes).toBe(beforeReplay); expect(comments[0]!.body).toBe(saved)
+  for (const [index, value] of [
+    { ...repaired, schemaVersion: 1 }, { ...repaired, identity: { ...repaired.identity, pr: 18 } },
+  ].entries()) {
+    currentExecution = scopeExecution(String(5010 + index))
+    comments[0]!.body = `${marker}\n\n<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(value)).toString("base64url")}\n-->`
+    const before = workerCalls
+    expect((await drive(`unsafe-${index}`)).exit).toBe(1)
+    expect(workerCalls).toBe(before)
+  }
+  comments = [{ ...comments[0]!, body: `${marker}\nDamage` }, { ...comments[0]!, id: commentIdSchema.parse("799"), body: `${marker}\nDamage` }]
+  expect((await drive("ambiguous")).exit).toBe(1)
+  unavailable = true
+  expect((await drive("unavailable")).exit).toBe(1)
+  unavailable = false; comments = []; oldCommand = ""; currentExecution = scopeExecution("5020")
+  const deleted = await drive("deleted")
+  expect(deleted.exit).toBe(0); expect(await publish(deleted.out)).toBe(0)
+  expect(parseStateBlock(comments[0]!.body).generation).not.toBe(repaired.generation)
+  expect(parseStateBlock(comments[0]!.body).rebuildReceipt).toBeNull()
+  expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).not.toBeNull()
+}, 30_000)

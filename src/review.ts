@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { z } from "zod"
-import { prepareContext, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
+import { prepareContext, type ScopePreparationOptions, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
 import { buildDiscoveryPrompts, DiscoveryFailure, runDiscoveryAndVerification, type DiscoveryVerificationResult, type DiscoveryWorker } from "./discovery"
 import type { Candidate, ReviewResult, Verification } from "./contracts"
 import type { Failure, PhaseCheckpoint, PrReviewResult } from "./pr-contracts"
@@ -12,10 +12,14 @@ import { defaultReadLimits, type PhaseDeadlines, type RuntimeResult } from "./ru
 import { loadModelConfiguration, RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
 import { createRunArtifacts, writeRunArtifacts, type RunArtifacts } from "./report"
 import { hashProductSources } from "./product-identity"
+import type { Finding, ValidatedRecheck } from "./finding"
+import { planDueFindings } from "./rechecks"
 
 const packagePath = new URL("../package.json", import.meta.url)
 
 export type ReviewRun = {
+  context: ContextManifest
+  due: Finding[]
   artifacts: RunArtifacts
   discovery?: DiscoveryVerificationResult
   // A terminal runtime failure keeps its typed classification and every validated stage output so
@@ -26,11 +30,14 @@ export type ReviewRun = {
     candidates: Candidate[]
     verifications: Verification[]
     checkpoint: PhaseCheckpoint
+    rechecks: ValidatedRecheck[]
   }
   runDirectory: string
 }
 
 export type ReviewOptions = {
+  findings?: Finding[]
+  scope?: ScopePreparationOptions
   runWorker?: DiscoveryWorker
   configuration?: ReturnType<typeof loadModelConfiguration>
   getModelConfiguration?: () => ReturnType<typeof loadModelConfiguration>
@@ -60,7 +67,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
   const runDirectory = resolve(input.out)
   const runId = options.runId ?? randomUUID()
   const deadline = started + budget.remainingMs()
-  const phaseDeadlines: PhaseDeadlines = workerPhaseDeadlines(budget)
+  let phaseDeadlines: PhaseDeadlines = workerPhaseDeadlines(budget)
   const remainingMs = () => Math.max(0, budget.remainingMs())
   let sequence = 0
   const emit = (event: Omit<ProgressEvent, "runId" | "sequence" | "at" | "remainingMs">): void => {
@@ -81,10 +88,14 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
     { ...input, out: runDirectory },
     options.limits,
     phaseDeadlines.prepareInitEpochMs,
-    { gitEnvironment: options.gitEnvironment, signal },
+    { gitEnvironment: options.gitEnvironment, signal, scope: options.scope },
   ), phaseDeadlines.prepareInitEpochMs)
   if (exported.kind === "timed-out") throw new BudgetExhaustedError("review exceeded the run deadline during preparation", "prepare-init")
   const context = exported.value
+  const due = planDueFindings(options.findings ?? [], context.changes.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => path !== null)))
+  const sameCheckpoint = context.scope?.kind === "incremental" && context.scope.fromSha === context.scope.toSha
+  const profile = due.length === 0 ? "new-only" : sameCheckpoint ? "old-only" : "mixed"
+  phaseDeadlines = workerPhaseDeadlines(budget, profile)
   if (options.afterExport !== undefined) await options.afterExport()
   emit({ phase: "preparation", event: "end", changedFilesIncluded: includedChanges(context), changedFilesTotal: context.changes.length, candidatesDiscovered: null, candidatesVerified: null, runUrl: null })
   const preparationMs = Date.now() - started
@@ -103,7 +114,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
     error = { stage: "preparation", message: "the prepare-init stage exceeded its deadline before model work could start" }
   } else {
     try {
-      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal), phaseDeadlines.prepareInitEpochMs)
+      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal, options.findings), phaseDeadlines.prepareInitEpochMs)
       if (prepared.kind === "timed-out") throw new BudgetExhaustedError("prompt preparation exceeded its deadline", "prepare-init")
       const prompts = prepared.value
       promptVersions = prompts.versions
@@ -112,10 +123,12 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
       }
       // The PR path supplies the lazy getter so a no-change or all-omitted review preserves the
       // zero-request behavior without requiring model credentials.
-      if (context.changes.some(({ included }) => included)) {
+      if (context.changes.some(({ included }) => included) || due.length > 0) {
         configuration ??= options.getModelConfiguration !== undefined ? options.getModelConfiguration() : loadModelConfiguration()
       }
-      if (context.changes.some(({ included }) => included)) discovery = await runDiscoveryAndVerification({
+      if (context.changes.some(({ included }) => included) || due.length > 0) discovery = await runDiscoveryAndVerification({
+        due,
+        discover: context.changes.some(({ included }) => included),
         context,
         materialDirectory: resolve(runDirectory, "material"),
         runDirectory,
@@ -129,7 +142,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
       if (cause instanceof DiscoveryFailure) {
         runtime = cause.runtime
         candidates = cause.candidates
-        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint }
+        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint, rechecks: cause.rechecks }
       }
       error = { stage: cause instanceof DiscoveryFailure ? cause.stage : cause instanceof BudgetExhaustedError ? "preparation" : "discovery", message: cause instanceof Error ? cause.message : String(cause) }
     }
@@ -147,6 +160,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
   const runConfig = {
     limits: context.limits, model: configuration?.model ?? null,
     budgetMs: deadline - started, readLimits: defaultReadLimits, maxStepsPerSession: 12, maxCandidates: 8, maxPublishedIssues: 5,
+    budgetPolicyVersion: "segment-3-budget-v1", profile, phaseDeadlines,
   }
   const artifacts = createRunArtifacts({
       context,
@@ -159,7 +173,7 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
       sdkVersion: pkgJson.dependencies["@opencode/sdk"],
       configHash: createHash("sha256").update(JSON.stringify(runConfig)).digest("hex"),
     })
-  const run: ReviewRun = { artifacts, discovery, failure: failureData, runDirectory }
+  const run: ReviewRun = { context, due, artifacts, discovery, failure: failureData, runDirectory }
   const finalizeReplay = options.finalizeReplay
   let result: ReviewResult | PrReviewResult = artifacts.result
   if (finalizeReplay) {

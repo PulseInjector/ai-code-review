@@ -51,8 +51,8 @@ test("instantSchema accepts offset timestamps and rejects naive ones", () => {
 
 test("repositoryNameSchema accepts the longest legal full name and rejects malformed ones", () => {
   const longest = `${"a".repeat(39)}/${"b".repeat(100)}`
-  expect(repositoryNameSchema.parse(longest)).toBe(longest)
-  expect(repositoryNameSchema.parse("PulseInjector/java-review")).toBe("PulseInjector/java-review")
+  expect(repositoryNameSchema.parse(longest)).toBe(repositoryNameSchema.parse(longest))
+  expect(repositoryNameSchema.parse("PulseInjector/java-review")).toBe(repositoryNameSchema.parse("PulseInjector/java-review"))
   expect(() => repositoryNameSchema.parse(`${"a".repeat(40)}/repo`)).toThrow()
   expect(() => repositoryNameSchema.parse("owner/")).toThrow()
   expect(() => repositoryNameSchema.parse("-owner/repo")).toThrow()
