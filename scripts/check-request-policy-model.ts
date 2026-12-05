@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process"
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { requestLimits } from "../src/budget-policy"
+import { MODEL_ADMISSION_MS } from "../src/runtime/request-policy"
 
 const TLA_TOOLS_VERSION = "1.7.4"
 const TLA_TOOLS_SHA1 = "bee4a54f3ee3d4afc347c3240ec2d9e93b075104"
@@ -33,39 +35,118 @@ async function ensureTlaTools(): Promise<void> {
   await rename(temporaryJar, jarPath)
 }
 
-function runTlc(configName: string, metadataDirectory: string) {
-  const result = spawnSync("java", [
+function runCommand(command: string, args: string[], cwd: string) {
+  const result = spawnSync(command, args, { cwd, encoding: "utf8", timeout: 120_000 })
+  if (result.error) throw result.error
+  if (result.status === null) throw new Error(`${command} terminated without an exit code`)
+  return { exitCode: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` }
+}
+
+function runTlc(configName: string, metadataDirectory: string, directory = modelDirectory) {
+  return runCommand("java", [
     "-XX:+UseParallelGC", "-cp", jarPath, "tlc2.TLC", "-workers", "1", "-metadir", metadataDirectory,
     "-config", configName, "RequestPolicy",
-  ], { cwd: modelDirectory, encoding: "utf8", timeout: 120_000 })
-  if (result.error) throw result.error
-  return { exitCode: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` }
+  ], directory)
+}
+
+function replaceOnce(source: string, before: string, after: string): string {
+  if (source.split(before).length !== 2) throw new Error(`sensitivity mutation needs exactly one match: ${before}`)
+  return source.replace(before, after)
 }
 
 await ensureTlaTools()
 const evidenceDirectory = await mkdtemp(join(tmpdir(), "request-policy-tlc-"))
+const repositoryDirectory = join(import.meta.dir, "..")
+const summary: { name: string; exitCode: number; expected: "pass" | "counterexample" | "test failure" }[] = []
 try {
-  await mkdir(join(evidenceDirectory, "passing"), { recursive: true })
-  await mkdir(join(evidenceDirectory, "broken"), { recursive: true })
-  const passing = runTlc("RequestPolicy.cfg", join(evidenceDirectory, "passing"))
-  await writeFile(join(evidenceDirectory, "passing.out"), passing.output)
-  process.stdout.write("PASSING MODEL\n")
-  process.stdout.write(passing.output)
-  if (passing.exitCode !== 0 || !passing.output.includes("Model checking completed. No error has been found.")) {
-    throw new Error("the request-policy model did not pass")
+  const model = await readFile(join(modelDirectory, "RequestPolicy.tla"), "utf8")
+  const config = await readFile(join(modelDirectory, "RequestPolicy.cfg"), "utf8")
+  const phaseConfig = await readFile(join(modelDirectory, "RequestPolicy-phase.cfg"), "utf8")
+  const brokenConfig = await readFile(join(modelDirectory, "RequestPolicy-broken.cfg"), "utf8")
+  for (const settings of [config, phaseConfig, brokenConfig]) {
+    if (!settings.includes(`AdmissionSeconds = ${requestLimits.sendAdmissionMs / 1_000}\n`) ||
+        !settings.includes(`RequestSeconds = ${requestLimits.requestMs / 1_000}\n`) ||
+        MODEL_ADMISSION_MS !== requestLimits.sendAdmissionMs) {
+      throw new Error("model timing constants no longer match production request limits")
+    }
   }
 
-  const broken = runTlc("RequestPolicy-broken.cfg", join(evidenceDirectory, "broken"))
-  await writeFile(join(evidenceDirectory, "broken.out"), broken.output)
-  process.stdout.write("BROKEN MODEL, EXPECTED COUNTEREXAMPLE\n")
-  process.stdout.write(broken.output)
-  const expectedCounterexample =
-    broken.output.includes("Invariant PolicyInvariant is violated") &&
-    broken.output.includes("wireAttempts = 4") &&
-    broken.output.includes("approvals = 3")
-  if (broken.exitCode === 0 || !expectedCounterexample) {
-    throw new Error("the broken model did not report the expected PolicyInvariant fourth-request counterexample")
+  const checkModel = async (name: string, configuration: string, source: string, markers: string[] = []) => {
+    const directory = join(evidenceDirectory, name)
+    await mkdir(directory)
+    await writeFile(join(directory, "RequestPolicy.tla"), source)
+    await writeFile(join(directory, "RequestPolicy.cfg"), configuration)
+    const result = runTlc("RequestPolicy.cfg", join(directory, "states"), directory)
+    await writeFile(join(evidenceDirectory, `${name}.out`), result.output)
+    const expected = markers.length === 0 ? "pass" : "counterexample"
+    summary.push({ name, exitCode: result.exitCode, expected })
+    const valid = expected === "pass"
+      ? result.exitCode === 0 && result.output.includes("Model checking completed. No error has been found.")
+      : result.exitCode !== 0 && result.output.includes("Invariant PolicyInvariant is violated") &&
+        markers.every((marker) => result.output.includes(marker))
+    if (!valid) throw new Error(`${name} did not produce its expected ${expected}; read ${name}.out`)
+    console.log(`PASS ${name}: ${expected}; ${result.output.match(/^\d+ states generated.*$/m)?.[0] ?? "see output"}`)
   }
+
+  await checkModel("passing", config, model)
+  await checkModel("phase-bound", phaseConfig, model)
+  await checkModel("broken", brokenConfig, model, ["wireAttempts = 4", "approvals = 3"])
+  await checkModel("renewed-deadline", config, replaceOnce(model,
+    "IF s.retrying THEN s.requestDeadline ELSE s.now + RequestSeconds", "s.now + RequestSeconds"), ["requestDeadline |-> 61"])
+  await checkModel("borrowed-phase", phaseConfig, replaceOnce(model,
+    "IF s.sessionDeadline = 0 THEN s.activeDeadline ELSE s.sessionDeadline", "s.activeDeadline"), ["sessionDeadline |-> 90"])
+  await checkModel("skipped-backoff", config, replaceOnce(model,
+    's.phase = "backoff" /\\ s.now >= s.backoffUntil', 's.phase = "backoff"'), ["delaySafe |-> FALSE"])
+  await checkModel("skipped-readmission", config, replaceOnce(model,
+    "s.now + AdmissionSeconds <= Deadline /\\ (NextAttempt = 1 \\/ s.retrying)",
+    "(NextAttempt > 1 \\/ s.now + AdmissionSeconds <= Deadline) /\\ (NextAttempt = 1 \\/ s.retrying)"),
+    ["admissionSafe |-> FALSE", "wireAttempts = 2"])
+
+  const tests = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], repositoryDirectory)
+  await writeFile(join(evidenceDirectory, "product-tests.out"), tests.output)
+  summary.push({ name: "product-tests", exitCode: tests.exitCode, expected: "pass" })
+  if (tests.exitCode !== 0) throw new Error("the real request-policy tests failed; read product-tests.out")
+  console.log("PASS product-tests: current request hooks")
+
+  // Mutate disposable source copies, never the checkout. The real hook tests
+  // must reject the same cap and deadline defects used by the model checks.
+  const sourcePath = "src/runtime/request-policy.ts"
+  const source = await readFile(join(repositoryDirectory, sourcePath), "utf8")
+  const mutations = [
+    { name: "product-fourth-attempt", source: replaceOnce(replaceOnce(source,
+      "const MAX_ATTEMPTS = 3", "const MAX_ATTEMPTS = 4"),
+      "const RETRY_DELAYS_MS = [1_000, 2_000]", "const RETRY_DELAYS_MS = [1_000, 2_000, 3_000]"),
+      failure: "(fail) per-call attempt cap > a fourth wire attempt" },
+    { name: "product-renewed-deadline", source: replaceOnce(source,
+      "if (!slot.retrying) {", "slot.deadline = now() + limits.requestMs\n    if (!slot.retrying) {"),
+      failure: "(fail) request admission > the 60-second request deadline" },
+    { name: "product-borrowed-phase", source: replaceOnce(source,
+      "if (state === undefined) { state = { ...phase() };", "if (true) { state = { ...phase() };"),
+      failure: "(fail) request admission > a late request cannot borrow" },
+    { name: "product-skipped-readmission", source: replaceOnce(source,
+      "if (now() + limits.sendAdmissionMs > deadline)", "if (attempt === 1 && now() + limits.sendAdmissionMs > deadline)"),
+      failure: "(fail) request admission > the 60-second request deadline" },
+  ]
+  for (const mutation of mutations) {
+    const directory = join(evidenceDirectory, mutation.name)
+    await mkdir(directory)
+    for (const [command, args] of [
+      ["cp", ["-R", join(repositoryDirectory, "src"), directory]],
+      ["ln", ["-s", join(repositoryDirectory, "node_modules"), join(directory, "node_modules")]],
+    ] satisfies [string, string[]][]) {
+      const copied = runCommand(command, args, repositoryDirectory)
+      if (copied.exitCode !== 0) throw new Error(`${command} failed: ${copied.output}`)
+    }
+    await writeFile(join(directory, sourcePath), mutation.source)
+    const result = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], directory)
+    await writeFile(join(evidenceDirectory, `${mutation.name}.out`), result.output)
+    summary.push({ name: mutation.name, exitCode: result.exitCode, expected: "test failure" })
+    if (result.exitCode === 0 || !result.output.includes(mutation.failure)) {
+      throw new Error(`${mutation.name} did not fail the expected real-hook test; read ${mutation.name}.out`)
+    }
+    console.log(`PASS ${mutation.name}: expected real-hook test failure`)
+  }
+  await writeFile(join(evidenceDirectory, "summary.json"), JSON.stringify(summary, null, 2))
   console.log(`request-policy TLC check passed; TLC output retained at ${evidenceDirectory}`)
 } catch (error) {
   console.error(`TLC evidence retained at ${evidenceDirectory}`)
