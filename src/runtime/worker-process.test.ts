@@ -21,6 +21,50 @@ function modelResponse(text: string) {
 
 const workerPath = join(import.meta.dir, "worker.ts")
 
+test("an isolated model worker uses the operator's HTTP proxy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-proxy-"))
+  const material = join(root, "material")
+  const requests: string[] = []
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    requests.push(request.url)
+    return requests.length === 1
+      ? resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+      : modelResponse("Done")
+  } })
+  try {
+    await mkdir(material)
+    const options = {
+      runDirectory: root, materialDirectory: material, apiKey: "proxy-test-key", timeoutMs: 8_000, cleanupGraceMs: 500,
+      model: { providerID: "test", modelID: "test-model", baseURL: "http://review-model.invalid/v1" },
+      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      prompts: [{ name: "discover", text: "Discover through the configured proxy." }],
+    }
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
+      import { runIsolatedWorker } from ${JSON.stringify(join(import.meta.dir, "worker-process.ts"))};
+      console.log(JSON.stringify(await runIsolatedWorker(${JSON.stringify(options)})));
+    `], { stdout: "pipe", stderr: "pipe", env: {
+      ...process.env, HTTP_PROXY: proxyUrl, http_proxy: proxyUrl,
+      HTTPS_PROXY: proxyUrl, https_proxy: proxyUrl,
+      ALL_PROXY: proxyUrl, all_proxy: proxyUrl,
+      NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1",
+    } })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect(stderr).toBe("")
+    expect(exitCode).toBe(0)
+    expect(JSON.parse(stdout)).toMatchObject({ status: "complete", cleanup: { hostClosed: true, forced: false } })
+    expect(requests).toEqual([
+      "http://review-model.invalid/v1/chat/completions",
+      "http://review-model.invalid/v1/chat/completions",
+    ])
+  } finally {
+    await proxy.stop(true)
+    await rm(root, { recursive: true, force: true })
+  }
+}, 15_000)
+
 for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))

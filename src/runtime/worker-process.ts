@@ -59,9 +59,15 @@ function defaultPhaseDeadlines(started: number, timeoutMs: number, cleanupGraceM
   }
 }
 
-export function buildWorkerEnvironment(options: Pick<WorkerOptions, "runDirectory" | "apiKey">): Record<string, string> {
+export function buildWorkerEnvironment(options: Pick<WorkerOptions, "runDirectory" | "apiKey">, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const directory = options.runDirectory
+  const proxy: Record<string, string> = {}
+  for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {
+    const value = env[key]
+    if (value !== undefined) proxy[key] = value
+  }
   return {
+    ...proxy,
     PATH: [dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":"),
     HOME: directory, XDG_CONFIG_HOME: join(directory, "config"), XDG_CACHE_HOME: join(directory, "cache"),
     XDG_DATA_HOME: join(directory, "data"), XDG_STATE_HOME: join(directory, "state"), TMPDIR: join(directory, "tmp"), OPENAI_API_KEY: options.apiKey,

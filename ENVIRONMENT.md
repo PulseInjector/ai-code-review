@@ -20,6 +20,13 @@ provider. Review does not use it, and OpenCode 2.2.7 does not expose a retry
 hook for that call. If the prompt response is lost, the worker checks the
 original session for the prompt and never resubmits it.
 
+The isolated worker inherits the operator's `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, and `NO_PROXY` settings, including their lowercase forms. Bun
+applies these settings to model HTTP requests. The worker still uses its
+own home and configuration directories and does not inherit other ambient
+configuration. Proxy values stay in the process environment, outside run
+inputs and configuration artifacts.
+
 ## Install and Check
 
 From the repository root:

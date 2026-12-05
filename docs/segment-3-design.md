@@ -36,6 +36,25 @@ Acceptance will prove that the product enforces them and records their effects.
 
 ## Target behavior
 
+### Model network configuration
+
+The baseline isolated worker discards the parent process's proxy settings.
+This can send model requests over a failing direct route even when the operator
+has configured a working proxy. The worker now inherits only `HTTP_PROXY`,
+`HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`, including lowercase forms, in addition
+to its existing controlled environment. Bun retains ownership of proxy selection
+and bypass semantics. Proxy values are not serialized into worker inputs or run
+configuration. Home, configuration paths, and unrelated environment variables
+remain isolated; target repository contents cannot choose the proxy.
+
+`buildWorkerEnvironment` owns this allowlist. A real child-process test requests
+an otherwise unresolvable model host through a loopback HTTP proxy and completes
+discovery; an environment-contract test proves that unrelated configuration and
+credentials do not propagate. Request admission, retries, deadlines, model
+identity, and publication behavior remain unchanged. A live batch interrupted
+by the direct-route failure stays failed; the repaired product starts a new
+candidate and reruns both required acceptance layers.
+
 ### Finding state
 
 Store code assessment and tracking as separate facts. `code.kind` is `persists`,
