@@ -33,9 +33,12 @@ Segment 3, incremental review and finding follow-up, is in progress on
 (`schemaVersion: 2`), confirmed checkpoint publication, incremental scope
 selection with deterministic fingerprints, the shared 600-second budget policy
 and due-finding recheck scheduler, and authorized PR feedback with
-retained-finding matching. Checkpoint 5 capacity limits, damaged-state recovery, and the Java lifecycle
-fixture are implemented. Its deterministic verification and two-layer live
-acceptance remain in progress.
+retained-finding matching. Checkpoint 5 capacity limits, damaged-state recovery,
+and the Java lifecycle fixture are implemented. Deterministic verification and
+both live acceptance layers passed on 2026-12-05 against candidate `8cc0997`.
+Segment 3 awaits integration review and merge. The
+[acceptance record](docs/segment-3-design.md#accepted-candidate) fixes the tested
+Action and workflow references.
 
 ## Goal and scope
 
@@ -549,9 +552,11 @@ See [the Segment 3 design](docs/segment-3-design.md). Checkpoints 1 through 4
 are implemented on `feat/segment-3` (comment state format `schemaVersion: 2`,
 confirmed checkpoint publication, incremental scope selection, shared
 600-second budget and due-finding rechecks, authorized feedback, and
-retained-finding matching). Checkpoint 5 capacity limits, damaged-state recovery, and the Java lifecycle
-fixture are implemented. Its deterministic verification and two-layer live
-acceptance remain in progress.
+retained-finding matching). Checkpoint 5 capacity limits, damaged-state recovery,
+and the Java lifecycle fixture are implemented. Its deterministic checks and
+all ten live cases passed on 2026-12-05. See the
+[accepted candidate](docs/segment-3-design.md#accepted-candidate) for the fixed
+versions, evidence scope, and remaining integration review.
 
 Segment 3 completes the PR-comment state machine. Do not add further
 comment-embedded state protocols, slash commands, or multi-write comment

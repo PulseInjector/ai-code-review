@@ -1,9 +1,10 @@
 # Segment 3: incremental review and finding follow-up
 
 This document defines the Segment 3 product contract, implementation order, and
-acceptance. Checkpoints 1 through 4 are committed on `feat/segment-3`. Checkpoint 5 adds
-capacity limits and damaged-state recovery; its acceptance remains incomplete
-until the deterministic checks and both live layers have passing evidence.
+acceptance. All five checkpoints are implemented on `feat/segment-3`.
+Checkpoint 5 adds capacity limits and damaged-state recovery. Its deterministic
+checks and both live layers passed on 2026-12-05 against the
+[accepted candidate](#accepted-candidate). Integration review and merge remain.
 
 Segment 3 adds stable finding identities, code rechecks, author feedback, incremental
 discovery, and confirmed checkpoint publication to the existing CI-native PR review
@@ -934,6 +935,45 @@ workflow's permission and secret separation. Keep the canonical comment and find
 continuous within each batch. A partial, failed, blocked, or uncertain case leaves this
 checkpoint incomplete. Local adapter runs (`L1`–`L7`) cannot substitute for hosted
 evidence (`G1`–`G3`).
+
+#### Accepted candidate
+
+Checkpoint 5 passed on 2026-12-05 with these immutable references:
+
+- Source candidate: `8cc0997d49b374c3afc76143acbaaa0c55c72868`.
+- Action: `f9b87fdd9809d3b91740916e2a1d3839d56c29bb`.
+- Reusable workflow: `f356647220ab611389a18f5fe3657175f0785329`.
+- Caller: `examples/caller.yml` at the source candidate, pinned to that workflow.
+- Model: provider `opencode`, model `deepseek-v4.1-flash`, endpoint
+  `https://opencode.ai/inference/go/openai/v1`.
+
+The candidate passed 535 tests, type checking, SDK and Java smoke checks, CLI
+and snapshot journeys, and the separate GitHub composite-equivalent suite.
+The request-policy implementation and model were unchanged from the passing
+4,842-state formal check. A content comparison records that reuse.
+
+The Java oracle confirmed A, B, and the normal path at all six fixture commits.
+All seven local live cases passed. Their report and checkpoint receipts,
+finding IDs, due lists, current citations, and cleanup records were checked.
+The batch used eight invocations, including one externally interrupted L2.
+That interruption produced no publication and used the single replacement.
+Earlier failed candidates remain failed and retain their separate evidence.
+
+All three hosted cases passed on one PR and one canonical comment. G1 used
+new-only discovery. G2 used old-only rechecks and accepted `defer` after the
+real workflow token returned the feedback author's matching user ID and
+effective admin permission. G3 used mixed work and moved A's citation while
+preserving its ID. Each case confirmed both writes and a complete checkpoint.
+The hosted review fingerprint matched the local fingerprint. Runner logs
+confirmed the pinned references and separate review and publish permissions.
+The model secret was passed only to review. No replacement or unplanned
+hosted invocation occurred.
+
+Private evidence retains the complete reports, comment bodies, feedback
+versions, artifact digests, requests, usage, and timing. Exact billed cost is
+unavailable. The ten cases prove their lifecycle and integration contracts;
+they do not establish general model accuracy or performance. Documentation
+that records this result does not change the tested runtime or its pins.
 
 ## Design decisions and limits
 
