@@ -72,20 +72,25 @@ append-only JSONL history. It uses no standalone backend or database server:
   verified functional defects.
 - **Dual-tier persistence without a database server.**
   - **PR-scoped state on GitHub.** One canonical PR summary comment stores
-    bounded embedded state (`schemaVersion: 2`) that survives after 7-day
-    GitHub Actions artifacts expire. Actions artifacts (`handoff`,
+    bounded, strictly versioned embedded state (evolved directly while the
+    product remains unreleased; `schemaVersion: 3` in Segment 4) that survives
+    after 7-day GitHub Actions artifacts expire. Actions artifacts (`handoff`,
     `replay-export`, `publish-evidence`) carry single-run transport and
     diagnostic data only. Never use them to recover PR state.
   - **Local durable history on developer and maintainer machines.** Local
     `review` and `eval` runs append structured JSONL records under a user-local
     data directory outside any target repository (`$XDG_DATA_HOME/ai-code-review/`
-    or `~/.local/share/ai-code-review/`). Runs and evaluation batches remain
-    queryable and comparable on disk without SQLite or a database server.
-- **Bounded PR-comment state and an I/O-free core.** PR-comment state-machine
-  scope ends when Segment 3 closes. Domain state reducers (`src/state.ts`) and
-  review orchestration (`src/review.ts`) perform no GitHub or storage I/O. That
-  boundary keeps state transitions deterministic, testable in memory, and
-  isolated from the comment publication adapter.
+    or `~/.local/share/ai-code-review/`), physically split into
+    retention-managed `journals/review/` and pinned `journals/eval/<batchId>/`.
+    Runs and evaluation batches remain queryable and comparable on disk without
+    SQLite or a database server.
+- **Bounded PR-comment state and an I/O-free core.** Segment 3 completes the
+  core finding-tracking state machine; while unreleased, Segment 4 evolves the
+  existing `CommentState` schema directly (`schemaVersion: 3`) where needed
+  rather than adding legacy shims or indirect workarounds. Domain state reducers
+  (`src/state.ts`) and review orchestration (`src/review.ts`) perform no GitHub
+  or storage I/O. That boundary keeps state transitions deterministic, testable
+  in memory, and isolated from the comment publication adapter.
 
 The scope is fixed to collaborator branches in one repository and to ordinary
 functional correctness. A self-built Java repository provides acceptance.
@@ -558,11 +563,15 @@ all ten live cases passed on 2026-12-05. See the
 [accepted candidate](docs/segment-3-design.md#accepted-candidate) for the fixed
 versions, evidence scope, and remaining integration review.
 
-Segment 3 completes the PR-comment state machine. Do not add further
-comment-embedded state protocols, slash commands, or multi-write comment
-mechanics in later segments. Durable local history belongs in Segment 4's
-append-only JSONL store. Cross-PR tracking, multi-repository analytics, and
-standalone database backends remain out of scope for the first release.
+Segment 3 completes the core finding-tracking, recheck, and disposition state
+machine. Per "Segment overview" above, while the product remains unreleased,
+Segment 4 may evolve the existing `CommentState` schema directly (such as adding
+a bounded opt-in churn counter and `/ai-review` active trigger support) instead
+of adding compatibility layers or indirect API workarounds, while still adding
+no multi-write comment mechanics, open-ended chat protocols, or standalone
+databases. Durable local history belongs in Segment 4's append-only JSONL store.
+Cross-PR tracking, multi-repository analytics, and standalone database backends
+remain out of scope for the first release.
 
 ## Segment 4: local JSONL history, orchestration, and eval-driven tuning
 
@@ -586,16 +595,24 @@ latency fails to improve measured quality.
    run records to a user-local data directory (`$XDG_DATA_HOME/ai-code-review/`
    or `~/.local/share/ai-code-review/`, overridable via config/env for tests)
    strictly outside any target Git checkout so ambient instructions never leak
-   into SDK tools. Do not add a database server or SQLite.
+   into SDK tools. Physically separate ephemeral local `review` shards
+   (`journals/review/`) from pinned evaluation batches
+   (`journals/eval/<batchId>/`), prefix shard filenames chronologically for
+   newest-first early-stop queries, and append a `shard-sealed` marker on clean
+   close. Do not add a database server, SQLite, automatic background GC, or
+   monthly compaction.
 
    Record immutable per-run entries for both local `review` and `eval` runs:
    run ID, timestamp, repository identity, frozen commits, product/SDK/prompt
    hashes, model routing, orchestration mode, status, coverage, verified
-   findings, stage durations, and settled or unknown token usage. Add a minimal
-   local inspection command (`bun run history` or `review --history` /
-   `eval compare`) so a developer or maintainer can list past runs and compare
-   versions from disk after temporary directories or 7-day Actions artifacts are
-   gone. Keep secrets out of JSONL logs and restrict directory/file permissions
+   findings, stage durations, and settled or unknown token usage. Add minimal
+   local inspection and maintenance commands (`bun run history` with newest-first
+   early-stop, `bun run history -- prune` defaulting to dry-run over sealed
+   `journals/review/` shards only with `--apply`, never touching pinned
+   `journals/eval/`, plus `eval report` / `eval compare`) so a developer or
+   maintainer can list past runs, bound local disk growth, and compare versions
+   from disk after temporary directories or 7-day Actions artifacts are gone.
+   Keep secrets out of JSONL logs and restrict directory/file permissions
    (`0700` / `0600`).
 
 2. **Grow the fixed cases into a small decidable set ("incidents as evals").**
@@ -702,16 +719,25 @@ latency fails to improve measured quality.
    least: (a) the current primary model for both phases, (b) one cheaper
    candidate from the same provider for both phases, and (c) a **tiered pair**
    using the primary model for discovery and the cheaper/faster model for
-   independent verification and noise filtering. Run the same batch and repeats,
+   independent verification and noise filtering (teams wanting cross-vendor
+   mixes may route via an OpenAI-compatible gateway such as OpenRouter or
+   LiteLLM under one endpoint and key). Run the same batch and repeats,
    recording exact model IDs, parameters, and access. Apply step 3's quality,
    latency, and usage rules to pick the default and switch conditions. A newer
    model number alone is never a reason to switch.
 
-   Add a lightweight PR churn guardrail (for example, surfacing a clear notice
-   and stopping automatic churn after a configured round limit, such as 3
-   automatic follow-up passes without convergence, while keeping manual
-   `workflow_dispatch` available) so automated reviews do not spin indefinitely
-   on unstable PRs.
+   Refine the default PR trigger workflow and add a lightweight churn guardrail:
+   default `examples/caller.yml` to Mode 1 — automatic initial review on
+   `opened`, `reopened`, and `ready_for_review` (removing `edited` and omitting
+   `synchronize` by default to avoid burning caller tokens on WIP pushes),
+   paired with an authorized in-PR `/ai-review` (`issue_comment`) active trigger
+   (verified `write`/`admin` collaborator, PR-only, exempted from feedback
+   command rejections) and `workflow_dispatch`. For repositories that opt into
+   `synchronize` automatic push reviews, add a lightweight `CommentState`-backed
+   (`schemaVersion: 3`) churn guardrail that counts consecutive unconverged
+   automatic runs, pauses excess follow-ups before Git fetch or model calls with
+   zero comment writes, and leaves `/ai-review` and `workflow_dispatch` always
+   available.
 
 6. **Let local JSONL iteration drive the release candidate.**
    `bun run eval -- --suite dev --config <config> --out <batch-dir>` and
@@ -728,44 +754,50 @@ latency fails to improve measured quality.
 
 | Input or action | Expected result | Evidence |
 | --- | --- | --- |
-| Run local `review` and `eval`, delete temporary scratch output, then query local history. | Append-only JSONL records persist outside the target repository with `0700`/`0600` permissions, zero secrets, and complete version/usage metadata. | Local JSONL store tests, permission and secret-sentinel checks, history listing output. |
+| Run local `review` and `eval`, delete temporary scratch output, then query and prune local history. | Append-only JSONL records persist outside the target repository (`0700`/`0600`, zero secrets) in separated `journals/review/` and pinned `journals/eval/<batchId>/`; newest-first queries remain fast and `history prune` (dry-run default, `--apply`) cleans only expired sealed `review` shards without touching `eval`. | Local JSONL store tests, permission and secret-sentinel checks, history listing and prune output. |
 | Run the development set and the independent acceptance set. | Labels never appear in model material. Every case traces to fixed commits and a human basis. | Input manifests, case grouping, adjudication records. |
 | Run Control A (paired verification) and Control B (monolithic vs concurrent specialists + change tiering) under the same budget. | Verification filtering, false kills, specialist gains, and budget squeeze are separated with one consistent time and token measure; the chosen default matches the recorded rules. | Paired IDs, stage JSON, per-run JSONL records, summary computation, decision note. |
 | Perform one real prompt change and a multi-model comparison (including tiered discovery/verification routing). | Before/after differences and model-routing choices have raw evidence; reverting or keeping the simpler baseline is acceptable when gains do not pay off. | Prompt commits, failing sample, comparison batches, selection conclusion. |
 | Add samples with failures, `unknown` results, duplicate root causes, pending adjudications, and zero denominators. | Metrics recompute by hand, and quality is never inflated by dropping failed or pending items. | Metric unit tests, raw counts, `metrics.json`. |
-| Replay a fix, an unfixed issue, a location change, a budget interruption, and a high-churn PR exceeding the automatic round guardrail. | Recheck correctness and `unknown` share stay separate, engineering state rules hold, and the round guardrail halts automatic churn cleanly while preserving manual rerun. | State and guardrail regression results, recheck adjudications. |
+| Replay a fix, an unfixed issue, a location change, a budget interruption, `/ai-review` active trigger, and opt-in `synchronize` churn pause. | Recheck correctness and `unknown` share stay separate, authorized `/ai-review` triggers manual recheck cleanly, and opt-in `synchronize` churn pauses via `CommentState` (`schemaVersion: 3`) with zero comment writes while preserving manual reruns. | State, trigger authorization, and guardrail regression results, recheck adjudications. |
 
 ## Segment 5: release and frictionless independent onboarding
 
 ### Goal
 
 A person who never worked on this project, with repository configuration
-permission, onboards against a fixed version in minutes using the zero-command
-default workflow, receives a quiet high-signal report, sees automatic recheck
-results after a fix (and optionally exercises a copy-pasteable disposition
-command), and recovers from a failure. The maintainer holds one complete release
-and trial record, with facts measured from this release and this trial.
+permission, onboards against a fixed version in minutes using the Mode 1
+default workflow, receives a quiet high-signal report on PR open/ready, pushes a
+fix and triggers an active `/ai-review` recheck (or optionally enables automatic
+`synchronize` follow-ups with the churn guardrail, and optionally exercises a
+copy-pasteable disposition command), and recovers from a failure. The maintainer
+holds one complete release and trial record, with facts measured from this
+release and this trial.
 
 ### Steps
 
 1. **Polish the onboarding interface and release a fixed version.** Complete
    the root `README.md`, `examples/caller.yml`, and a configuration sample.
-   Lead with the **zero-command default loop** (copy `caller.yml`, set model
-   key and variables, open a PR, read 1 to 5 verified findings, push a fix for
-   automatic recheck). Document `/ai-review <FINDING_ID> ...` slash commands as
-   an optional advanced workflow, and render ready-to-copy command examples
-   beside open findings in the PR comment so users never have to assemble 64-hex
-   IDs by hand. Cover the supported scope, the model secret and model ID, the PR
-   and manual triggers, the local JSONL history path for CLI users, the run
-   budget, the caller-pays cost, the common configuration errors, and the rerun
-   path. Document the storage boundary clearly: PR state stays in one canonical
-   PR comment, Actions artifacts serve 7-day transport and diagnostics only,
-   local CLI and eval runs append to user-local JSONL files, and the first
-   release includes no standalone backend, database server, or cross-PR
-   analytics. Draft and fork PRs
-   are skipped by default, and no permission escalation goes around the scope.
-   Every example comes from the working workflow, and no placeholder that cannot
-   run stays in the docs.
+   Lead with the **Mode 1 default loop** (copy `caller.yml`, set model key and
+   variables, open a PR or mark it ready for review, read 1 to 5 verified
+   findings, push a fix and comment `/ai-review` for recheck — plus document the
+   one-line `synchronize` opt-in for teams wanting automatic rechecks on every
+   push, guarded by `automatic-follow-up-limit`). Document
+   `/ai-review <FINDING_ID> ...` slash commands as an optional advanced
+   disposition workflow, and render ready-to-copy command examples beside open
+   findings in the PR comment so users never have to assemble 64-hex IDs by
+   hand. Cover the supported scope, the model secret and model ID (including
+   single-key OpenRouter/LiteLLM gateway usage), the automatic and `/ai-review`
+   / `workflow_dispatch` triggers, the local JSONL history path and `history prune`
+   for CLI users, the run budget, the caller-pays cost, the common configuration
+   errors, and the rerun path. Document the storage boundary clearly: PR state
+   stays in one canonical PR comment, Actions artifacts serve 7-day transport
+   and diagnostics only, local CLI and eval runs append to user-local JSONL
+   files (`journals/review/` vs pinned `journals/eval/`), and the first release
+   includes no standalone backend, database server, or cross-PR analytics. Draft
+   and fork PRs are skipped by default, and no permission escalation goes around
+   the scope. Every example comes from the working workflow, and no placeholder
+   that cannot run stays in the docs.
 
    Ship and verify the Action version A first, then the reusable workflow
    version B that references A, and have callers pin B to a commit SHA.
@@ -778,9 +810,10 @@ and trial record, with facts measured from this release and this trial.
 2. **Complete one independent onboarding and fix.** The user configures the
    secret and the model in their own Java repository, adds the caller
    workflow, opens a defect PR, reads the report, commits a fix or a
-   fixed-format disposition, waits for the recheck, and reruns manually
-   once. Record the onboarding window, the help requests, the configuration
-   failure points, and the final report. This is separate from
+   fixed-format disposition, triggers the recheck (via `/ai-review` under
+   Mode 1 or automatic push if `synchronize` is enabled), and reruns via
+   `workflow_dispatch` once. Record the onboarding window, the help requests, the
+   configuration failure points, and the final report. This is separate from
    single-review latency. The developer provides docs and answers only.
    Only actual independent completion counts. If nobody participates yet,
    the item stays open, and a developer demo does not substitute.
