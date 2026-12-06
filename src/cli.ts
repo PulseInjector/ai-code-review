@@ -144,7 +144,7 @@ async function productionPrDependencies(command: PrCommand, budget: ExecutionBud
     github: createGitHubReader(env),
     execution: executionContext.execution,
     progress: (event) => stderr(JSON.stringify(event)),
-    modelIdentity: () => modelRecordSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, modelId: env.REVIEW_MODEL_ID }),
+    modelIdentity: () => modelRecordSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, modelId: env.REVIEW_MODEL_ID, endpoint: env.REVIEW_MODEL_BASE_URL }),
     model: () => loadModelConfiguration(env),
     budget,
     productCommit: await readProductCommit(),
@@ -179,7 +179,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         return run.artifacts.result.status === "failed" ? 1 : 0
       }
       case "review-pr": {
-        const budget = createBudget(systemClock, 300_000)
+        const budget = createBudget(systemClock, 600_000)
         const prDeps = await (deps.prDependencies === undefined
           ? productionPrDependencies(command, budget, env, stderr)
           : deps.prDependencies(command, budget))

@@ -21,6 +21,50 @@ function modelResponse(text: string) {
 
 const workerPath = join(import.meta.dir, "worker.ts")
 
+test("an isolated model worker uses the operator's HTTP proxy", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-proxy-"))
+  const material = join(root, "material")
+  const requests: string[] = []
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    requests.push(request.url)
+    return requests.length === 1
+      ? resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+      : modelResponse("Done")
+  } })
+  try {
+    await mkdir(material)
+    const options = {
+      runDirectory: root, materialDirectory: material, apiKey: "proxy-test-key", timeoutMs: 8_000, cleanupGraceMs: 500,
+      model: { providerID: "test", modelID: "test-model", baseURL: "http://review-model.invalid/v1" },
+      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      prompts: [{ name: "discover", text: "Discover through the configured proxy." }],
+    }
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
+      import { runIsolatedWorker } from ${JSON.stringify(join(import.meta.dir, "worker-process.ts"))};
+      console.log(JSON.stringify(await runIsolatedWorker(${JSON.stringify(options)})));
+    `], { stdout: "pipe", stderr: "pipe", env: {
+      ...process.env, HTTP_PROXY: proxyUrl, http_proxy: proxyUrl,
+      HTTPS_PROXY: proxyUrl, https_proxy: proxyUrl,
+      ALL_PROXY: proxyUrl, all_proxy: proxyUrl,
+      NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "localhost,127.0.0.1,::1",
+    } })
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect(stderr).toBe("")
+    expect(exitCode).toBe(0)
+    expect(JSON.parse(stdout)).toMatchObject({ status: "complete", cleanup: { hostClosed: true, forced: false } })
+    expect(requests).toEqual([
+      "http://review-model.invalid/v1/chat/completions",
+      "http://review-model.invalid/v1/chat/completions",
+    ])
+  } finally {
+    await proxy.stop(true)
+    await rm(root, { recursive: true, force: true })
+  }
+}, 15_000)
+
 for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))
@@ -236,7 +280,7 @@ test("an SDK discovery response completed after its deadline never starts verifi
     await writeFile(script, `
 import { existsSync } from "node:fs"
 const realNow = Date.now
-Date.now = () => realNow() + (existsSync(${JSON.stringify(jump)}) ? 121_000 : 0)
+Date.now = () => realNow() + (existsSync(${JSON.stringify(jump)}) ? 301_000 : 0)
 await import(${JSON.stringify(workerPath)})
 `)
     const result = await runIsolatedWorker({
@@ -425,7 +469,7 @@ test("the production supervisor kills a hung worker group at its exact kill dead
     const signalPath = join(root, "interrupted")
     const discoverySignalPath = join(root, "discovery-interrupted")
     const material = join(root, "material")
-    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 290_000, workerKillEpochMs: started + 298_000, finalEpochMs: started + 300_000 }
+    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
     const progress = { ...runtimeFailure("in progress", "interrupted", false, "run-interrupted"), phaseDeadlines: { ...phaseDeadlines, discoveryEpochMs: started + 150_000 } }
     await mkdir(material)
     await writeFile(script, `
@@ -458,15 +502,15 @@ setInterval(() => {}, 1_000)
     advanceTo(150_000)
     for (let attempt = 0; attempt < 40 && !await Bun.file(discoverySignalPath).exists(); attempt++) await Bun.sleep(25)
     expect(await Bun.file(discoverySignalPath).text()).toBe("discovery interrupted")
-    advanceTo(289_999)
+    advanceTo(569_999)
     expect(await Bun.file(signalPath).exists()).toBe(false)
-    advanceTo(290_000)
+    advanceTo(570_000)
     for (let attempt = 0; attempt < 40 && !await Bun.file(signalPath).exists(); attempt++) await Bun.sleep(25)
     expect(await Bun.file(signalPath).text()).toBe("interrupted")
-    advanceTo(297_999)
+    advanceTo(589_999)
     expect(() => process.kill(reported.pid, 0)).not.toThrow()
     expect(() => process.kill(reported.child, 0)).not.toThrow()
-    advanceTo(298_000)
+    advanceTo(590_000)
     const result = await pending
     expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, usage: { kind: "unknown" } })
     for (let attempt = 0; attempt < 40; attempt++) {
@@ -475,10 +519,48 @@ setInterval(() => {}, 1_000)
     }
     expect(() => process.kill(reported.pid, 0)).toThrow()
     expect(() => process.kill(reported.child, 0)).toThrow()
+    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-process-cleanup.json"), JSON.stringify({ reported, phaseDeadlines, result, leaderGone: true, childGone: true }, null, 2))
     expect(() => process.kill(-reported.pid, 0)).toThrow()
   } finally {
-    advanceTo(300_000)
+    advanceTo(600_000)
     await pending?.catch(() => undefined)
     await rm(root, { recursive: true, force: true })
   }
 }, 15_000)
+
+test("the installed SDK corrects a foreign root-cause match in the same verification session", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-match-correction-"))
+  const material = join(root, "material")
+  await mkdir(join(material, "head"), { recursive: true })
+  await writeFile(join(material, "head/Service.java"), "return null;\n")
+  const location = { side: "head", path: "Service.java", startLine: 1, endLine: 1, excerpt: "return null;" }
+  const candidate = { id: "C-1", changeLocation: location, citations: [location], rootCause: "nullable collection", trigger: "iterate empty input", consequence: "crash" }
+  const existing = `G${"a".repeat(64)}-1`
+  let verifyRequests = 0
+  let discovered = false
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    if (request.method !== "POST") return new Response(null, { status: 404 })
+    const text = await request.text()
+    if (!text.includes("Independent matching phase")) {
+      if (discovered) return modelResponse("Done")
+      discovered = true
+      return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [candidate] }))
+    }
+    verifyRequests++
+    if (verifyRequests > 2) return modelResponse("Done")
+    return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "keep", reason: "same cause", evidence: [location],
+      match: { kind: "existing", findingId: verifyRequests === 1 ? `G${"b".repeat(64)}-1` : existing, reason: "same root after move" } }] }))
+  } })
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, timeoutMs: 60_000,
+      apiKey: "local-match-key", model: { providerID: "scripted", modelID: "match", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      phaseValidation: { changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
+      prompts: [{ name: "discover", text: "Find defects." }, { name: "verify", text: "Independent matching phase. Verify the candidate and match the retained root." }],
+    })
+    expect(result.status).toBe("complete")
+    const verification = result.sessions.find(({ name }) => name === "verify")
+    expect(verification?.outputSubmissions?.records.map(({ status }) => status)).toEqual(["rejected", "accepted"])
+    if (verification?.status !== "complete") throw new Error("matching did not complete")
+    expect(JSON.parse(verification.text).verifications[0].match.findingId).toBe(existing)
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 20_000)

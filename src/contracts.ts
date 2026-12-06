@@ -1,4 +1,6 @@
 import { z } from "zod"
+import { reviewScopeSchema } from "./scope"
+import { findingIdSchema } from "./identity"
 
 const shaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
 export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
@@ -47,6 +49,11 @@ const keptVerificationSchema = z.strictObject({
   ...verificationFields,
   decision: z.literal("keep"),
   evidence: z.array(codeReferenceSchema).min(1).max(12),
+  match: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("new"), reason: textSchema }),
+    z.strictObject({ kind: z.literal("existing"), findingId: findingIdSchema, reason: textSchema }),
+    z.strictObject({ kind: z.literal("unknown"), reason: textSchema }),
+  ]).optional(),
 })
 
 export const verificationSchema = z.discriminatedUnion("decision", [
@@ -78,7 +85,7 @@ export const verificationOutputSchema = z.strictObject({
   path: ["verifications"],
 })
 
-const verifiedIssueSchema = z.strictObject({
+export const verifiedIssueSchema = z.strictObject({
   candidate: candidateSchema,
   verification: keptVerificationSchema,
 }).refine((issue) => issue.verification.candidateId === issue.candidate.id, {
@@ -134,6 +141,7 @@ export const terminalResultPublishesNoIssues = (result: { status: string; issues
 export const reviewResultObjectSchema = z.strictObject({
   runId: identifierSchema,
   snapshot: snapshotSchema,
+  scope: reviewScopeSchema.nullable(),
   status: z.enum(["complete", "partial", "failed", "skipped"]),
   issues: z.array(verifiedIssueSchema).max(MAX_PUBLISHED_ISSUES),
   coverage: coverageSchema,

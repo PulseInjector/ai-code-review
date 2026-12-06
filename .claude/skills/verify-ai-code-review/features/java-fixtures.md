@@ -8,11 +8,14 @@ The Java fixture supplies a small executable behavior oracle so the review accep
 - `java-defect` proves the defect fixture fails its assertions.
 - `java-fix` proves the corrected fixture passes.
 - `java-guarded` proves the guarded variant passes.
+- `java-lifecycle` compiles base and H1–H5, independently checks null-result and
+  missing-filter defects, and verifies the normal path. Its controller assertions
+  stay outside the generated target repository.
 
 ## How to get to it (user POV)
 
 - Run `bun run smoke:java` for the toolchain check.
-- Run `bun test src/fixtures/java-review.test.ts` for the fixture behavior oracle.
+- Run `bun test src/fixtures/java-review.test.ts src/fixtures/java-lifecycle.test.ts` for the fixture behavior oracle.
 - Run `bun run verify --area java` for both checks through the verification CLI.
 
 ## Driving it with the verification CLI

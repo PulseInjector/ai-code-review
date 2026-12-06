@@ -51,11 +51,24 @@ describe("controlled model runtime", () => {
     expect(input).not.toContain(config.apiKey)
     const parsed = workerInputSchema.parse(JSON.parse(input))
     expect(parsed.prompts).toHaveLength(2)
-    expect(parsed.phaseDeadlines.discoveryEpochMs).toBeNull()
+    expect(parsed.phaseDeadlines.discoveryEpochMs).toBe(deadlines.discoveryEpochMs)
     expect(parsed.phaseDeadlines.analysisStopEpochMs).toBeGreaterThan(Date.now() + 280_000)
-    const env = buildWorkerEnvironment(config)
+    const env = buildWorkerEnvironment(config, {})
     expect(env.OPENAI_API_KEY).toBe(config.apiKey)
     expect(Object.keys(env).sort()).toEqual(["HOME", "OPENAI_API_KEY", "PATH", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"])
+  })
+  test("preserves only the operator's proxy settings alongside the isolated environment", () => {
+    const proxy = {
+      HTTP_PROXY: "http://upper-proxy.invalid:8080", http_proxy: "http://lower-proxy.invalid:8080",
+      HTTPS_PROXY: "http://secure-upper.invalid:8080", https_proxy: "http://secure-lower.invalid:8080",
+      ALL_PROXY: "http://fallback-upper.invalid:8080", all_proxy: "http://fallback-lower.invalid:8080",
+      NO_PROXY: "localhost,127.0.0.1,::1", no_proxy: "",
+    }
+    const env = buildWorkerEnvironment(config, {
+      ...proxy, OPENCODE_CONFIG: "untrusted", NODE_OPTIONS: "--require untrusted", UNRELATED_SECRET: "private",
+      HOME: "/ambient/home", PATH: "/ambient/bin", OPENAI_API_KEY: "ambient-key",
+    })
+    expect(env).toEqual({ ...buildWorkerEnvironment(config, {}), ...proxy })
   })
   test("accepts the existing four-field provider configuration and rejects credentials in endpoint URLs", () => {
     expect(loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "axonhub", REVIEW_MODEL_BASE_URL: "https://example.com/v1", REVIEW_MODEL_ID: "vendor/model", REVIEW_MODEL_API_KEY: "key" }).model.providerID).toBe("axonhub")

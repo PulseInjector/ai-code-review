@@ -90,6 +90,7 @@ async function startScriptServer(script: (kind: RequestKind, kindIndex: number) 
     hostname: "127.0.0.1",
     port: 0,
     fetch: async (request) => {
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/chat/completions") return new Response(null, { status: 404 })
       paths.push(new URL(request.url).pathname)
       const body = JSON.stringify(JSON.parse(await request.text()))
       const kind = classifyKind(body)
@@ -141,7 +142,9 @@ async function driveScenario(scenario: Scenario, script: (kind: RequestKind, kin
       throw new Error(`scripted driver failed: ${detail || "no diagnostic output"}${samples}`)
     }
     if (observation === undefined) throw new Error("scripted driver wrote no observation")
-    return { ...observation, serverCounts: server.counts(), times: server.times, paths: server.paths }
+    const evidence = { ...observation, serverCounts: server.counts(), times: server.times, paths: server.paths }
+    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, `sdk-${scenario}-${Date.now()}.json`), JSON.stringify(evidence, null, 2))
+    return evidence
   } finally {
     await server.stop()
     await rm(root, { recursive: true, force: true })

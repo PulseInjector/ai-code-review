@@ -13,12 +13,23 @@ The review runtime disables model HTTP redirects, optional title generation,
 and background compaction. Primary review calls and foreground compaction
 can send up to three requests per call. Only transient failures can retry.
 Retries wait 1,000 ms and 2,000 ms respectively, or longer if `Retry-After`
-requires it. Each send needs at least 2,000 ms left in the phase.
+requires it. Each send needs at least 15,000 ms before the earliest request, batch, stage, or analysis deadline. One logical request, including retries and the response stream, has at most 60 seconds.
 
 The runtime blocks standalone `sessions.generate` before it contacts the
 provider. Review does not use it, and OpenCode 2.2.7 does not expose a retry
 hook for that call. If the prompt response is lost, the worker checks the
 original session for the prompt and never resubmits it.
+
+The isolated worker inherits the operator's `HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, and `NO_PROXY` settings, including their lowercase forms. Bun
+applies these settings to model HTTP requests. The worker still uses its
+own home and configuration directories and does not inherit other ambient
+configuration. Proxy values stay in the process environment, outside run
+inputs and configuration artifacts.
+
+The redirect restriction applies to model requests. SDK dependency downloads
+retain normal redirect handling so the SDK can install its checksum-verified
+search binary for `glob` and `grep` in the isolated runtime.
 
 ## Install and Check
 
@@ -46,6 +57,28 @@ bun run verify --area github
 
 The command prints an evidence directory containing `summary.json`, command logs, and any generated review reports. Temporary fixture repositories are removed; the evidence remains. A verification command exits `1` if a check fails. See the [project verification skill](.claude/skills/verify-ai-code-review/SKILL.md) for what each journey proves. A relative symlink at `.agents/skills/verify-ai-code-review` keeps the same content discoverable for agents that read `.agents/skills` instead.
 
+## Review budget profiles
+
+The command freezes `segment-3-budget-v1` at startup. Stage deadlines are absolute.
+Unused time moves to later work without consuming its reservation.
+
+| Work | Preparation | Old rechecks | Discovery | New verification | Finish |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| New findings only | 60 s | 0 s | 240 s | 270 s | 30 s |
+| Old and new findings | 60 s | 180 s | 180 s | 150 s | 30 s |
+| Old findings only | 60 s | 510 s | 0 s | 0 s | 30 s |
+
+The old-only profile requires a confirmed checkpoint with the same snapshot and
+fingerprint. Every open finding is due. Each independent verification session has
+at most four items and 90 seconds. A batch starts only with at least 30 seconds
+left in its active stage. Unstarted or incomplete rechecks retain their prior
+evidence and record an explicit unknown result. They cannot advance a checkpoint.
+
+Publication has a separate 120-second deadline. GitHub requests have at most
+20 seconds. Publication operations stop at second 110 and reserve the final
+10 seconds for evidence. The hosted review job allows 15 minutes and the publish
+job allows four minutes, including setup and artifact transfer.
+
 ## Model Connection
 
 Copy `.env.example` to `.env.local` and set all four fields:
@@ -63,7 +96,7 @@ Copy `.env.example` to `.env.local` and set all four fields:
 bun run smoke:model
 ```
 
-`bun run smoke:review` runs three full live reviews against the Java defect, guarded, and incomplete-material cases. The incomplete case makes the supporting caller exceed the snapshot limit. Successful and failed run artifacts remain under the printed temporary directory for inspection. To keep a run, use `~/.local/share/ai-code-review/runs/<date>-<case>/`, for example `~/.local/share/ai-code-review/runs/20261120-defect/`. That location has no ancestor `AGENTS.md`, so SDK tools cannot load ambient instructions.
+`bun run smoke:review` runs three full live reviews against the Java defect, guarded, and incomplete-material cases. The incomplete case makes the supporting caller exceed the snapshot limit. Successful and failed run artifacts remain under the printed temporary directory for inspection. To keep a run permanently on disk, place it under `~/.local/share/ai-code-review/runs/<date>-<case>/` (for example `~/.local/share/ai-code-review/runs/20261120-defect/`). That user-local directory sits outside any target repository (so SDK tools cannot load ambient `AGENTS.md` instructions) and is the planned root for Segment 4's append-only local JSONL run history.
 
 `bun run verify --live` runs the model smoke check first and, on success, runs the three-case acceptance. Both steps make live API calls and can incur charges. `bun run verify doctor --live` only checks that the four settings have the expected format; it does not contact the provider or validate credentials.
 
@@ -79,6 +112,8 @@ bun run review -- --repo /path/to/repo --base <revision> --head <revision> --out
 
 The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, omitted paths and reasons, and the preparation status. The initial limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Excluded files and exhausted limits are recorded; an omitted changed file or size-limited supporting file makes the preparation status `partial`.
 
+PR reviews also record the selected discovery range, review fingerprint, fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
+
 The source checkout is never used as the material directory. `REVIEW.md`, when present, is read from the fixed base commit as an explicitly sourced instruction in the manifest. Target `AGENTS.md`, runtime configuration directories, secrets, binary files, and symbolic links are not copied into searchable material.
 
 Run artifacts include:
@@ -91,7 +126,7 @@ Run artifacts include:
 | `candidates.json`, `verifications.json`, `sessions.json` | Structured decisions, canonical phase JSON, and bounded accepted/rejected tool submissions with errors and explicit diagnostic truncation. |
 | `coverage.json`, `tool-trace.json`, `timing.json`, `usage.json`, `cleanup.json` | Unfinished work, tool reads and pending pages, phase timing, settled or unknown token usage, and host shutdown. |
 
-The 300-second budget covers preparation, worker initialization, both sessions, cleanup, and reporting. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
+The 600-second budget covers preparation, worker initialization, old-finding rechecks, discovery, candidate verification, cleanup, and reporting. Analysis stops at second 570. Worker cleanup ends by second 590, leaving the final 10 seconds for parent evidence writes. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
 
 The command writes one JSON summary to stdout. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
 
@@ -119,6 +154,30 @@ The publisher validates the package, selects the lowest-ID owned bot comment, an
 
 The command prints one JSON summary with the publication result, comment ID, evidence directory, and exit code. `publish-result.json` records the checks, intended body digests, write intents, and failures. Actions runs place it in `publish-evidence` under the attempt's runner temporary directory. Missing artifacts, rejected packages, failed reviews, and failed publication exit `1`. Stale results and already published results exit `0`. Failure and skip notes retain the last usable report in a separate section.
 
+Ordinary PR comments can contain one feedback command. Use the full finding ID and
+one reason of 1 to 240 Unicode code points on the same line:
+
+```text
+/ai-review <FINDING_ID> false-positive <reason>
+/ai-review <FINDING_ID> expected <reason>
+/ai-review <FINDING_ID> accept-risk <reason>
+/ai-review <FINDING_ID> defer <reason>
+/ai-review <FINDING_ID> reopen <reason>
+/ai-review <FINDING_ID> duplicate-of <TARGET_ID> <reason>
+```
+
+The next push or manual review processes feedback. A reply does not trigger a
+review. The actor must have effective write or admin permission, verified against
+the returned GitHub user ID. A failed comment or permission read stops analysis
+and preserves the prior comment. Known malformed or unauthorized commands are
+reported without blocking unrelated work.
+
+Human closure leaves the code assessment unchanged. Deferred findings remain due.
+Closed findings leave routine rechecks. Discovery still matches new candidates
+against all retained records. A code-fixed recurrence requires independent
+verification before the original ID reopens. Reports include active and closed
+counts, due and conclusive IDs, rejected feedback, and evidence snapshot SHAs.
+
 The deployed form of these commands is in [GitHub Action and reusable workflow](#github-action-and-reusable-workflow).
 
 ## GitHub Action and reusable workflow
@@ -127,12 +186,12 @@ The root `action.yml` is a composite Action. It accepts `mode` (`review` or `pub
 
 `.github/workflows/review.yml` is a `workflow_call` workflow. It accepts `pr`, `config`, `model-provider-id`, `model-base-url`, and `model-id`, plus the `model-api-key` secret. The workflow sets `permissions: {}`. The review job has `contents: read`, `pull-requests: read`, and `actions: read`. The publish job has `contents: read`, `pull-requests: write`, and `actions: read`. Only the review job receives the model secret.
 
-The workflow uses one concurrency group for the product, a repository, and a pull request, with `cancel-in-progress: false`. The review job uploads the handoff and replay artifacts with names that include the run ID and attempt, and keeps them for seven days. It uploads them even when the job fails. The publish job downloads only the current run's handoff and writes the summary comment.
+The workflow uses one concurrency group for the product, a repository, and a pull request, with `cancel-in-progress: false`. The review job uploads the handoff and replay artifacts with names that include the run ID and attempt, and keeps them for seven days. It uploads them even when the job fails. The publish job downloads only the current run's handoff and writes the summary comment. Actions artifacts are short-lived transport and diagnostic records only; they are never read back to reconstruct PR state after expiration. Durable PR-scoped state lives in the canonical PR comment (no database server is used in v1), while durable local run and evaluation history belongs under the user-local data directory (planned as append-only JSONL in Segment 4).
 
 Callers pin the reusable workflow to a full commit SHA. The workflow pins the product Action to a full commit SHA in both jobs. The caller triggers are `opened`, `synchronize`, `reopened`, `ready_for_review`, and `edited`, plus a `workflow_dispatch` input for the pull request number. `renderCallerWorkflow` in `scripts/workflows.ts` generates `examples/caller.yml` from a workflow commit. Regenerate the example when the workflow commit changes.
 
 The workflow is the only comment writer for a repository and a pull request. A caller that runs another publisher outside the workflow breaks that guarantee. The publish command refuses local writes.
 
-If the canonical comment state is invalid, the publisher keeps the previous report and writes nothing. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary.
+A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 2 state.
 
 A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change. [docs/segment-2-design.md](docs/segment-2-design.md) records the publication freshness rules and the full failure analysis.

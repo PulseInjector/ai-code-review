@@ -1,12 +1,12 @@
 # Project plan
 
-This document is the product plan for the review tool. It records the scope,
-the implementation steps, and the acceptance criteria for each feature segment.
-`CONTRIBUTING.md` covers the change workflow. `ENVIRONMENT.md` covers the
-toolchain, the commands, and the model configuration.
+This plan defines the review tool's scope, implementation order, and
+acceptance criteria for each feature segment. `CONTRIBUTING.md` covers the
+change workflow. `ENVIRONMENT.md` covers the toolchain, commands, and model
+configuration.
 
-This plan holds scope and acceptance. It does not track pull request status.
-Current progress lives in "Current state" and in the pull requests on `main`.
+The "Current state" section records segment progress. Pull requests targeting
+`main` record their own status, checks, and review outcomes.
 
 ## Current state
 
@@ -14,53 +14,97 @@ Segment 1, one complete local review, is merged. Pull request #3 added the
 review command and the reports. Pull request #5 added the verification CLI and
 the project skill.
 
-Stage-one acceptance passed on 2026-11-18. The defect case published one
+Segment 1 acceptance passed on 2026-11-18. The defect case published one
 verified finding. The guarded case published none. The incomplete-material
 case reported partial coverage. `bun run smoke:review` reruns the three live
 cases.
 
-Segment 2, GitHub PR feedback, is implemented on the
-`feat/segment-2-pr-review` integration branch. Its implementation design is
-[docs/segment-2-design.md](docs/segment-2-design.md), and the branch contains
-the implementation and deterministic checks for checkpoints 1 through 7.
-The GitHub area verification passes. Live workflow evidence is incomplete:
-the latest diagnostic run used no model key, failed review, and reached a
-publish permission denial. It did not prove the normal live review and publish
-path. Follow-up evidence is tracked in issue #14. The stage-two integration
-pull request is the next delivery step; do not treat the incomplete live row
-as a passed acceptance result.
+Segment 2, GitHub PR feedback, merged through pull request #15 on 2026-11-22.
+Its implementation design is
+[docs/segment-2-design.md](docs/segment-2-design.md). The deterministic GitHub
+verification passes. Later live runs used fixed product versions and reached
+the provider, but published only failure notes. Issue #14 tracks the remaining
+live acceptance. Neither the merged implementation nor a published failure
+note proves that a live review succeeded.
+
+Segment 3, incremental review and finding follow-up, is in progress on
+`feat/segment-3`. Checkpoints 1 through 4 are committed (`779ce21`, `d63f9a1`,
+`66c0197`, `cc95829`), implementing the comment state format
+(`schemaVersion: 2`), confirmed checkpoint publication, incremental scope
+selection with deterministic fingerprints, the shared 600-second budget policy
+and due-finding recheck scheduler, and authorized PR feedback with
+retained-finding matching. Checkpoint 5 capacity limits, damaged-state recovery,
+and the Java lifecycle fixture are implemented. Deterministic verification and
+both live acceptance layers passed on 2026-12-05 against candidate `8cc0997`.
+Segment 3 awaits integration review and merge. The
+[acceptance record](docs/segment-3-design.md#accepted-candidate) fixes the tested
+Action and workflow references.
 
 ## Goal and scope
 
-Ship a reviewable, attachable GitHub PR review product. A developer pushes
-changes and receives a report of functional defects with code evidence. After a
-fix or a written disposition, the next review follows up on the same numbered
-issue. A maintainer can replay fixed cases, compare versions, and publish
-improvements.
+Ship a CI-native, zero-backend AI code review product that developers can run
+locally from the CLI or add directly to a GitHub repository. A developer pushes
+changes and receives a quiet, high-signal report of functional defects backed
+by fixed-snapshot code evidence. After a fix or an optional written disposition,
+the next review follows up on the same numbered issue. Locally, every review and
+evaluation run appends durable JSONL history so a developer or maintainer can
+inspect past runs, replay fixed cases, compare architectures and models, and
+publish evidence-backed improvements.
 
 The delivery includes the review program, an Action with a reusable workflow,
-the prompts, fixed cases with an eval program, the onboarding docs, and a
-record of one independent user completing onboarding and a fix loop.
+the local append-only JSONL history store, the prompts and orchestration logic,
+fixed cases with an eval program, the onboarding docs, and a record of one
+independent user who completes setup and a fix followed by a recheck.
+
+### Foundational architecture
+
+The product runs locally through the CLI or inside GitHub Actions with local
+append-only JSONL history. It uses no standalone backend or database server:
+
+- **Shared read-only snapshot material.** Each run freezes `base`, `head`, and
+  `mergeBase` commits. It exports text snapshots, numbered per-file diffs, and
+  explicit base `REVIEW.md` rules once onto disk outside the target repository.
+  Discovery, concurrent specialist sub-reviewers, and independent verification
+  read this shared material without copying full PR diffs into every prompt.
+- **Independent verification and quiet reporting.** Candidate discovery never
+  shares its reasoning chain with verification. Program validation checks exact
+  fixed-snapshot citations before publication, keeping feedback focused on
+  verified functional defects.
+- **Dual-tier persistence without a database server.**
+  - **PR-scoped state on GitHub.** One canonical PR summary comment stores
+    bounded embedded state (`schemaVersion: 2`) that survives after 7-day
+    GitHub Actions artifacts expire. Actions artifacts (`handoff`,
+    `replay-export`, `publish-evidence`) carry single-run transport and
+    diagnostic data only. Never use them to recover PR state.
+  - **Local durable history on developer and maintainer machines.** Local
+    `review` and `eval` runs append structured JSONL records under a user-local
+    data directory outside any target repository (`$XDG_DATA_HOME/ai-code-review/`
+    or `~/.local/share/ai-code-review/`). Runs and evaluation batches remain
+    queryable and comparable on disk without SQLite or a database server.
+- **Bounded PR-comment state and an I/O-free core.** PR-comment state-machine
+  scope ends when Segment 3 closes. Domain state reducers (`src/state.ts`) and
+  review orchestration (`src/review.ts`) perform no GitHub or storage I/O. That
+  boundary keeps state transitions deterministic, testable in memory, and
+  isolated from the comment publication adapter.
 
 The scope is fixed to collaborator branches in one repository and to ordinary
 functional correctness. A self-built Java repository provides acceptance.
-TypeScript orchestrates the product. OpenCode v2.2.7 runs the model and the tool
-loop. GitHub Actions executes. One PR summary comment holds the current issue
-state, and run artifacts hold the detailed records.
+TypeScript orchestrates the product. OpenCode v2.2.7 runs the model and the
+tool loop. GitHub Actions runs the hosted workflow.
 
 The first release assists human review. It is not a merge gate. Automatic
-fixes, generated tests, production deployment monitoring, fork PRs, multi-model
-voting, cross-repository indexing, and a standalone backend are out of scope.
-The eval program runs self-built cases. Reviewing a user PR only reads code and
-existing tests.
+fixes, generated tests, production deployment monitoring, fork PRs,
+multi-model voting, cross-repository indexing, and a standalone backend are
+out of scope for the first release. The eval program runs self-built cases. When reviewing a
+user PR, the product only reads code and existing tests.
 
 ## Verified technical baseline
 
-On 2026-11-13, a local checkout of `opencode` at tag v2.2.7, commit
-`fedc6f208aa2bd54c1019227214568083f6380ad`, was read directly. The tag source,
-the official docs in that repository, and the npm version metadata support the
-embedded integration described below. Third-party search results for OpenCode
-mix in old versions, so no such example decided an interface here.
+The technical baseline comes from direct inspection of the local `opencode`
+checkout on 2026-11-13 at tag v2.2.7, commit
+`fedc6f208aa2bd54c1019227214568083f6380ad`. The source, official documentation
+in that repository, and npm version metadata support the embedded integration
+below. Third-party examples were excluded because they mix OpenCode versions.
 
 The product uses `@opencode/sdk@2.2.7`. The older `@opencode-ai/sdk/v2` entry
 from early drafts was replaced in segment 1. Source citations in this plan, such
@@ -69,16 +113,25 @@ that v2.2.7 checkout.
 
 ## Segment overview
 
+The product is unreleased. Implement the target contracts directly and update
+internal callers and test fixtures together. Do not add converters, parallel
+execution paths, or fields solely to support data from earlier development
+segments. Retain schema versions and strict input validation. If a stored
+version is unsupported, report a clear error and leave the comment unchanged.
+With authorization, remove obsolete development comments from test fixtures
+before acceptance. If a later format change affects released data, determine
+the migration requirements from users' data retention needs.
+
 Build the segments in order. Each segment states its goal, its steps, and its
 acceptance. Later segments reuse the earlier entry points.
 
 | Order | Deliverable |
 | --- | --- |
-| 1. One real review locally | Fixed commits, tool-assisted reading, discovery and verification, a local report, and a replayable run. |
-| 2. Reliable feedback on a PR | Automatic and manual triggers, one summary comment, failure and partial feedback, stale handling, and retries. |
-| 3. Incremental review and fix follow-up | Stable issue numbers, incremental checkpoints, per-issue rechecks, author dispositions, and recovery. |
-| 4. Compare quality and tune prompts and models | A fixed-case eval, a paired verification control, one real prompt change, and a model comparison. |
-| 5. Release and independent onboarding | A versioned release, one independent user, measured results, and recorded evidence. |
+| 1. One real review locally | Fixed commits, shared read-only snapshot, tool-assisted reading, discovery and independent verification, a local report, and a replayable run. |
+| 2. Reliable feedback on a PR | Automatic and manual triggers, two-job trust boundary, one summary comment, failure and partial feedback, stale handling, and retries. |
+| 3. Incremental review and fix follow-up | Stable finding IDs, incremental checkpoints, due open rechecks, separate code and tracking state, capacity limits, and recovery (completes the PR-comment state machine). |
+| 4. Local JSONL history, orchestration, and eval-driven tuning | Local append-only JSONL run history, fixed-case evals, paired verification control, concurrent specialist discovery with change tiering, prompt tuning, tiered-model comparison, and loop guardrails. |
+| 5. Release and frictionless independent onboarding | A versioned release, zero-command default onboarding UX, one independent user trial, measured results, and the documented storage boundary. |
 
 ## Segment 1: one real review locally
 
@@ -228,15 +281,16 @@ the same review entry.
    and show progress. The prompt call returns acceptance, not the result.
 
    Page through `host.message.list({ sessionID, order: "asc", cursor })` to
-   find the `type: "idle"` message after this input, and check that
-   `outcome` is `succeeded`, `failed`, or `interrupted`. Poll once per second
-   as a backstop for missed events. The idle state at session creation never
-   counts as success. On success, select the validated result-tool submission within that
-   prompt-to-idle interval, check for assistant and idle errors, and read the
-   cumulative usage from `host.sessions.get({ sessionID })`. Per-step messages
-   serve phase analysis and cumulative fields serve the totals. Never add
-   both. In `finally`, cancel the event subscription and `await host.close()`.
-   Sources: `packages/client/src/promise/generated/types.ts:3328` and `:3920`,
+   find the `type: "idle"` message after this input, and check that `outcome`
+   is `succeeded`, `failed`, or `interrupted`. Poll once per second as a
+   backstop for missed events. The idle state at session creation never counts
+   as success. On success, select the validated result-tool submission within
+   that prompt-to-idle interval. Check for assistant and idle errors, then
+   read cumulative usage from `host.sessions.get({ sessionID })`. Use per-step
+   messages for phase analysis and cumulative fields for totals. Never add the
+   two together. In `finally`, cancel the event subscription and
+   `await host.close()`. Sources:
+   `packages/client/src/promise/generated/types.ts:3328` and `:3920`,
    `packages/client/src/promise/generated/client.ts:1749`,
    `packages/schema/src/session-message.ts:291`, and the same-version official
    SDK docs at `services/site/src/docs/content/build/sdk/index.mdx`.
@@ -260,8 +314,8 @@ the same review entry.
    schemas, and the program checks exact source evidence before accepting a
    submission. The OpenAI-compatible request hook requires tool use until
    acceptance and disables further calls afterward. It preserves the SDK
-   step cap and runs before request-policy accounting. The model can correct rejected tool arguments within the same
-   SDK loop and original budgets. No outer repair prompt or JSON repair is
+   step cap and runs before request-policy accounting. The model can correct
+   rejected tool arguments within the same SDK loop and original budgets. No outer repair prompt or JSON repair is
    allowed. Final assistant prose never supplies review results. A refusal,
    incomplete turn, or absence of a valid submission remains a failure.
    At most 8 candidates enter, and at most 5 new issues publish. The excess
@@ -314,7 +368,8 @@ the same review entry.
    seconds before the total deadline the parent requests a worker interrupt.
    The cleanup grace fits inside 300 seconds. If the absolute deadline
    passes, the parent kills the process group, and unsettled usage is marked
-   unknown. Segments 2 and 3 reuse this mechanism for their phase budgets.
+   unknown. Segment 2 retains this baseline. Segment 3 reuses deadline
+   enforcement with [the budget policy in its design](docs/segment-3-design.md#budget-policy).
    Source: `packages/core/src/session/runner/llm.ts:256`.
 
 7. **Keep replay records in the run artifacts.** Each run writes
@@ -477,294 +532,240 @@ segment 3.
 Fault injection lives in API and runtime adapters under tests. The public
 commands gain no "write arbitrary state" entry point.
 
-## Segment 3: incremental review and fix follow-up
+## Segment 3: incremental review and finding follow-up
+
+Segment 3 adds stable finding identities, rechecks, author feedback, and
+confirmed checkpoint publication. Its implementation order is state and
+publication, scope selection, shared budgets and rechecks, feedback and
+matching, then capacity and recovery.
+
+Each checkpoint includes its local checks and required evidence. The final
+checkpoint splits live verification into two layers: seven local live-model
+runs (`L1`–`L7`, limit 8 with at most one diagnosed infrastructure replacement)
+for the full A/B finding lifecycle, followed by three hosted GitHub Actions
+workflow calls (`G1`–`G3`, limit 4 with at most one diagnosed infrastructure
+replacement) for pinned workflow execution, real permission reads, and
+incremental comment publication. The design defines the detailed contracts and
+pass conditions.
+
+See [the Segment 3 design](docs/segment-3-design.md). Checkpoints 1 through 4
+are implemented on `feat/segment-3` (comment state format `schemaVersion: 2`,
+confirmed checkpoint publication, incremental scope selection, shared
+600-second budget and due-finding rechecks, authorized feedback, and
+retained-finding matching). Checkpoint 5 capacity limits, damaged-state recovery,
+and the Java lifecycle fixture are implemented. Its deterministic checks and
+all ten live cases passed on 2026-12-05. See the
+[accepted candidate](docs/segment-3-design.md#accepted-candidate) for the fixed
+versions, evidence scope, and remaining integration review.
+
+Segment 3 completes the PR-comment state machine. Do not add further
+comment-embedded state protocols, slash commands, or multi-write comment
+mechanics in later segments. Durable local history belongs in Segment 4's
+append-only JSONL store. Cross-PR tracking, multi-repository analytics, and
+standalone database backends remain out of scope for the first release.
+
+## Segment 4: local JSONL history, orchestration, and eval-driven tuning
 
 ### Goal
 
-After a fix or a disposition, the same issue keeps its number, and the
-report says `persists`, `addressed`, or `unknown`. A partial completion, a
-force push, and a damaged comment still recover a sane review scope. The
-user never matches reports across rounds by hand.
+A developer and maintainer get durable local append-only JSONL history for
+reviews and evaluations, can replay fixed defect cases with one command, and can
+measure, rather than guess, whether independent verification, concurrent
+specialist discovery with change-scope tiering, prompt edits, and tiered model
+routing improve precision, recall, latency, and token cost. This segment must
+produce durable local history, controlled architectural and verification
+comparisons, one evidence-based prompt change, and a real model comparison
+(including tiered discovery/verification routing). It does not assume that every
+complex mechanism pays off; a simpler configuration wins whenever added cost or
+latency fails to improve measured quality.
 
 ### Steps
 
-1. **Extend the state before the scope.** Add `src/state.ts` and
-   `src/feedback.ts`. Upgrade the comment state to a versioned compact
-   structure: `repositoryId` and `prNumber`, `generation`,
-   `lastCompleteSnapshot`, `lastAttempt`, `nextFindingNumber`, and
-   `findings`. Each finding stores a stable ID, a root-cause summary, the
-   file and symbol, the commit where it was first found, the last recheck
-   commit and evidence, one of `persists`, `addressed`, or `unknown`, and
-   separate author disposition fields. Numbers use the generation plus an
-   incrementing counter. A rebuild switches generation so old replies cannot
-   dispose of new issues. Runs with an old schema get an explicit migration
-   function, and a migration failure falls back to a rebuild.
+1. **Add local append-only JSONL history outside target repositories.** Create a
+   local store module (e.g., `src/local-store.ts`) that appends structured JSONL
+   run records to a user-local data directory (`$XDG_DATA_HOME/ai-code-review/`
+   or `~/.local/share/ai-code-review/`, overridable via config/env for tests)
+   strictly outside any target Git checkout so ambient instructions never leak
+   into SDK tools. Do not add a database server or SQLite.
 
-   The current state lives in a schema-versioned encoded JSON block inside
-   the comment, and the readable part still lists the issues and their
-   states. Detailed candidates, full evidence, and historical snapshots go
-   to the artifacts. The program validates the comment author, the product
-   marker, the repository, and the PR. Only parsed state enters the program,
-   and model text is never treated as a state command.
+   Record immutable per-run entries for both local `review` and `eval` runs:
+   run ID, timestamp, repository identity, frozen commits, product/SDK/prompt
+   hashes, model routing, orchestration mode, status, coverage, verified
+   findings, stage durations, and settled or unknown token usage. Add a minimal
+   local inspection command (`bun run history` or `review --history` /
+   `eval compare`) so a developer or maintainer can list past runs and compare
+   versions from disk after temporary directories or 7-day Actions artifacts are
+   gone. Keep secrets out of JSONL logs and restrict directory/file permissions
+   (`0700` / `0600`).
 
-2. **A complete checkpoint decides the discovery scope.** Freeze the current
-   base, head, and merge base each round. When there is no checkpoint, the
-   base or merge base changed, history objects are missing, or the
-   checkpoint is not an ancestor of the current head, fall back to
-   `mergeBase → head` and record the reason. Otherwise the discovery range
-   is the incremental diff `lastCompleteHead → currentHead`. The first
-   version always goes full when the base changed, to reduce the influence
-   of an old baseline.
+2. **Grow the fixed cases into a small decidable set ("incidents as evals").**
+   Add `src/eval.ts` and `evals/cases.json`, and add an `eval` command to the
+   CLI. Keep the segment 1 cross-file `null` case and add three more scenario
+   families: condition branches, return-field compatibility, and computed
+   results. Each scenario has at least a defect change, a normal change, and a
+   fix change. Also build independent acceptance scenarios with different
+   business conditions and code structures, so the development and acceptance
+   sets each cover four families. Group everything by root-cause family, and put
+   near rewrites and fix versions in the same group as the original. The
+   starting target is 8 scenario families and 24 change snapshots. That is an
+   execution size, not a statistical claim.
 
-   Add `coverage.discoveryComplete` and `coverage.recheckComplete`. The
-   checkpoint rule is conservative: advance `lastCompleteSnapshot` only
-   when the discovery scope was complete, every due recheck was handled, the
-   result is valid, and it was published against a still-matching snapshot.
-   `partial`, `failed`, and `stale` never advance. When A is complete, B is
-   partial, and C arrives, C compares A to C. Trusted findings do not block
-   a complete flow. A publish cap or a key-material truncation keeps the old
-   checkpoint.
+   Each case records the input commits, the expected defect and trigger path,
+   the business rule, the normal or fix rationale, the human adjudicator, and
+   the date. Self-built Java tests and code walkthroughs confirm the truth. The
+   controller owns the labels, and model input contains only material the
+   product can normally obtain. Acceptance labels stay in a separate directory,
+   and the snapshot builder never copies them. Segment 3's multi-round state and
+   segment 2's failure and publishing cases enter the engineering regression
+   too, but stay separate from the model quality statistics. Any real defect or
+   false positive surfaced in later trials enters this fixed suite as a
+   regression case.
 
-3. **Prepare old issues before discovery, and recheck each in verification.**
-   The discovery prompt carries the old issue IDs and root causes in compact
-   form to help flag duplicates, but an old-issue recheck never depends on
-   the model rediscovering it. The verification input holds the new
-   candidates and the old issues together, and returns candidate verdicts
-   and rechecks separately. Every old ID must get a result. The program
-   fills `unknown` for a missing, skipped, or over-budget item and keeps the
-   previous evidence. A missing recheck is never a fix.
+3. **Save phase artifacts, append JSONL eval logs, and fix comparison rules.**
+   `eval` reuses the real `review` flow. Never build a parallel model pipeline
+   for evaluation. Pin the runtime, the code, the prompts, the orchestration
+   mode, the model routing, and the config versions for each batch. Write
+   `cases.jsonl`, `judgements.jsonl`, `metrics.json`, and `summary.md` to the
+   batch directory and register the batch in the local JSONL store. Keep per
+   case the candidates, verifications, publish filtering, coverage, usage, and
+   duration. A human adjudicates TP, FP, and FN per root cause and trigger. A
+   newly found unlabeled issue is adjudicated before the label version updates,
+   and an undecidable one is listed apart. A deduplicated root cause counts
+   once, and repeated feedback is tracked separately.
 
-   `addressed` requires code evidence from the current snapshot that
-   removes the original trigger path or root cause. Not being re-reported, a
-   moved line number, or a deleted file is not enough. A recheck that finds
-   the issue still present updates the citations. New-to-old matching
-   prefers explicit old IDs, then file, symbol, and root cause with the
-   verifier's stated link. An unclear match stays pending confirmation, and
-   the program never auto-closes or force-merges. `duplicate-of` records a
-   human-confirmed link. Verification is still a separate session, isolated
-   from the discovery reasoning.
+   Fix comparison definitions and acceptance rules before reading numbers. The
+   summary includes at least: adjudicated precision as `TP/(TP+FP)`, recall on
+   known defects as `TP/(TP+FN)`, the share of normal changes that received a
+   wrong suggestion, verification false kills, the recheck correctness rate for
+   `persists` and `addressed` with the `unknown` share, the counts of complete,
+   partial, and failed runs, per-stage and total duration, and tokens with
+   available cost. A miss caused by a failed run or an exhausted budget still
+   counts in the known-defect denominator. A zero denominator is reported as
+   N/A, and every ratio lists its raw counts and pending adjudications.
 
-4. **Author dispositions in the same recheck flow.** Support fixed-format
-   replies: `/ai-review <ID> false-positive <reason>`, `expected`, `defer`,
-   `reopen`, and `duplicate-of <ID>`. The first version accepts only authors
-   with write, maintain, or admin permission on the repository. Deduplicate
-   by comment ID and `updated_at`, and let the latest valid opinion after
-   an edit win. Feedback is read at the next automatic or manual review.
-   No new `issue_comment` trigger and no chat service are added. Store
-   `authorDisposition`, the actor, the time, the source comment, and the
-   reason, separately from `codeVerdict`. `defer` is not a fix.
-   `false-positive` and `expected` are author rulings and never pose as
-   model proof that the root cause is gone. The same root cause is not
-   re-raised as a new alert. After related code changes, the recheck still
-   runs and shows the current evidence, and a materially changed root cause
-   is filed as a new issue. An unauthorized or malformed reply changes
-   nothing, and the next report explains why.
-
-5. **One budget for discovery, rechecks, and retries.** The 300-second total
-   continues. Preparation takes at most 60 seconds. With old issues
-   present, reserve up to 90 seconds for rechecks, give discovery at most
-   90 seconds, and let new-candidate verification use the rest, with the
-   final 10 seconds for cleanup inside the total. Without old issues,
-   reuse the segment 2 split. Stage caps obey one absolute deadline.
-   Unused time flows to later stages, and retries and backoff draw from
-   the same pool.
-
-   Sort old issues by the files touched this round, unresolved status, and
-   the longest time since a recheck. Batches of at most 8 use separate
-   verification sessions, until the remaining budget cannot start another
-   batch. Record each batch's sessions, steps, usage, and processed IDs.
-   The unprocessed items become `unknown`. The candidate cap stays at 8 and
-   published new issues stay at 5, and these caps never trim old-issue
-   state. Stop starting new work when a resource threshold trips. After an
-   interrupt, wait for the session's turn to settle, total the settled
-   usage, and close the SDK. The parent confirms the exit, and at the
-   300-second absolute deadline the whole process group is killed. A forced
-   termination records the missing usage and the unprocessed IDs. The
-   `steps` limit and the billed network requests are reported separately.
-
-6. **Handle state growth and rebuilds.** The comment has a 40,000-character
-   product soft cap. First shrink excerpts and move history detail to the
-   run artifacts. Then drop resolved detail entries older than 30 days and
-   keep a count summary. Unresolved issues, valid author dispositions, and
-   the current checkpoint are kept first. When serialization still exceeds
-   the cap, never write state that would be truncated. Do not advance the
-   checkpoint, keep the last valid comment, and explain in a compact notice
-   and in Actions that cleanup is needed. The full result stays in the
-   artifact.
-
-   On comment deletion or damage, start a new generation, run a full
-   review, and mark the continuity as rebuilt. Never reconstruct current
-   state from arbitrary old artifacts. They remain for manual reading, may
-   be stale, and no completeness is promised for old numbers, old
-   dispositions, or issues not rediscovered. The new number space prevents
-   old replies from disposing of new issues. This tradeoff follows from
-   using the comment as the lightweight state carrier, and the onboarding
-   docs state the recovery limits and the retention window plainly.
-
-### Acceptance
-
-| Input or action | Expected result | Evidence |
-| --- | --- | --- |
-| Change an unrelated line, then fix the root cause, then rename a file, on the same defect PR. | The issue keeps its number across both commits, and the citations update. A rename alone never closes it. | Each commit, state JSON, issue numbers, code evidence. |
-| A is complete, B is partial, then C is pushed. | C uses A as its checkpoint and does not miss B's changes. The checkpoint advances to C only after a successful complete publish. | Git diff ranges, coverage, checkpoint transitions. |
-| Force-push makes the old checkpoint a non-ancestor, or the base updates. | The run falls back to the full PR with the reason recorded. Old issues are rechecked item by item, and unconfirmed ones are kept. | Commit relations, scope selection records, rechecks. |
-| Reply `defer` or `false-positive` on one issue, then push a related change. In another run, add an unauthorized reply. | The disposition and the code verdict stay separate. The same root cause is not re-alerted. The unauthorized opinion changes no state. | Permission query results, feedback sources, state and report. |
-| Interrupt one old-issue recheck batch, or make verification omit one old ID. | The unfinished items become `unknown`, old issues are not closed wholesale, the checkpoint does not advance, and the process exits. | Batch records, the filled results, exit code, cleanup records. |
-| Grow to the length cap, then damage, then delete the comment state. | No unresolved issue is silently lost. The rebuild switches generation, falls back to a full review, and never applies old replies. | State size tests, the rebuilt PR report. |
-
-## Segment 4: compare quality and tune prompts and models
-
-### Goal
-
-A maintainer replays the fixed cases with one command, sees which step
-missed a defect, whether a normal change was flagged, and whether old issues
-were rechecked correctly, then changes prompts and picks models from
-comparable numbers. This segment must produce a real comparison and one
-evidence-based prompt change. It does not need to prove that every mechanism
-pays off.
-
-### Steps
-
-1. **Grow the cases into a small decidable set.** Add `src/eval.ts` and
-   `evals/cases.json`, and add an `eval` command to the CLI. Keep the
-   segment 1 cross-file `null` case and add three more scenario families:
-   condition branches, return-field compatibility, and computed results.
-   Each scenario has at least a defect change, a normal change, and a fix
-   change. Also build independent acceptance scenarios with different
-   business conditions and code structures, so the development and
-   acceptance sets each cover four families. Group everything by root-cause
-   family, and put near rewrites and fix versions in the same group as the
-   original. The starting target is 8 scenario families and 24 change
-   snapshots. That is an execution size, not a statistical claim.
-
-   Each case records the input commits, the expected defect and trigger
-   path, the business rule, the normal or fix rationale, the human
-   adjudicator, and the date. Self-built Java tests and code walkthroughs
-   confirm the truth. The controller owns the labels, and model input
-   contains only material the product can normally obtain. Acceptance labels
-   stay in a separate directory, and the snapshot builder never copies them.
-   Segment 3's multi-round state and segment 2's failure and publishing
-   cases enter the regression too, but stay separate from the model quality
-   statistics.
-
-2. **Save phase artifacts, and match human truth by root cause.** `eval`
-   reuses the real `review` flow. Never build a parallel model pipeline for
-   evaluation. Pin the runtime, the code, the prompts, the model, and the
-   config versions for each batch. Write `runs/<batch>/cases.jsonl`,
-   `judgements.jsonl`, `metrics.json`, and `summary.md`. Keep per case the
-   candidates, verifications, publish filtering, coverage, usage, and
-   duration. A human adjudicates TP, FP, and FN per root cause and trigger.
-   A newly found unlabeled issue is adjudicated before the label version
-   updates, and an undecidable one is listed apart. A deduplicated root
-   cause counts once, and repeated feedback is tracked separately.
-
-3. **Fix the comparison definitions and the acceptance rules before reading
-   numbers.** The summary includes at least: adjudicated precision as
-   `TP/(TP+FP)`, recall on known defects as `TP/(TP+FN)`, the share of
-   normal changes that received a wrong suggestion, verification false
-   kills, the recheck correctness rate for `persists` and `addressed` with
-   the `unknown` share, the counts of complete, partial, and failed runs,
-   per-stage and total duration, and tokens with available cost. A miss
-   caused by a failed run or an exhausted budget still counts in the
-   known-defect denominator. A zero denominator is reported as N/A, and
-   every ratio lists its raw counts and pending adjudications.
-
-   Write the initial acceptance rules into the batch config. A labeled
-   high-impact functional regression does not accept a new miss introduced
-   by verification. A recall drop on ordinary defects is considered only
-   when the impact is confirmed per case, the false-positive reduction is
-   proven valuable, and the 300-second budget holds. When quality does not
-   improve while usage or wait time grows, keep the simpler configuration.
-   Numeric thresholds for automated decisions are written down before use.
-   With a small sample, decide per case with raw counts. Store prices by
-   model and date. Without prices, compare tokens and never invent an
+   Write the initial acceptance rules into the batch config. Reject a
+   configuration if verification or orchestration introduces a new miss on a
+   labeled high-impact functional regression. A recall drop on ordinary defects
+   is considered only when the impact is confirmed per case, the false-positive
+   reduction is proven valuable, and the Segment 3 budget policy holds. If usage
+   or wait time grows without a quality improvement, keep the simpler
+   configuration. Numeric thresholds for automated decisions are written down
+   before use. With a small sample, decide per case with raw counts. Store
+   prices by model and date. Without prices, compare tokens and never invent an
    amount.
 
-4. **Run a paired verification control.** From one discovery round's
-   candidates, run arm A with program validation and rendering only, and
-   arm B with independent verification followed by the same validation and
-   rendering. Keep the snapshot, the discovery prompt, the model, the
-   candidates, and the publish cap identical. A and B share the discovery
-   cost, counted once in each arm's total, and B adds the verification cost.
-   This first isolates what verification does to existing candidates. Then
-   run full A and B under the same 300-second total to measure verification
-   squeezing discovery in practice. A is an eval mode only. The product
-   default flow stays as configured.
+4. **Run controlled architecture experiments on the shared snapshot.** Measure
+   both verification and discovery orchestration under the same frozen budget
+   policy rather than assuming added complexity helps:
 
-   Repeat each development case at least 3 times and keep every raw result
-   and its spread. Count separately the discovery misses, the verification
-   exclusions of true issues, the `unknown` results, and the losses to
-   dedup and the publish cap. Never blame all false negatives on
-   verification. A human adjudicates common errors across discovery and
-   verification together, because two sessions are not a statistical
-   independence guarantee. The result decides whether to keep, adjust, or
-   simplify verification, and a change to the default flow updates the
-   product config, the acceptance, and the affected answers.
+   - **Control A (paired verification control).** From one discovery round's
+     candidates, run arm A with program validation and rendering only, and arm B
+     with independent verification followed by the same validation and
+     rendering. Keep the snapshot, discovery prompt, model, candidates, and
+     publish cap identical. First isolate what verification does to existing
+     candidates, then run full A and B flows under the same Segment 3 budget
+     policy to measure budget squeeze. Arm A is eval-only.
+   - **Control B (monolithic versus concurrent specialist discovery and change
+     tiering).** Compare the baseline single discovery session against a
+     coordinator that classifies change scope (`trivial`, `lite`, `full`) and
+     fans out 2 to 3 focused specialist sub-reviewers (for example: null and
+     boundary safety, branch/filter logic, and compatibility/computed results)
+     reading the same prepared read-only snapshot directory (`material/`) without
+     duplicating full diffs across prompts, followed by independent verification
+     for deduplication and noise filtering. Share the same total budget and tool
+     caps. Promote specialist fan-out or change tiering to the product default
+     only if measured precision, recall, latency, and token cost beat the
+     simpler baseline.
 
-5. **Adjust one prompt from a real failure, then compare models.** Pick one
-   reproducible false positive, miss, or output problem from the development
-   set, and locate whether the input material, the discovery constraints, or
-   the verification conditions need the change. Submit the first and the
-   revised prompt, and keep the run that triggered the change. Adjust one
-   key factor at a time and rerun the same development batch. When no
-   quality defect exists, a real adjustment may instead target observed
-   verbosity, cost, or stability. Never fabricate a failure or a gain.
+   Repeat each development case at least 3 times and keep every raw result and
+   its spread in the local JSONL logs. Count separately discovery misses,
+   verification exclusions of true issues, `unknown` results, and losses to
+   dedup and the publish cap. A human adjudicates common errors across discovery
+   and verification together, because separate sessions are not a statistical
+   independence guarantee.
 
-   After the version settles, run the independent acceptance set. When
-   acceptance exposes problems, record that this set has now been observed.
-   The next formal confirmation needs a new retained scenario, and a
-   repeatedly tuned set is never called unseen.
+5. **Adjust one prompt from a real failure, compare models (including tiered
+   routing), and add loop guardrails.** Pick one reproducible false positive,
+   miss, or output problem from the development set, and locate whether the
+   input material, discovery constraints, or verification conditions need the
+   change. Submit the first and revised prompt, and keep the run that triggered
+   the change. Adjust one key factor at a time and rerun the same development
+   batch. When no quality defect exists, a real adjustment may instead target
+   observed verbosity, cost, or stability. Never fabricate a failure or a gain.
 
-   Run the model comparison after the prompts and the budget are fixed.
-   Pick the current main model and one cheaper candidate from models the
-   same provider actually offers, run the same batch and repeats for both,
-   and record the exact model IDs, parameters, and access. Without actual
-   calls on a second model, the comparison is not done. That resource is
-   required, and no winner is pre-filled here. Apply the quality, latency,
-   and usage rules from step 3 to pick the default and the switch
-   conditions. A newer model number alone is never a reason to switch.
+   After prompts and orchestration settle on the development set, run the
+   independent acceptance set. When acceptance exposes problems, record that
+   this set has now been observed. The next formal confirmation needs a new
+   retained scenario, and a repeatedly tuned set is never called unseen.
 
-6. **Let the iteration drive the next release.**
+   Run the model comparison after prompts and budgets are fixed. Compare at
+   least: (a) the current primary model for both phases, (b) one cheaper
+   candidate from the same provider for both phases, and (c) a **tiered pair**
+   using the primary model for discovery and the cheaper/faster model for
+   independent verification and noise filtering. Run the same batch and repeats,
+   recording exact model IDs, parameters, and access. Apply step 3's quality,
+   latency, and usage rules to pick the default and switch conditions. A newer
+   model number alone is never a reason to switch.
+
+   Add a lightweight PR churn guardrail (for example, surfacing a clear notice
+   and stopping automatic churn after a configured round limit, such as 3
+   automatic follow-up passes without convergence, while keeping manual
+   `workflow_dispatch` available) so automated reviews do not spin indefinitely
+   on unstable PRs.
+
+6. **Let local JSONL iteration drive the release candidate.**
    `bun run eval -- --suite dev --config <config> --out <batch-dir>` and
-   `--suite acceptance` read a frozen case list and produce recomputable
-   reports. Run the deterministic engineering regression first, then only
-   the model cases touched by the change. Never rerun everything for every
-   small edit. A release candidate needs the independent acceptance batch
-   plus the state and publishing regression. The output report states what
-   changed, which cases moved, the cost in time and money, which version is
-   kept, and the remaining limits, all taken straight from the batch data.
+   `--suite acceptance` read a frozen case list, append records to the local
+   JSONL history, and produce recomputable reports. Run the deterministic
+   engineering regression first, then only the model cases touched by the
+   change. Never rerun everything for every small edit. A release candidate
+   needs the independent acceptance batch plus the state and publishing
+   regression. The output report states what changed, which cases moved, the
+   cost in time and money, which orchestration and model routing are kept, and
+   the remaining limits, all taken straight from the batch data.
 
 ### Acceptance
 
 | Input or action | Expected result | Evidence |
 | --- | --- | --- |
+| Run local `review` and `eval`, delete temporary scratch output, then query local history. | Append-only JSONL records persist outside the target repository with `0700`/`0600` permissions, zero secrets, and complete version/usage metadata. | Local JSONL store tests, permission and secret-sentinel checks, history listing output. |
 | Run the development set and the independent acceptance set. | Labels never appear in model material. Every case traces to fixed commits and a human basis. | Input manifests, case grouping, adjudication records. |
-| Run A and B on one candidate set, then the full control under the same total budget. | Verification filtering, false kills, and budget squeeze are separated, with one consistent time and cost measure. | Paired IDs, stage JSON, per-run results, the summary computation. |
-| Perform one real prompt change and a two-model comparison. | The before and after difference and the model choice both have evidence, and a conclusion of no improvement or a revert is acceptable. | Prompt commits, the failing sample, comparison batches, the selection conclusion. |
-| Add samples with failures, `unknown` results, duplicate root causes, pending adjudications, and zero denominators. | The metrics recompute by hand, and quality is never inflated by dropping failed or pending items. | Metric unit tests, raw counts, `metrics.json`. |
-| Replay a fix, an unfixed issue, a location change, and a budget interruption. | The recheck correctness rate and the `unknown` share stay separate, and the engineering state rules still pass. | State regression results and recheck adjudications. |
+| Run Control A (paired verification) and Control B (monolithic vs concurrent specialists + change tiering) under the same budget. | Verification filtering, false kills, specialist gains, and budget squeeze are separated with one consistent time and token measure; the chosen default matches the recorded rules. | Paired IDs, stage JSON, per-run JSONL records, summary computation, decision note. |
+| Perform one real prompt change and a multi-model comparison (including tiered discovery/verification routing). | Before/after differences and model-routing choices have raw evidence; reverting or keeping the simpler baseline is acceptable when gains do not pay off. | Prompt commits, failing sample, comparison batches, selection conclusion. |
+| Add samples with failures, `unknown` results, duplicate root causes, pending adjudications, and zero denominators. | Metrics recompute by hand, and quality is never inflated by dropping failed or pending items. | Metric unit tests, raw counts, `metrics.json`. |
+| Replay a fix, an unfixed issue, a location change, a budget interruption, and a high-churn PR exceeding the automatic round guardrail. | Recheck correctness and `unknown` share stay separate, engineering state rules hold, and the round guardrail halts automatic churn cleanly while preserving manual rerun. | State and guardrail regression results, recheck adjudications. |
 
-## Segment 5: release and independent onboarding
+## Segment 5: release and frictionless independent onboarding
 
 ### Goal
 
 A person who never worked on this project, with repository configuration
-permission, onboards against a fixed version, receives reports, sees recheck
-results after a fix or a disposition, and recovers from a failure. The
-maintainer holds one complete release and trial record, with facts measured
-from this release and this trial.
+permission, onboards against a fixed version in minutes using the zero-command
+default workflow, receives a quiet high-signal report, sees automatic recheck
+results after a fix (and optionally exercises a copy-pasteable disposition
+command), and recovers from a failure. The maintainer holds one complete release
+and trial record, with facts measured from this release and this trial.
 
 ### Steps
 
 1. **Polish the onboarding interface and release a fixed version.** Complete
    the root `README.md`, `examples/caller.yml`, and a configuration sample.
-   Cover the supported scope, the model secret and model ID, the PR and
-   manual triggers, the report and disposition formats, the run budget, the
-   caller-pays cost, the common configuration errors, and the rerun path.
-   No new backend is needed. Draft and fork PRs are skipped by default, and
-   no permission escalation goes around the scope. Every example comes from
-   the working segment 2 workflow, and no placeholder that cannot run
-   stays in the docs.
+   Lead with the **zero-command default loop** (copy `caller.yml`, set model
+   key and variables, open a PR, read 1 to 5 verified findings, push a fix for
+   automatic recheck). Document `/ai-review <FINDING_ID> ...` slash commands as
+   an optional advanced workflow, and render ready-to-copy command examples
+   beside open findings in the PR comment so users never have to assemble 64-hex
+   IDs by hand. Cover the supported scope, the model secret and model ID, the PR
+   and manual triggers, the local JSONL history path for CLI users, the run
+   budget, the caller-pays cost, the common configuration errors, and the rerun
+   path. Document the storage boundary clearly: PR state stays in one canonical
+   PR comment, Actions artifacts serve 7-day transport and diagnostics only,
+   local CLI and eval runs append to user-local JSONL files, and the first
+   release includes no standalone backend, database server, or cross-PR
+   analytics. Draft and fork PRs
+   are skipped by default, and no permission escalation goes around the scope.
+   Every example comes from the working workflow, and no placeholder that cannot
+   run stays in the docs.
 
    Ship and verify the Action version A first, then the reusable workflow
    version B that references A, and have callers pin B to a commit SHA.
@@ -822,13 +823,16 @@ from this release and this trial.
 
 ## Maintaining this plan
 
-Keep the source, the tests, the prompts, the fixed fixtures, and the truth
-labels in the repository. Keep run artifacts outside it. This plan is the
-source for scope, order, dependencies, and acceptance. A pull request holds
-its own discussion, checks, review outcome, and current status, and this
-plan does not duplicate them. The segment design records the implementation
-shape. This plan states scope, order, dependencies, and acceptance, and
-points to the design for detail.
+Keep source, tests, prompts, fixed fixtures, and truth labels in the
+repository. Keep run artifacts outside it. This plan defines scope, order,
+dependencies, and acceptance criteria. Each segment design describes its
+implementation. Each pull request records its discussion, checks, review
+outcome, and status. Link to those records rather than duplicating them here.
+
+For Segment 3, maintain detailed contracts and acceptance evidence in
+[its design](docs/segment-3-design.md). Keep the Segment 3 entry here as a
+short summary of scope, checkpoint order, acceptance boundary, and status.
+Do not duplicate the full criteria.
 
 When a segment's real implementation differs from a step written here, update
 the step in the same pull request that changes the behavior. When a segment

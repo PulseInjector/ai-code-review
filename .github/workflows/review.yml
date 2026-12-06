@@ -27,7 +27,7 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     permissions:
       contents: read
       pull-requests: read
@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: Review current PR
         id: review
-        uses: PulseInjector/ai-code-review@62cb46daff641c63eff8fbc2f93d919c48cef26d
+        uses: PulseInjector/ai-code-review@f9b87fdd9809d3b91740916e2a1d3839d56c29bb
         with:
           mode: review
           config: ${{ inputs.config }}
@@ -82,7 +82,7 @@ jobs:
           path: ${{ runner.temp }}/ai-code-review-download
       - name: Publish validated feedback
         if: ${{ !cancelled() }}
-        uses: PulseInjector/ai-code-review@62cb46daff641c63eff8fbc2f93d919c48cef26d
+        uses: PulseInjector/ai-code-review@f9b87fdd9809d3b91740916e2a1d3839d56c29bb
         with:
           mode: publish
           config: ${{ inputs.config }}

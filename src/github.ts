@@ -1,20 +1,22 @@
+import { hashJson, hashText } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { z } from "zod"
 import { relativePathSchema, splitLines } from "./contracts"
-import { parseStateBlock, PRODUCT_BOT_POLICY, scanProductComments, type CommentState } from "./comment"
+import { markerLine, parseStateBlock, PRODUCT_MARKER, PRODUCT_BOT_POLICY, scanProductComments, type CommentState } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
 import {
   attemptSchema, canonicalPrInputSchema, commentIdSchema, gitShaSchema, instantSchema, prNumberSchema,
   repositoryIdSchema, repositoryNameSchema, runIdSchema, type GitSha, type Sha256,
 } from "./identity"
 import {
-  actionsExecutionSchema, localExecutionSchema, type ActionsExecution, type Execution,
+  identitySchema, actionsExecutionSchema, localExecutionSchema, type ActionsExecution, type Execution,
   type Failure, type PullRequestIdentity, type Trigger,
 } from "./pr-contracts"
 import { BudgetExhaustedError, systemClock, withinDeadline, withinStage, type Clock, type ExecutionBudget, type Stage } from "./budget"
+import { permissionSchema, type EffectivePermission, type FeedbackComment } from "./feedback"
 
 const API_ORIGIN = "https://api.github.com"
 const WEB_ORIGIN = "https://github.com"
@@ -25,7 +27,7 @@ const REQUEST_BYTE_CAP = 2 * 1024 * 1024
 const COMMENT_LIST_BYTE_CAP = 20 * 1024 * 1024
 const COMMENT_LIST_PAGE_LIMIT = 200
 const COMMENT_PAGE_SIZE = 100
-const PER_REQUEST_TIMEOUT_MS = 10_000
+const PER_REQUEST_TIMEOUT_MS = 20_000
 const RETRY_DELAYS_MS = [1_000, 2_000] as const
 const RETRIABLE_STATUSES = new Set([429, 500, 502, 503, 504])
 const BOT_LOGIN = PRODUCT_BOT_POLICY.login
@@ -165,22 +167,23 @@ export type ProductComment = {
   createdAt: string
   updatedAt: string
 }
-export type CommentObservation =
-  | { kind: "absent"; duplicateIds: []; humanMarkerIds: string[] }
-  | { kind: "valid"; canonical: ProductComment; state: CommentState; duplicateIds: string[]; humanMarkerIds: string[] }
-  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[] }
+export type CommentObservation = { comments?: FeedbackComment[] } & (
+  | { kind: "absent"; duplicateIds: []; humanMarkerIds: string[]; feedbackDigest: Sha256 }
+  | { kind: "valid"; canonical: ProductComment; state: CommentState; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 }
+  | { kind: "invalid"; canonical: ProductComment; reason: string; duplicateIds: string[]; humanMarkerIds: string[]; feedbackDigest: Sha256 })
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
-export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; changedHeadPaths: string[]; sources: FixedSource[] }
+export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; sources: FixedSource[] }
 
 export interface GitHubReader {
   capturePullRequest(input: { repository: string; pr: number; budget: ExecutionBudget; stage?: Stage }): Promise<PullRequestCapture>
   readWorkflow(input: { repository: string; runId: string; budget: ExecutionBudget; stage?: Stage }): Promise<WorkflowObservation>
   prepareFixedRepository(input: { captured: PullRequestCapture; configPath: string; budget: ExecutionBudget; stage?: Stage }): Promise<FixedRepository>
   readProductComment(input: { identity: PullRequestIdentity; budget: ExecutionBudget; stage?: Stage }): Promise<CommentObservation>
+  readEffectivePermission?(input: { identity: PullRequestIdentity; login: string; budget: ExecutionBudget; stage?: Stage }): Promise<EffectivePermission>
   readArtifactReceipt(input: { identity: PullRequestIdentity; execution: ActionsExecution; budget: ExecutionBudget; stage?: Stage }): Promise<ArtifactReceipt | null>
-  readFixedSnapshot(input: { identity: PullRequestIdentity; baseSha: GitSha; headSha: GitSha; sources?: Pick<FixedSource, "side" | "path">[]; budget: ExecutionBudget; stage?: Stage }): Promise<FixedSnapshotEvidence>
+  readFixedSnapshot(input: { identity: PullRequestIdentity; baseSha: GitSha; headSha: GitSha; discoveryFromSha?: GitSha; configurationPath?: string; sources?: Pick<FixedSource, "side" | "path">[]; budget: ExecutionBudget; stage?: Stage }): Promise<FixedSnapshotEvidence>
   readFixedLines(input: SourceLineRequest & { repository: string; budget: ExecutionBudget; stage?: Stage }): Promise<string>
 }
 
@@ -551,7 +554,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         : pull.draft ? { kind: "skip", reason: "draft" }
         : { kind: "review" }
       return {
-        identity: { repositoryId: repositoryRecord.id, repository, pr: number },
+        identity: identitySchema.parse({ repositoryId: repositoryRecord.id, repository, pr: number }),
         baseSha: pull.base.sha,
         headSha: pull.head.sha,
         observedAt: clock.wallTime(),
@@ -604,7 +607,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
       }
     },
 
-    async readFixedSnapshot({ identity, baseSha, headSha, sources = [], budget, stage = "publish" }): Promise<FixedSnapshotEvidence> {
+    async readFixedSnapshot({ identity, baseSha, headSha, discoveryFromSha, configurationPath, sources = [], budget, stage = "publish" }): Promise<FixedSnapshotEvidence> {
       const base = parseInput(gitShaSchema, baseSha, "fixed base commit")
       const head = parseInput(gitShaSchema, headSha, "fixed head commit")
       const parent = await mkdtemp(join(tmpdir(), "ai-code-review-snapshot-"))
@@ -612,17 +615,43 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         const directory = join(parent, "repo.git")
         const env = gitEnvironment(await writeAskPassHelper(parent))
         gitBytes({ args: ["init", "--bare", "--quiet", directory], env, budget, stage, label: "bare repository init", failureCode: "snapshot-fetch" })
-        await fetchFixedObjects({ directory, env, budget, stage, repository: identity.repository, objects: [base, head] })
+        const from = discoveryFromSha === undefined ? undefined : parseInput(gitShaSchema, discoveryFromSha, "discovery starting commit")
+        await fetchFixedObjects({ directory, env, budget, stage, repository: identity.repository, objects: [...new Set([base, head, ...(from === undefined ? [] : [from])])] })
         const mergeBase = gitText({
           args: ["-C", directory, "merge-base", base, head], env, budget, stage,
           label: "fixed merge-base computation", failureCode: "snapshot-fetch",
         })
         if (mergeBase === "") throw new GitHubError("the fixed base and head share no merge base", "snapshot-fetch")
+        if (from !== undefined && from !== mergeBase && gitText({ args: ["-C", directory, "merge-base", from, head], env, budget, stage,
+          label: "discovery ancestor validation", failureCode: "snapshot-fetch" }) !== from) throw new GitHubError("discovery scope is not an ancestor of the frozen head", "artifact-provenance")
         const changed = gitBytes({
-          args: ["-C", directory, "diff", "--name-only", "--diff-filter=ACMRT", "-z", mergeBase, head],
+          args: ["-C", directory, "diff", "--name-only", "--diff-filter=ACMRT", "-z", from ?? mergeBase, head],
           env, budget, stage, label: "fixed changed-path listing", failureCode: "snapshot-fetch",
         })
         const paths = strictDecoder.decode(changed).split("\0").filter((path) => path !== "")
+        const rulesEntry = literalTreeEntry({ directory, env, budget, stage, sha: base, path: "REVIEW.md", label: "frozen base rules", failureCode: "snapshot-fetch" })
+        let baseRulesDigest: Sha256 | null = null
+        if (rulesEntry !== null && rulesEntry.type === "blob" && rulesEntry.mode === "100644") {
+          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", rulesEntry.oid], env, budget, stage, label: "frozen base rules text", failureCode: "snapshot-fetch" })
+          if (bytes.byteLength <= 16_384 && !bytes.includes(0)) {
+            try {
+              const text = strictDecoder.decode(bytes)
+              if (!/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) baseRulesDigest = hashText(text)
+            } catch { /* Invalid base rules cannot become fingerprint text. */ }
+          }
+        }
+        let configuration: FixedSnapshotEvidence["configuration"] = null
+        if (configurationPath !== undefined) {
+          const path = parseInput(relativePathSchema, configurationPath, "frozen configuration path")
+          const entry = literalTreeEntry({ directory, env, budget, stage, sha: base, path, label: "frozen configuration", failureCode: "snapshot-fetch" })
+          if (entry === null || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError("the frozen configuration is absent or not a regular file", "artifact-provenance")
+          const sizeText = gitText({ args: ["-C", directory, "cat-file", "-s", entry.oid], env, budget, stage, label: "frozen configuration size", failureCode: "snapshot-fetch" })
+          const size = Number(sizeText)
+          if (!/^[0-9]+$/u.test(sizeText) || size > FIXED_CONFIG_BYTE_LIMIT) throw new GitHubError("the frozen configuration exceeds its byte limit", "artifact-provenance")
+          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", entry.oid], env, budget, stage, label: "frozen configuration bytes", failureCode: "snapshot-fetch" })
+          if (bytes.byteLength !== size) throw new GitHubError("the frozen configuration size changed", "artifact-provenance")
+          configuration = { path, bytes }
+        }
         const sourceFiles: FixedSource[] = []
         const sourceCache = new Map<string, string>()
         let totalBytes = 0
@@ -655,6 +684,8 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         }
         return {
           mergeBaseSha: parseInput(gitShaSchema, mergeBase, "computed merge base"),
+          baseRulesDigest,
+          configuration,
           changedHeadPaths: paths.map((path) => parseInput(relativePathSchema, path, "changed head path")),
           sources: sourceFiles,
         }
@@ -702,15 +733,32 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
           url = `${commentsPath}?per_page=${COMMENT_PAGE_SIZE}&page=${page}`
         } else url = null
       }
+      const humanComments = candidates.filter((comment) => comment.authorType !== "Bot")
+      const feedbackDigest = hashJson(humanComments
+        .map(({ id, updatedAt, body, authorId }) => ({ id, updatedAt, bodyDigest: hashJson(body), authorId }))
+        .sort((left, right) => BigInt(left.id) < BigInt(right.id) ? -1 : 1))
       const scanned = scanProductComments(candidates, identity)
-      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds }
+      if (candidates.some((comment) => comment.authorId === PRODUCT_BOT_POLICY.id && comment.authorLogin === PRODUCT_BOT_POLICY.login && comment.authorType === PRODUCT_BOT_POLICY.type &&
+        (comment.body.includes(PRODUCT_MARKER) || comment.body.includes("ai-code-review-state:")) && comment.body.split("\n", 1)[0] !== markerLine(identity))) {
+        throw new GitHubError("the product comment has ambiguous markers or foreign identity", "comment-state-invalid")
+      }
+      const comments = humanComments.map(({ id, updatedAt, body, authorId, authorLogin }) => ({ id, updatedAt, body, authorId, authorLogin }))
+      if (scanned.canonical === null) return { kind: "absent", duplicateIds: [], humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       const { authorType: _, ...canonical } = scanned.canonical
       const duplicateIds = scanned.duplicates.map(({ id }) => id)
       try {
-        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds }
+        return { kind: "valid", canonical, state: parseStateBlock(canonical.body, identity), duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       } catch {
-        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds }
+        return { kind: "invalid", canonical, reason: "the canonical bot comment has invalid state", duplicateIds, humanMarkerIds: scanned.humanMarkerIds, feedbackDigest, comments }
       }
+    },
+
+    async readEffectivePermission({ identity, login, budget, stage = "prepare-init" }): Promise<EffectivePermission> {
+      const data = (await apiJson({ url: `${apiRepositoryPath(identity.repository)}/collaborators/${encodeURIComponent(login)}/permission`, budget, stage })).value
+      const parsed = z.looseObject({ permission: z.enum(["admin", "write", "maintain", "read", "triage", "none"]),
+        user: z.looseObject({ id: jsonIdSchema.transform(String) }) }).parse(data)
+      return permissionSchema.parse({ userId: parsed.user.id,
+        permission: parsed.permission === "maintain" ? "write" : parsed.permission === "triage" ? "read" : parsed.permission })
     },
 
     async readArtifactReceipt({ identity, execution, budget, stage = "publish" }): Promise<ArtifactReceipt | null> {

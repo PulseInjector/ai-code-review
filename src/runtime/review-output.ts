@@ -4,18 +4,24 @@ import type { SessionMessageInfo } from "@opencode/client"
 import { discoveryOutputSchema, verificationOutputSchema, type Candidate } from "../contracts"
 import { validateDiscoveryValue, validateVerificationValue } from "../phase-validation"
 import type { OutputSubmissionTrace, PhaseValidation } from "./contracts"
+import { recheckOutputSchema, validateRecheckValue } from "../rechecks"
+import type { Finding } from "../finding"
+import type { Snapshot } from "../contracts"
 
 const definitions = {
   discover: { name: "review_submit_discovery", schema: discoveryOutputSchema },
   verify: { name: "review_submit_verification", schema: verificationOutputSchema },
+  recheck: { name: "review_submit_rechecks", schema: recheckOutputSchema },
 } as const
 
 export type ReviewPhase = { name: "discover" } | { name: "verify"; candidates: Candidate[] }
+  | { name: "recheck"; due: Finding[]; snapshot: Snapshot }
 type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number }
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 
 export function reviewOutputTool(name: string): string | undefined {
-  return name === "discover" || name === "verify" ? definitions[name].name : undefined
+  return name.startsWith("recheck-") ? definitions.recheck.name : name.startsWith("verify") ? definitions.verify.name
+    : name === "discover" ? definitions.discover.name : undefined
 }
 
 export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string }) {
@@ -44,8 +50,10 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
               if (Buffer.byteLength(JSON.stringify(input)) > 256 * 1024) throw new Error("review output exceeds the phase output limit")
               if (binding.phase.name === "discover") {
                 await validateDiscoveryValue(input, options.validation, options.materialDirectory)
-              } else {
+              } else if (binding.phase.name === "verify") {
                 await validateVerificationValue(input, binding.phase.candidates, options.validation, options.materialDirectory)
+              } else {
+                await validateRecheckValue(input, binding.phase.due, binding.phase.snapshot, options.validation, options.materialDirectory)
               }
               checkActive()
               binding.submitted = true

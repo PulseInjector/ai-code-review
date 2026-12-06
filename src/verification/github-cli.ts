@@ -5,7 +5,7 @@ type Journey = { name: string; files: string[] }
 const journeys: Journey[] = [
   { name: "pr-review-handoff", files: ["src/cli.test.ts", "src/pr-review.test.ts", "src/handoff.test.ts"] },
   { name: "handoff-admission", files: ["src/handoff.test.ts", "src/github.test.ts", "src/publish.test.ts"] },
-  { name: "publish-comments", files: ["src/comment.test.ts", "src/publish.test.ts", "src/github.test.ts"] },
+  { name: "publish-comments", files: ["src/state.test.ts", "src/comment.test.ts", "src/publish.test.ts", "src/github.test.ts"] },
 ]
 
 export async function verifyGithubCli(drive: Drive): Promise<void> {

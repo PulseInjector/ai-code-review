@@ -14,7 +14,7 @@ permissions:
   actions: read
 jobs:
   review:
-    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@1b9ca0bb8d3dbe8664f32d25a2df94e6aa15d929
+    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@f356647220ab611389a18f5fe3657175f0785329
     with:
       pr: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || inputs.pr }}
       config: review.config.json

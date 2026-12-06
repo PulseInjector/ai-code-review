@@ -5,6 +5,7 @@ import { deriveReviewStatus, reviewResultSchema, type Candidate, type ReviewResu
 import type { ContextManifest } from "./context"
 import type { DiscoveryVerificationResult } from "./discovery"
 import type { RuntimeResult } from "./runtime/contracts"
+import { findingSummary } from "./finding-report"
 
 export type RunArtifacts = {
   result: ReviewResult
@@ -30,7 +31,17 @@ export function renderMarkdown(result: ReviewResult | PrReviewResult): string {
     `Snapshot: base \`${result.snapshot.baseSha}\`, head \`${result.snapshot.headSha}\`, merge base \`${result.snapshot.mergeBaseSha}\`.`, "",
     "## Findings", "",
   ]
-  if (result.issues.length === 0) lines.push("No verified findings.", "")
+  if ("followUp" in result) {
+    lines.push(...findingSummary(result.followUp.findings, escapeMarkdown), "",
+      `Due IDs: ${result.followUp.due.join(", ") || "none"}.`,
+      `Conclusive IDs: ${result.followUp.rechecks.filter(({ code }) => code.kind !== "unknown").map(({ findingId }) => findingId).join(", ") || "none"}.`,
+      `Unknown IDs: ${result.followUp.rechecks.filter(({ code }) => code.kind === "unknown").map(({ findingId }) => findingId).join(", ") || "none"}.`, "")
+    for (const rejected of result.followUp.feedback.rejections) lines.push(`Rejected feedback ${rejected.commentId}: ${escapeMarkdown(rejected.reason)}.`)
+  }
+  if (result.issues.length === 0) lines.push("No new verified findings.", "")
+  if (result.scope !== null) lines.push(`Discovery range: ${result.scope.fromSha}..${result.scope.toSha} (${result.scope.kind}${result.scope.kind === "full" ? `; ${result.scope.fallbackReason}` : ""}).`,
+    result.scope.diagnostics.length > 1 ? `Other fallback conditions: ${result.scope.diagnostics.slice(1).join(", ")}.` : "No additional fallback conditions.",
+    `Review fingerprint: ${result.scope.reviewFingerprint}.`, `Prior checkpoint: ${result.scope.priorCheckpointHead ?? "none"}.`, "")
   for (const [index, { candidate, verification }] of result.issues.entries()) {
     lines.push(`### ${index + 1}. ${escapeMarkdown(candidate.consequence)}`, "", `- Trigger: ${escapeMarkdown(candidate.trigger)}`,
       `- Root cause: ${escapeMarkdown(candidate.rootCause)}`, `- Change: ${reference(candidate.changeLocation)}`,
@@ -75,7 +86,7 @@ export function createRunArtifacts(options: {
   const runtime = discovery?.runtime ?? options.runtime
   const issues = discovery?.issues ?? []
   const acceptedKeepIds = new Set(discovery?.verifications
-    .filter((verification) => verification.decision === "keep")
+    .filter((verification) => verification.decision !== "unknown")
     .map((verification) => verification.candidateId) ?? [])
   const unverifiedCandidateIds = discovery === undefined
     ? (options.candidates ?? []).map(({ id }) => id)
@@ -89,13 +100,14 @@ export function createRunArtifacts(options: {
     ...(runtime?.readBudget.exhausted ? ["The tool read budget was exhausted."] : []),
   ]
   const stageErrors = options.error ? [{ stage: options.error.stage, code: "review-failed", message: options.error.message.slice(0, 2_000) }] : []
-  if (context.changes.length === 0) notes.push("No changes between the merge base and head; model sessions were skipped.")
-  else if (!context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
-  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 ? "skipped"
+  if (context.changes.length === 0 && !discovery) notes.push("No changes between the merge base and head; model sessions were skipped.")
+  else if (!discovery && !context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
+  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 && !discovery && context.status === "complete" ? "skipped"
     : deriveReviewStatus({ coverage: { omittedPaths: context.coverage.omittedPaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [], notes }, stageErrors })
   const result = reviewResultSchema.parse({
     runId,
     snapshot: context.snapshot,
+    scope: context.scope,
     status,
     issues: status === "failed" ? [] : issues,
     coverage: {

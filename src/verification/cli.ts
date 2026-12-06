@@ -109,12 +109,12 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const local: Record<Area, Check[]> = {
     cli: [cli("cli")],
     snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
+    runtime: [sdk, command("runtime-tests", test("src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
     github: [{ name: "github journeys", run: async () => {
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)
     } }],
-    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts"))],
+    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.area ? local[mode.area] : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot")]

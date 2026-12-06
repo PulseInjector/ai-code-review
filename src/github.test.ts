@@ -1,3 +1,5 @@
+import { hashJson } from "./canonical-json"
+import { initializeState } from "./state"
 import { expect, test } from "bun:test"
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
@@ -7,7 +9,7 @@ import { dirname, join } from "node:path"
 import { BudgetExhaustedError, createBudget, type Clock, type ExecutionBudget } from "./budget"
 import { commentStateSchema, parseStateBlock, renderCommentBody, runUrl } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema } from "./context"
-import { gitShaSchema } from "./identity"
+import { digestSchema, gitShaSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema, type ActionsExecution, type Failure, type PullRequestIdentity } from "./pr-contracts"
 import {
   canonicalRepositoryUrl, createGitHubReader, createGitHubPublisher, dispatchEventSchema, GitHubError, pullRequestEventSchema,
@@ -121,11 +123,13 @@ type RepositoryFixture = {
   origin: string
   baseSha: string
   headSha: string
+  checkpointSha: string
   dispose: () => Promise<void>
 }
 
 async function repositoryFixture(input: {
   files?: Record<string, string | Buffer>
+  checkpointFiles?: Record<string, string | Buffer>
   headFiles?: Record<string, string | Buffer>
   baseSymlink?: { path: string; target: string }
   executables?: string[]
@@ -145,6 +149,17 @@ async function repositoryFixture(input: {
   git(repo, "add", "-A")
   git(repo, "commit", "--quiet", "-m", "base")
   const baseSha = git(repo, "rev-parse", "HEAD")
+  const checkpointEntries = Object.entries(input.checkpointFiles ?? {})
+  let checkpointSha = baseSha
+  for (const [path, content] of checkpointEntries) {
+    await mkdir(dirname(join(repo, path)), { recursive: true })
+    await writeFile(join(repo, path), content)
+  }
+  if (checkpointEntries.length > 0) {
+    git(repo, "add", "-A")
+    git(repo, "commit", "--quiet", "-m", "checkpoint")
+    checkpointSha = git(repo, "rev-parse", "HEAD")
+  }
   const headEntries = Object.entries(input.headFiles ?? {})
   for (const [path, content] of headEntries) {
     await mkdir(dirname(join(repo, path)), { recursive: true })
@@ -163,6 +178,7 @@ async function repositoryFixture(input: {
     root,
     origin,
     baseSha,
+    checkpointSha,
     headSha,
     dispose: () => rm(root, { recursive: true, force: true }),
   }
@@ -315,8 +331,8 @@ test("retry delays honor Retry-After as a lower bound and stop when they cannot 
 
   const shortClock = manualClock()
   const shortBudget = budget(shortClock)
-  shortClock.advance(299_000)
-  // The publish stage runs to the total deadline, so this call is still admitted while almost no
+  shortClock.advance(289_000)
+  // The publish stage preserves the final evidence reserve, so this call is admitted while little
   // budget remains, and a delay that cannot fit reports the rate limit without a sleep.
   await expectGitHubError(
     reader({ fetchImpl: delayed, clock: shortClock }).readWorkflow({ repository: REPOSITORY, runId: "987654321", budget: shortBudget, stage: "publish" }),
@@ -472,7 +488,7 @@ test("product comments scan every page before absence and enforce the bot author
   const pageUrl = commentsPageUrl
 
   const absent = listFetch({ [pageUrl(1)]: () => jsonResponse([humanComment(1, "looks fine"), humanComment(2, marker())]) })
-  expect(await reader({ fetchImpl: absent.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], humanMarkerIds: ["2"] })
+  expect(await reader({ fetchImpl: absent.fetchImpl }).readProductComment({ identity, budget: budget() })).toMatchObject({ kind: "absent", duplicateIds: [], humanMarkerIds: ["2"] })
   expect(absent.requests()).toBe(1)
 
   const reported: string[] = []
@@ -485,7 +501,7 @@ test("product comments scan every page before absence and enforce the bot author
   expect(reported).toEqual(["7", "7", "7"])
 
   const wrongPull = listFetch({ [pageUrl(1)]: () => jsonResponse([botComment(7, marker(123456789, 18))]) })
-  expect(await reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() })).toEqual({ kind: "absent", duplicateIds: [], humanMarkerIds: [] })
+  await expectGitHubError(reader({ fetchImpl: wrongPull.fetchImpl }).readProductComment({ identity, budget: budget() }), "comment-state-invalid")
 
   const firstPage = Array.from({ length: 100 }, (_, index) => humanComment(index + 1, "discussion"))
   const found = listFetch({
@@ -563,8 +579,11 @@ test("comment ownership requires the complete first marker line and reports fore
       expect(observation.humanMarkerIds).toEqual(expectIds)
     }
   }
-  // Extra text after the marker on the first line means the comment is not the product comment.
-  await trailing(`${marker()} trailing text on the first line`, false, [])
+  // A bot marker with ambiguous ownership cannot authorize a new comment or a rebuild.
+  for (const body of [`${marker()} trailing text on the first line`, `prefix\n${marker()}`, ` ${marker()}`]) {
+    await expectGitHubError(reader({ fetchImpl: async () => jsonResponse([botComment(7, body)]) })
+      .readProductComment({ identity, budget: budget() }), "comment-state-invalid")
+  }
   // An exact first line followed by more lines is owned.
   await trailing(`${marker()}\nPrevious report.`, true, [])
   // A human's exact marker copy is never owned, but its ID stays available for the job summary.
@@ -893,6 +912,30 @@ test("readFixedSnapshot recomputes the merge base and changed head paths from fi
   }
 })
 
+test("fixed snapshot evidence validates incremental ancestry and reads the exact base rules and configuration", async () => {
+  const fixture = await repositoryFixture({
+    files: { "src/A.java": "class A {}\n", "REVIEW.md": "Base rules.\n", "review.config.json": "{\"maxChangedFiles\":1,\"maxPatchBytes\":256,\"maxSnapshotBytes\":4096}\n" },
+    checkpointFiles: { "checkpoint.txt": "checkpoint\n" },
+    headFiles: { "src/A.java": "class A { void changed() {} }\n", "review.config.json": "{}\n" },
+  })
+  try {
+    const readerInstance = reader({ origin: fixture.origin })
+    const evidence = await readerInstance.readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      discoveryFromSha: gitShaSchema.parse(fixture.checkpointSha), configurationPath: "review.config.json", budget: budget(),
+    })
+    expect(evidence.mergeBaseSha).toBe(gitShaSchema.parse(fixture.baseSha))
+    expect(evidence.changedHeadPaths).toEqual(["review.config.json", "src/A.java"])
+    expect(evidence.baseRulesDigest).toBe(digestSchema.parse(createHash("sha256").update("Base rules.\n").digest("hex")))
+    expect(evidence.configuration?.path).toBe("review.config.json")
+    expect(Buffer.from(evidence.configuration!.bytes).toString("utf8")).toContain("maxChangedFiles")
+    await expectGitHubError(readerInstance.readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      discoveryFromSha: gitShaSchema.parse("f".repeat(40)), budget: budget(),
+    }), "snapshot-fetch")
+  } finally { await fixture.dispose() }
+})
+
 const actionsEnv = (eventPath: string, overrides: Record<string, string> = {}): NodeJS.ProcessEnv => ({
   GITHUB_REPOSITORY: "PulseInjector/java-review",
   GITHUB_REPOSITORY_ID: "123456789",
@@ -1043,9 +1086,9 @@ test("fixed citation reads fetch once and charge repeated references only once",
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ schemaVersion: 1, identity, lastReport: null,
-    lastPublishedRun: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
-      freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 2, identity, lastReport: null,
+    lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
+      freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },
     duplicateCommentIds: [], additionalDuplicateCount: 0 }))
 }
@@ -1149,4 +1192,12 @@ test("a pending mutation stops at its remaining publish budget and reports uncer
   expect(result.kind).toBe("unknown")
   expect(aborted).toBe(true)
   expect(calls).toBe(1)
+})
+
+test.each([['maintain', 'write'], ['triage', 'read'], ['admin', 'admin'], ['none', 'none']] as const)("effective permission maps %s to %s and retains the returned user ID", async (role, expected) => {
+  const api = reader({ fetchImpl: async (input) => {
+    expect(String(input)).toBe(`${REPO_URL}/collaborators/octocat/permission`)
+    return jsonResponse({ permission: role, user: { id: 71, login: "octocat" } })
+  } })
+  expect(await api.readEffectivePermission!({ identity, login: "octocat", budget: budget() })).toEqual({ userId: "71", permission: expected })
 })

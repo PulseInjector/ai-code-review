@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  BudgetExhaustedError, createBudget, discoveryPhaseDeadline, workerPhaseDeadlines,
+  BudgetExhaustedError, createBudget, workerPhaseDeadlines,
   withinDeadline, type Clock,
 } from "./budget"
 import { runReview } from "./review"
@@ -11,6 +11,7 @@ import type { DiscoveryWorker } from "./discovery"
 import { emptyReadBudget, type PhaseDeadlines, type RuntimeResult } from "./runtime/contracts"
 import type { ProgressEvent } from "./progress"
 import type { Failure } from "./pr-contracts"
+import { canStartBatch } from "./budget-policy"
 
 type ManualClock = Clock & { advance: (ms: number) => void }
 function manualClock(): ManualClock {
@@ -23,79 +24,32 @@ function manualClock(): ManualClock {
   }
 }
 
-describe("phase-cap plan", () => {
-  test("a 300-second budget fixes the absolute phase caps", () => {
-    const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
-    expect(budget.stageDeadline("prepare-init")).toBe(60_000)
-    expect(budget.stageDeadline("discovery")).toBe(180_000)
-    expect(budget.stageDeadline("verification")).toBe(290_000)
-    expect(budget.stageDeadline("cleanup")).toBe(300_000)
-    expect(budget.stageDeadline("publish")).toBe(300_000)
+describe("segment 3 shared budget", () => {
+  test("a batch starts with 30 seconds remaining and refuses 29", () => {
+    expect(canStartBatch(1_000, 30_000)).toBe(false)
+    expect(canStartBatch(1_000, 31_000)).toBe(true)
   })
-
-  test("preparation requests stop at the 60-second cap on its exact boundary", () => {
+  test.each(["new-only", "mixed", "old-only"] as const)("%s fixes all stage deadlines at command start", (profile) => {
     const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
-    clock.advance(59_999)
-    expect(budget.canStartRequest("prepare-init", 1)).toBe(true)
-    budget.assertRemaining("prepare-init")
-    clock.advance(1)
-    expect(budget.canStartRequest("prepare-init", 1)).toBe(false)
-    expect(() => budget.assertRemaining("prepare-init")).toThrow(BudgetExhaustedError)
-    // Later stages keep their own admission inside the same budget.
-    expect(budget.canStartRequest("verification", 2_000)).toBe(true)
+    const budget = createBudget(clock, 600_000)
+    const deadlines = workerPhaseDeadlines(budget, profile)
+    const start = deadlines.finalEpochMs - 600_000
+    expect(deadlines.prepareInitEpochMs - start).toBe(60_000)
+    expect(deadlines.analysisStopEpochMs - start).toBe(570_000)
+    expect(deadlines.workerKillEpochMs - start).toBe(590_000)
+    expect(deadlines.discoveryEpochMs! - start).toBe(profile === "new-only" ? 300_000 : profile === "mixed" ? 420_000 : 570_000)
+    expect(deadlines.recheckEpochMs! - start).toBe(profile === "mixed" ? 240_000 : profile === "old-only" ? 570_000 : 300_000)
+    clock.advance(20_000)
+    const later = workerPhaseDeadlines(budget, profile)
+    expect(later.recheckEpochMs! - later.finalEpochMs).toBe(deadlines.recheckEpochMs! - deadlines.finalEpochMs)
   })
-
-  test("discovery ends at the earliest of its own window and the analysis stop", () => {
-    const deadlines = workerPhaseDeadlines(createBudget(manualClock(), 300_000))
-    expect(deadlines.discoveryEpochMs).toBeNull()
-    const earlyStart = deadlines.prepareInitEpochMs - 30_000
-    expect(discoveryPhaseDeadline(earlyStart, deadlines)).toBe(earlyStart + 120_000)
-    const lateStart = deadlines.analysisStopEpochMs - 10_000
-    expect(discoveryPhaseDeadline(lateStart, deadlines)).toBe(deadlines.analysisStopEpochMs)
-  })
-
-  test("a model request needs two seconds of analysis time at the verification boundary", () => {
+  test("publish reserves its final ten seconds", () => {
     const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
-    clock.advance(288_000)
-    expect(budget.canStartRequest("verification", 2_000)).toBe(true)
-    clock.advance(1)
-    expect(budget.canStartRequest("verification", 2_000)).toBe(false)
-    // A one-millisecond minimum still admits at 289,999 and stops at exactly 290,000.
-    clock.advance(289_999 - 288_001)
-    expect(budget.canStartRequest("verification", 1)).toBe(true)
-    clock.advance(1)
-    expect(budget.canStartRequest("verification", 1)).toBe(false)
-    expect(() => budget.assertRemaining("verification")).toThrow(BudgetExhaustedError)
-  })
-
-  test("the worker kill and final write boundaries reserve the closing window", () => {
-    const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
-    const deadlines = workerPhaseDeadlines(budget)
-    const t0 = deadlines.finalEpochMs - 300_000
-    expect(deadlines.analysisStopEpochMs - t0).toBe(290_000)
-    expect(deadlines.workerKillEpochMs - t0).toBe(298_000)
-    expect(deadlines.finalEpochMs - t0).toBe(300_000)
-    // The last two seconds belong to the parent: a cleanup request is still admitted at
-    // 299,999 and the budget is spent at exactly 300,000.
-    clock.advance(299_999)
-    expect(budget.canStartRequest("cleanup", 1)).toBe(true)
-    clock.advance(1)
-    expect(budget.canStartRequest("cleanup", 1)).toBe(false)
-    expect(() => budget.assertRemaining("cleanup")).toThrow(BudgetExhaustedError)
-  })
-
-  test("the discovery planning bound never exceeds the analysis stop", () => {
-    const clock = manualClock()
-    const budget = createBudget(clock, 100_000)
-    // A short total still orders the stages: the analysis stop keeps ten seconds, and the
-    // prepare-init cap shrinks to the earlier of its own limit and that stop.
-    expect(budget.stageDeadline("verification")).toBe(90_000)
-    expect(budget.stageDeadline("discovery")).toBe(90_000)
-    expect(budget.stageDeadline("prepare-init")).toBe(60_000)
+    const budget = createBudget(clock, 120_000)
+    expect(budget.stageDeadline("publish")).toBe(110_000)
+    clock.advance(110_000)
+    expect(() => budget.assertRemaining("publish")).toThrow(BudgetExhaustedError)
+    expect(budget.remainingMs()).toBe(10_000)
   })
 })
 
@@ -173,7 +127,7 @@ describe("the boundary matrix drives orchestration", () => {
 
   test("a run past the preparation cap stops during preparation without a model session", async () => {
     const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
+    const budget = createBudget(clock, 600_000)
     clock.advance(60_000)
     let workerCalls = 0
     const runWorker: DiscoveryWorker = async () => {
@@ -198,13 +152,13 @@ describe("the boundary matrix drives orchestration", () => {
 
   test("a verification interrupted at the analysis boundary preserves the discovered checkpoint", async () => {
     const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
+    const budget = createBudget(clock, 600_000)
     const events: ProgressEvent[] = []
     let observedDeadlines: PhaseDeadlines | undefined
     const runWorker: DiscoveryWorker = async (options) => {
       observedDeadlines = options.phaseDeadlines
       // Discovery completed inside its window; verification was interrupted at the analysis stop.
-      clock.advance(290_000)
+      clock.advance(570_000)
       return runtimeWith([phase("discover", "complete", discoveryText)], { status: "timeout", code: "verification-timeout" })
     }
     const run = await runReview(
@@ -214,9 +168,9 @@ describe("the boundary matrix drives orchestration", () => {
     // The worker received the same absolute phase plan the parent's timers use: the analysis stop
     // keeps the ten-second cleanup reserve and the kill epoch keeps the two-second write reserve
     // off one shared final deadline.
-    expect(observedDeadlines?.analysisStopEpochMs).toBe(observedDeadlines!.finalEpochMs - 10_000)
-    expect(observedDeadlines?.workerKillEpochMs).toBe(observedDeadlines!.finalEpochMs - 2_000)
-    expect(observedDeadlines?.prepareInitEpochMs).toBe(observedDeadlines!.finalEpochMs - 240_000)
+    expect(observedDeadlines?.analysisStopEpochMs).toBe(observedDeadlines!.finalEpochMs - 30_000)
+    expect(observedDeadlines?.workerKillEpochMs).toBe(observedDeadlines!.finalEpochMs - 10_000)
+    expect(observedDeadlines?.prepareInitEpochMs).toBe(observedDeadlines!.finalEpochMs - 540_000)
     expect(run.artifacts.result.status).toBe("failed")
     expect(run.failure?.checkpoint.kind).toBe("discovered")
     expect(run.failure?.failure.code).toBe("verification-timeout")
@@ -225,12 +179,12 @@ describe("the boundary matrix drives orchestration", () => {
     expect(JSON.parse(await readFile(join(run.runDirectory, "verifications.json"), "utf8"))).toEqual([])
     expect(run.artifacts.result.coverage.unverifiedCandidateIds).toEqual(["C-1"])
     expect(events.at(-1)?.event).toBe("failure")
-    expect(events.at(-1)?.remainingMs).toBe(10_000)
+    expect(events.at(-1)?.remainingMs).toBe(30_000)
   })
 
   test("a completed run inside the window reports the clock's remaining time and full evidence", async () => {
     const clock = manualClock()
-    const budget = createBudget(clock, 300_000)
+    const budget = createBudget(clock, 600_000)
     const events: ProgressEvent[] = []
     const runWorker: DiscoveryWorker = async () => {
       clock.advance(40_000)
@@ -246,7 +200,7 @@ describe("the boundary matrix drives orchestration", () => {
     expect(run.artifacts.result.status).toBe("complete")
     expect(run.artifacts.result.issues).toEqual([])
     expect(events.at(-1)?.event).toBe("end")
-    expect(events.at(-1)?.remainingMs).toBe(260_000)
+    expect(events.at(-1)?.remainingMs).toBe(560_000)
     expect(await readFile(join(run.runDirectory, "result.json"), "utf8")).toContain('"complete"')
   })
 

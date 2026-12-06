@@ -33,7 +33,7 @@ async function review(name: string, base: string, head: string) {
   if (result.result.status === "failed") {
     throw new Error(`${name} failed: ${result.result.stageErrors[0]?.message ?? stderr}`)
   }
-  assert.ok(Date.now() - started < 300_000, "review exceeded its whole-run budget")
+  assert.ok(Date.now() - started < 600_000, "review exceeded its whole-run budget")
   const runtime = runtimeResultSchema.parse(JSON.parse(await readFile(join(out, "runtime/result.json"), "utf8")))
   assert.equal(runtime.status, "complete")
   assert.equal(runtime.cleanup.hostClosed, true)

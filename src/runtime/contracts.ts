@@ -2,6 +2,9 @@ import { isAbsolute } from "node:path"
 import { z } from "zod"
 import { digestSchema, instantSchema } from "../identity"
 import { failureCodeSchema } from "../pr-contracts"
+import { budgetProfileSchema, requestLimitsSchema } from "../budget-policy"
+import { findingSchema } from "../finding"
+import { snapshotSchema } from "../contracts"
 
 const absolutePath = z.string().min(1).refine(isAbsolute, "expected an absolute path")
 // The parent and the worker share one absolute phase plan on wall-clock epochs, so the worker's
@@ -9,6 +12,9 @@ const absolutePath = z.string().min(1).refine(isAbsolute, "expected an absolute 
 // no deadline until it starts; the worker records the start and echoes the concrete value back
 // through its progress record.
 export const phaseDeadlinesSchema = z.strictObject({
+  profile: budgetProfileSchema.optional(),
+  requestLimits: requestLimitsSchema.optional(),
+  recheckEpochMs: z.int().positive().optional(),
   prepareInitEpochMs: z.int().positive(),
   discoveryEpochMs: z.int().positive().nullable(),
   analysisStopEpochMs: z.int().positive(),
@@ -49,6 +55,8 @@ export const requestRecordSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   kind: z.enum(["primary", "compaction", "title", "generate"]),
   attempt: z.int().min(1).max(3),
+  logicalCall: z.int().positive().optional(),
+  deadlineEpochMs: z.int().positive().optional(),
   startedAt: instantSchema,
   finishedAt: instantSchema.nullable(),
   status: z.int().min(100).max(599).nullable(),
@@ -79,6 +87,8 @@ export const promptSchema = z.strictObject({ name: z.string().regex(/^[a-z][a-z0
 export const phaseValidationSchema = z.strictObject({
   changedHeadPaths: z.array(z.string().min(1)),
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
+  retainedFindingIds: z.array(z.string()).optional(),
+  matchInputComplete: z.boolean().optional(),
 })
 export const workerInputSchema = z.strictObject({
   model: modelSchema,
@@ -86,7 +96,8 @@ export const workerInputSchema = z.strictObject({
   configDirectory: absolutePath,
   phaseDeadlines: phaseDeadlinesSchema,
   readLimits: readLimitsSchema,
-  prompts: z.array(promptSchema).min(1).max(2),
+  prompts: z.array(promptSchema).max(2),
+  recheck: z.strictObject({ snapshot: snapshotSchema, due: z.array(findingSchema), prompt: z.string().min(1).max(256 * 1024) }).optional(),
   phaseValidation: phaseValidationSchema.optional(),
 })
 export const usageSchema = z.discriminatedUnion("kind", [

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createRequestPolicyPlugin, isRetriableRequestError, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
+import { createRequestPolicyPlugin, isRetriableRequestError, modelTransportFetch, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
 import { emptyRequestLedger, REQUEST_LEDGER_CAP, requestLedgerSchema, type RequestLedger, type RequestRecord } from "./contracts"
 
 type Hooks = Record<string, (event: never) => void>
@@ -26,7 +26,58 @@ const requestEvent = (kind: RequestRecord["kind"], sessionId = "session") =>
 const retryEvent = (error: { type: string; status?: number; retryAfterMs?: number }, sessionId = "session", attempt = 2) =>
   ({ sessionID: sessionId, attempt, error, decision: { retry: false } as { retry: false } | { retry: true; delay: number } })
 
+for (const modelRequest of [false, true]) {
+  test(`the shared transport ${modelRequest ? "blocks model" : "allows SDK dependency"} redirects`, async () => {
+    const paths: string[] = []
+    const headers: Headers[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      paths.push(new URL(request.url).pathname)
+      headers.push(request.headers)
+      return paths.length === 1
+        ? new Response(null, { status: 307, headers: { location: "/binary" } })
+        : new Response("dependency bytes")
+    } })
+    try {
+      const response = await modelTransportFetch(`http://127.0.0.1:${server.port}/download`, {
+        ...(modelRequest ? { headers: { "x-ai-review-request-deadline": String(Date.now() + 10_000) } } : {}),
+      })
+      expect(response.status).toBe(modelRequest ? 307 : 200)
+      expect(paths).toEqual(modelRequest ? ["/download"] : ["/download", "/binary"])
+      expect(headers.every((value) => !value.has("x-ai-review-request-deadline"))).toBe(true)
+    } finally { await server.stop(true) }
+  })
+}
+
 describe("request admission", () => {
+  test("a late request cannot borrow the next session's stage deadline", async () => {
+    let now = 0
+    const phase = discoveryPhase(30_000)
+    const { hooks, ledger } = await policyHarness({ phase, now: () => now })
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    hooks["http.request"]!(requestEvent("primary", "old") as never)
+    now = 31_000
+    phase.deadlineEpochMs = 90_000
+    hooks["model.request"]!(requestEvent("primary", "new") as never)
+    hooks["http.request"]!(requestEvent("primary", "new") as never)
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "old") as never)).toThrow("phase deadline")
+    expect(ledger.records.map(({ sessionId }) => sessionId)).toEqual(["old", "new"])
+  })
+  test("the 60-second request deadline survives retries and the post-backoff admission check", async () => {
+    let now = 0
+    const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(600_000), now: () => now })
+    hooks["model.request"]!(requestEvent("primary") as never)
+    hooks["http.request"]!(requestEvent("primary") as never)
+    now = 44_000
+    const retry = retryEvent({ type: "provider.transport" })
+    hooks["retry"]!(retry as never)
+    expect(retry.decision).toEqual({ retry: true, delay: 1_000 })
+    now = 46_000
+    hooks["model.request"]!(requestEvent("primary") as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary") as never)).toThrow("phase deadline")
+    expect(ledger.records).toHaveLength(1)
+    expect(ledger.records[0]?.deadlineEpochMs).toBe(60_000)
+  })
   test("a request is admitted while the two-second analysis minimum fits and stopped after it", async () => {
     const now = { value: 1_000 }
     const deadline = now.value + MODEL_ADMISSION_MS
