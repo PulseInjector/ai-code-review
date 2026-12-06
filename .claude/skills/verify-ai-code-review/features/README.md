@@ -9,7 +9,7 @@ Read this index before running a user-facing verification journey. The app is a 
 - The verification CLI creates isolated Git repositories and evidence under a fresh system temporary directory.
 - Never point a verification command at the user's active repository as a fixture or delete a directory that the run did not create.
 - Live model calls are excluded from local journeys. `bun run verify --live` is opt-in and can incur API charges.
-- The `review` and `publish` subcommand forms need an Actions execution context for production dispatch. Area journeys cover their dispatcher behavior through injected adapters; they never contact a live GitHub or model service.
+- The PR `review` subcommand supports local execution with `GITHUB_TOKEN` and model configuration. The `publish` subcommand requires an Actions execution context. Area journeys cover both forms through injected adapters; they never contact a live GitHub or model service.
 
 ## Proof rules
 
@@ -24,7 +24,7 @@ Read this index before running a user-facing verification journey. The app is a 
 
 - [Review CLI](./review-cli.md) covers the three command forms, help, invalid input, unchanged revisions, and grammar rejection.
 - [Snapshot coverage](./snapshot-coverage.md) covers included and excluded inputs, multi-dimensional status derivation, and fixed-commit snapshots.
-- [Runtime checks](./runtime.md) covers worker timeout, SDK lifecycle, request policy, session cleanup, and explicit live acceptance.
+- [Runtime checks](./runtime.md) covers worker timeout, SDK lifecycle, proxy routing, structured result submission, request policy, session cleanup, and explicit live acceptance.
 - [Java fixtures](./java-fixtures.md) covers the behavioral oracle for defect, fix, and guarded code.
 - [PR review handoff](./pr-review-handoff.md) covers the review subcommand, the handoff package, and the replay export.
 - [Handoff admission](./handoff-admission.md) covers package validation at the publish trust boundary.

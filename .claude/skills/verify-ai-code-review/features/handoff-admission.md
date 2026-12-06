@@ -23,13 +23,14 @@ Preconditions:
 - `bun run verify --area github` passes the `handoff-admission` journey through the public dispatcher and injected GitHub adapters.
 
 - **Valid admission.** The tests build a package with `writePrHandoff`, admit it against a matching in-progress workflow and one exact-name unexpired receipt, and assert `{ kind: "valid" }` with the expected result digest.
-- **Mutation cases.** Each mutation must reject with the right code: a third file, a symlink or hard link, one flipped result byte, a changed expected attempt, an expired receipt, two matching receipts, a completed workflow, a changed product commit, and a citation outside `changedHeadPaths`.
+- **Mutation cases.** The area tests reject an extra file, a symlink, an oversized file, corrupted result bytes, mismatched identity or attempt, duplicate or wrong-run receipts, and a completed workflow. Inspect each test's assertions for the checked failure kind or code. The publish tests require zero writes for mismatched and inactive attempts.
 - **Idempotent repeat.** An identical already-committed package returns success without a rewrite; conflicting bytes reject without replacement.
 
 ## Gotchas
 
 - The manifest's `result.sha256` must equal the SHA-256 of the exact `review-result.json` bytes including the trailing newline, and `result.bytes` must equal the byte length.
 - Both files must re-serialize byte-identically with UTF-8, LF, two-space JSON, and a trailing newline.
+- The source also rejects hard links, expired receipts, a mismatched product commit, and candidate locations outside `changedHeadPaths`. The current GitHub area does not construct those mutations, so its pass does not prove those individual guards.
 - A reviewed outcome requires a non-null capture with a merge base, a non-null config record, and, for Actions, a non-null model record.
 - The expected run URL is the fixed `/actions/runs/<runId>` route; the review execution context stores the un-attempted URL while the comment state later uses the attempt-qualified route.
 - Product identity comes from the fixed Action context and installed files, never from the package: publish requires `REVIEW_PRODUCT_COMMIT`, absolute `GITHUB_ACTION_PATH` and `REVIEW_PRODUCT_DIRECTORY`, and both real paths must equal the installed product directory.
