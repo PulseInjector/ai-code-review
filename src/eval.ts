@@ -7,7 +7,7 @@ import { createJavaEvalRepository, readCaseCatalog, readFamilyTruth } from "./fi
 import { openJournal, readHistory, resolveStoreLocation, type StoreLocation } from "./local-store"
 import { runReview } from "./review"
 import { loadModelConfiguration } from "./runtime/worker-process"
-import { usageV1Schema } from "./history-wire-v1"
+import { historyUsageSchema } from "./history-wire"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import { redactFloor } from "./redact"
 import { selectDisplayCandidates } from "./contracts"
@@ -234,7 +234,7 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
           const coverage = z.object({ "coverage.json": z.object({ omittedPaths: z.array(z.string()) }), readBudget: z.object({ exhausted: z.boolean(), records: z.array(z.object({ pending: z.boolean() })) }).nullable() }).parse(body.evidence)
           const partial = coverage["coverage.json"].omittedPaths.length > 0 || coverage.readBudget?.exhausted || coverage.readBudget?.records.some(({ pending }) => pending) || selection.cappedIds.length > 0
           body = { ...body, status: discover?.status === "complete" ? partial ? "partial" : "complete" : body.status, failureCode: discover?.status === "complete" ? null : body.failureCode, verifications: [], displayedIds: discover?.status === "complete" ? selection.displayed.map(({ id }) => id) : [], duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds,
-            wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? usageV1Schema.parse(discover.usage) : body.usage }
+            wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? historyUsageSchema.parse(discover.usage) : body.usage }
         }
       } catch (error) {
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: "failed", failureCode: "execution-failed", candidates: [], verifications: [], displayedIds: [], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([]), wallMs: Date.now() - started, sessionWorkMs: 0, stages: [], usage: { kind: "unknown", reason: "execution failed before settled evidence" }, physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" }, evidence: { failure: error instanceof Error ? error.message : "execution failed" }, rechecks: [] }

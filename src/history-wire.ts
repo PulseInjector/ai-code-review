@@ -1,20 +1,21 @@
 import { z } from "zod"
 
-// Frozen C4 v1 wire decoders. Do not import live product schemas or add defaults,
-// coercions, trims, or transforms: persisted bytes must retain their hash identity.
-const gitShaV1Schema = z.string().regex(/^[0-9a-f]{40}$/).brand<"GitSha">()
-const digestV1Schema = z.string().regex(/^[0-9a-f]{64}$/).brand<"Sha256">()
-const findingIdV1Schema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
+// The single current persisted storage schema, decoupled from live in-memory
+// domain types. Do not add defaults, coercions, trims, or value transforms
+// before hash verification.
+const gitShaSchema = z.string().regex(/^[0-9a-f]{40}$/).brand<"GitSha">()
+const digestSchema = z.string().regex(/^[0-9a-f]{64}$/).brand<"Sha256">()
+const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
 const scopeFallbackReasonSchema = z.enum([
   "state-rebuilt", "no-checkpoint", "config-changed", "base-changed", "merge-base-changed",
   "history-missing", "non-ancestor",
 ])
 
-const scopeV1Schema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("incremental"), fromSha: gitShaV1Schema, toSha: gitShaV1Schema,
-    priorCheckpointHead: gitShaV1Schema, reviewFingerprint: digestV1Schema, fallbackReason: z.null(), diagnostics: z.array(scopeFallbackReasonSchema) }),
-  z.strictObject({ kind: z.literal("full"), fromSha: gitShaV1Schema, toSha: gitShaV1Schema,
-    priorCheckpointHead: gitShaV1Schema.nullable(), reviewFingerprint: digestV1Schema, fallbackReason: scopeFallbackReasonSchema, diagnostics: z.array(scopeFallbackReasonSchema) }),
+const scopeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("incremental"), fromSha: gitShaSchema, toSha: gitShaSchema,
+    priorCheckpointHead: gitShaSchema, reviewFingerprint: digestSchema, fallbackReason: z.null(), diagnostics: z.array(scopeFallbackReasonSchema) }),
+  z.strictObject({ kind: z.literal("full"), fromSha: gitShaSchema, toSha: gitShaSchema,
+    priorCheckpointHead: gitShaSchema.nullable(), reviewFingerprint: digestSchema, fallbackReason: scopeFallbackReasonSchema, diagnostics: z.array(scopeFallbackReasonSchema) }),
 ])
 
 const shaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
@@ -43,7 +44,7 @@ const codeReferenceSchema = z.strictObject({
   path: ["endLine"],
 })
 
-export const candidateV1Schema = z.strictObject({
+export const historyCandidateSchema = z.strictObject({
   id: identifierSchema,
   changeLocation: codeReferenceSchema,
   trigger: textSchema,
@@ -66,12 +67,12 @@ const keptVerificationSchema = z.strictObject({
   evidence: z.array(codeReferenceSchema).min(1).max(12),
   match: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("new"), reason: textSchema }),
-    z.strictObject({ kind: z.literal("existing"), findingId: findingIdV1Schema, reason: textSchema }),
+    z.strictObject({ kind: z.literal("existing"), findingId: findingIdSchema, reason: textSchema }),
     z.strictObject({ kind: z.literal("unknown"), reason: textSchema }),
   ]).optional(),
 })
 
-export const verificationV1Schema = z.discriminatedUnion("decision", [
+export const historyVerificationSchema = z.discriminatedUnion("decision", [
   keptVerificationSchema,
   z.strictObject({
     ...verificationFields,
@@ -86,7 +87,7 @@ export const verificationV1Schema = z.discriminatedUnion("decision", [
 ])
 
 const verifiedIssueSchema = z.strictObject({
-  candidate: candidateV1Schema,
+  candidate: historyCandidateSchema,
   verification: keptVerificationSchema,
 }).refine((issue) => issue.verification.candidateId === issue.candidate.id, {
   message: "a published issue requires a matching keep verification",
@@ -106,7 +107,7 @@ const stageErrorSchema = z.strictObject({
   message: textSchema,
 })
 
-const resultUsageV1Schema = z.discriminatedUnion("kind", [
+const resultUsageSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("known"),
     inputTokens: z.int().nonnegative(),
@@ -118,15 +119,15 @@ const resultUsageV1Schema = z.discriminatedUnion("kind", [
   }),
 ])
 
-const reviewResultV1ObjectSchema = z.strictObject({
+const reviewResultObjectSchema = z.strictObject({
   runId: identifierSchema,
   snapshot: snapshotSchema,
-  scope: scopeV1Schema.nullable(),
+  scope: scopeSchema.nullable(),
   status: z.enum(["complete", "partial", "failed", "skipped"]),
   issues: z.array(verifiedIssueSchema).max(5),
   coverage: coverageSchema,
   stageErrors: z.array(stageErrorSchema),
-  usage: resultUsageV1Schema,
+  usage: resultUsageSchema,
   versions: z.strictObject({
     program: textSchema,
     sdk: textSchema,
@@ -137,11 +138,11 @@ const reviewResultV1ObjectSchema = z.strictObject({
   durationMs: z.int().nonnegative(),
 })
 
-export const reviewResultV1Schema = reviewResultV1ObjectSchema
+export const historyReviewResultSchema = reviewResultObjectSchema
   .refine((value) => value.status !== "complete" || value.coverage.omittedPaths.length === 0 && value.coverage.unverifiedCandidateIds.length === 0 && (value.coverage.unpublishedCandidateIds?.length ?? 0) === 0 && value.coverage.notes.length === 0 && value.stageErrors.length === 0, "complete results cannot have uncovered work or stage errors")
   .refine((value) => !["failed", "skipped"].includes(value.status) || value.issues.length === 0, "failed and skipped results cannot publish issues")
 
-export const usageV1Schema = z.discriminatedUnion("kind", [
+export const historyUsageSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("known"), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
   z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1) }),
 ])

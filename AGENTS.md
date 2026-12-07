@@ -7,7 +7,19 @@ feature segment, its checkpoint order, and its acceptance criteria.
 
 Keep changes scoped to the requested behavior.
 
+Maintain a single current schema for each persisted format or wire protocol.
+Decouple storage schemas from in-memory domain types when this helps storage
+validation or hashing. Update the current schema directly, bump its version number,
+and fail closed on unsupported versions. Do not add parallel version decoders
+(such as `*-v1.ts` and `*-v2.ts`), migration converters, or compatibility shims
+for earlier development data. Use Git commits and frozen reports to reproduce
+historical development runs.
+
 ## Segment designs
+
+Keep segment design documents concise and focused on current architecture and
+tradeoffs. Do not specify speculative post-release multi-version compatibility
+plans.
 
 Write each segment design to `docs/segment-N-design.md`. A design settles:
 

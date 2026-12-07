@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson } from "./canonical-json"
-import { candidateV1Schema, reviewResultV1Schema, verificationV1Schema } from "./history-wire-v1"
+import { historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 import { redactFloor } from "./redact"
 
@@ -13,7 +13,7 @@ const uuid = z.uuidv4()
 const repositorySchema = z.strictObject({ path: z.string().min(1) })
 const runEvidenceSchema = z.strictObject({
   runId: uuid, at: instantSchema, repository: repositorySchema,
-  result: reviewResultV1Schema, resultDigest: digestSchema, candidates: z.array(candidateV1Schema), verifications: z.array(verificationV1Schema),
+  result: historyReviewResultSchema, resultDigest: digestSchema, candidates: z.array(historyCandidateSchema), verifications: z.array(historyVerificationSchema),
   configuration: z.json(), timing: z.json(), sessions: z.json(),
   terminalFailure: z.enum(["none", "budget-truncated", "run-failed"]),
 }).refine((value) => value.runId === value.result.runId, "run identity mismatch")

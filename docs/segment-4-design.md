@@ -630,14 +630,19 @@ export type MetricReport = {
 - A novel confirmed defect (`knownInFrozenTruth: false`) counts in precision once adjudicated, but never retroactively mutates the batch's frozen recall denominator; updating truth labels creates a new truth digest and new batch.
 - Paired Control A records one physical discovery cost and separate logical arm costs (`discovery + armWork`); it never sums two logical costs into the physical bill.
 
-### 4.6.1 Pre-C5 hardening (metrics v2 and historical wire v1)
+### 4.6.1 Pre-C5 hardening (metrics v2 and decoupled history wire schema)
 
 The inherited C4 journals and input digests remain immutable. New reports use
-`metrics-v2`; the wire format remains v1. `history-wire-v1.ts` owns explicit
-historical candidate, verification, usage, scope, and review-result decoders.
-These schemas have no defaults or value transforms, and do not depend on live
-production schemas. Missing optional historical fields stay absent before
-frame, observation, and metric input hashes are checked.
+`metrics-v2`; the persisted wire version remains 1. `src/history-wire.ts`
+isolates the single current persisted storage schema from live in-memory
+domain schemas. It applies no defaults or value transforms before digest
+checks. Missing optional fields stay absent when frame, observation, and
+metric input hashes are checked.
+
+When a persisted format evolves, update its single current schema directly
+and bump its version number. Fail closed on unsupported stored versions.
+Do not maintain multi-version compatibility decoders or converters. Git
+commits and frozen reports keep past development batches reproducible.
 
 Metrics retain every frozen slot. An unfinished or non-complete normal slot
 cannot confirm a zero-alert pass. Unadjudicated and conflicting claims count

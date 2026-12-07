@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
-import { candidateV1Schema, verificationV1Schema, usageV1Schema } from "./history-wire-v1"
+import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 
 export const armSchema = z.enum(["standard", "paired-a", "paired-b", "full-a", "full-b"])
@@ -21,9 +21,9 @@ export const frozenBatchSchema = z.strictObject({
 export const observationBodySchema = z.strictObject({
   batchId: z.uuidv4(), observationId: digestSchema, at: instantSchema, physicalRunId: z.uuidv4(),
   status: z.enum(["complete", "partial", "budget-truncated", "failed", "skipped"]), failureCode: z.string().nullable(),
-  candidates: z.array(candidateV1Schema), verifications: z.array(verificationV1Schema), displayedIds: z.array(z.string()), duplicateIds: z.array(z.string()), cappedIds: z.array(z.string()), candidateCap: z.array(candidateV1Schema),
+  candidates: z.array(historyCandidateSchema), verifications: z.array(historyVerificationSchema), displayedIds: z.array(z.string()), duplicateIds: z.array(z.string()), cappedIds: z.array(z.string()), candidateCap: z.array(historyCandidateSchema),
   candidateDigest: digestSchema, wallMs: z.number().nonnegative(), sessionWorkMs: z.number().nonnegative(), stages: z.array(z.strictObject({ stage: z.string(), ms: z.number().nonnegative() })),
-  usage: usageV1Schema, physicalUsage: usageV1Schema,
+  usage: historyUsageSchema, physicalUsage: historyUsageSchema,
   evidence: z.json(),
   rechecks: z.array(z.strictObject({ actual: z.enum(["persists", "addressed"]), predicted: z.enum(["persists", "addressed", "unknown-model", "unknown-not-run"]) })),
 })

@@ -201,7 +201,7 @@ for (const shape of ["reversed-chain", "diamond"] as const) {
 test("frozen C4 v1 frames, batch, observation and judgement preserve parsing and inputsDigest", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-frozen-wire-"))
   try {
-    const snapshot = z.object({ reviewFrames: z.array(z.json()), evalFrames: z.array(z.json()), inputsDigest: z.string() }).parse(JSON.parse(await readFile(new URL("./testdata/history-wire-v1.json", import.meta.url), "utf8")))
+    const snapshot = z.object({ reviewFrames: z.array(z.json()), evalFrames: z.array(z.json()), inputsDigest: z.string() }).parse(JSON.parse(await readFile(new URL("./testdata/history-wire.json", import.meta.url), "utf8")))
     const location = await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }, forbiddenCheckouts: [] })
     const batchId = "10000000-0000-4000-8000-000000000001"
     const name = "20261207T000000Z-1-10000000-0000-4000-8000-000000000003.jsonl"
