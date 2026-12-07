@@ -49,6 +49,8 @@ const HELP = [LOCAL_HELP,
   "       bun run history -- [--limit <number> | --run <uuid> | --batches [--suite dev|acceptance]] [--format json|text]",
   "       bun run history -- prune [--older-than 90d] [--max-size 200MB] [--keep-min 20] [--apply]",
   "       bun run eval -- --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
+  "       bun run eval -- preflight --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
+  "       bun run eval -- pending --batch <uuid>",
   "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
 
 function normalizedArgs(argv: readonly string[]): string[] {
@@ -167,6 +169,7 @@ export function reviewPrSummaryLine(outcome: ReviewCommandOutcome): string {
 type PrCommand = Extract<Command, { kind: "review-pr" }>
 export type CommandDependencies = {
   env?: NodeJS.ProcessEnv
+  localReview?: typeof import("./review").runReview
   stdout?: (line: string) => void
   stderr?: (line: string) => void
   prDependencies?: (command: PrCommand, budget: ExecutionBudget) => Promise<PrReviewDependencies>
@@ -216,14 +219,14 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
       case "review-local": {
         const { runReview } = await import("./review")
         const { openJournal, resolveStoreLocation } = await import("./local-store")
-        const { loadModelConfiguration } = await import("./runtime/worker-process")
+        const { loadModelConfiguration, RUNTIME_TIMEOUT_MS } = await import("./runtime/worker-process")
         const location = await resolveStoreLocation({ env, forbiddenCheckouts: [command.input.repo, import.meta.dir] })
-        const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + 600_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
+        const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + RUNTIME_TIMEOUT_MS + 30_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
         const runId = randomUUID()
         const repository = { path: resolve(command.input.repo) }
         try {
           await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
-          const run = await runReview(command.input, { runId, model: () => loadModelConfiguration(env) })
+          const run = await (deps.localReview ?? runReview)(command.input, { runId, model: () => loadModelConfiguration(env) })
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))

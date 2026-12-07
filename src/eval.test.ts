@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { adjudicateEvaluation, compareEvaluations, reportEvaluation, runEvaluation } from "./eval"
+import { adjudicateEvaluation, compareEvaluations, executeEvalCommand, pendingEvaluation, preflightEvaluation, reportEvaluation, runEvaluation } from "./eval"
 import { openJournal, readHistory, resolveStoreLocation } from "./local-store"
 import { vector } from "./eval-metrics.test"
 import { z } from "zod"
 import { resultToolResponse } from "./runtime/test-provider"
 import { readEvaluation } from "./eval"
 import { runReview } from "./review"
+import { hashJson } from "./canonical-json"
 import { emptyReadBudget } from "./runtime/contracts"
 
 test("frozen failed slots survive scratch deletion and reports recompute identical digests", async () => {
@@ -132,5 +133,177 @@ test("paired Arm A displays validated candidates without constructing keep decis
     expect(report.tokens.settledInput).toBe(90)
     expect(report.byArm["paired-a"].tokens.settledInput).toBe(30)
     expect(report.byArm["paired-b"].tokens.settledInput).toBe(90)
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+for (const shape of ["reversed-chain", "diamond"] as const) {
+  test(`${shape}: every durable append prefix is readable and the exact input retries idempotently`, async () => {
+    const nodes = shape === "diamond" ? 4 : 2
+    for (let k = 1; k < nodes; k++) {
+      const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-dag-prefix-"))
+      try {
+        const location = await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }, forbiddenCheckouts: [] })
+        const { batch, observation, judge } = vector(), item = observation(0)
+        const journal = await openJournal({ location, scope: { kind: "eval", batchId: batch.batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+        await journal.append({ kind: "batch-started", batch: z.json().parse(batch) })
+        await journal.append({ kind: "observation-finished", observation: z.json().parse(item) })
+        await journal.close()
+        const parent = judge(item), left = judge(item, { predecessors: [parent.judgementId] }), right = judge(item, { predecessors: [parent.judgementId] })
+        const merge = judge(item, { predecessors: [left.judgementId, right.judgementId] })
+        const decisions = shape === "diamond" ? [merge, right, left, parent] : [left, parent]
+        let persisted = 0
+        await expect(adjudicateEvaluation({ batchId: batch.batchId, decisions, location }, { openJournal: async (input) => {
+          const actual = await openJournal(input)
+          return { close: () => actual.close(), append: async (event) => {
+            const result = await actual.append(event)
+            if (++persisted === k) throw new Error("injected write failure after durable append")
+            return result
+          } }
+        } })).rejects.toThrow("injected write failure")
+        const partial = await readEvaluation(batch.batchId, location)
+        expect(partial.judgements).toHaveLength(k)
+        const ids = new Set(partial.judgements.map(({ judgementId }) => judgementId))
+        expect(partial.judgements.every(({ predecessors }) => predecessors.every((id) => ids.has(id)))).toBe(true)
+        const retried = await adjudicateEvaluation({ batchId: batch.batchId, decisions, location })
+        expect(retried.accepted).toBe(nodes - k)
+        expect(retried.duplicate).toBe(k)
+        expect((await readEvaluation(batch.batchId, location)).judgements).toHaveLength(nodes)
+        expect((await adjudicateEvaluation({ batchId: batch.batchId, decisions, location })).accepted).toBe(0)
+      } finally { await rm(scratch, { recursive: true, force: true }) }
+    }
+  })
+}
+
+test("frozen C4 v1 frames, batch, observation and judgement preserve parsing and inputsDigest", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-frozen-wire-"))
+  try {
+    const snapshot = z.object({ reviewFrames: z.array(z.json()), evalFrames: z.array(z.json()), inputsDigest: z.string() }).parse(JSON.parse(await readFile(new URL("./testdata/history-wire-v1.json", import.meta.url), "utf8")))
+    const location = await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }, forbiddenCheckouts: [] })
+    const batchId = "10000000-0000-4000-8000-000000000001"
+    const name = "20261207T000000Z-1-10000000-0000-4000-8000-000000000003.jsonl"
+    for (const [directory, frames] of [[join(location.root, "journals", "review"), snapshot.reviewFrames], [join(location.root, "journals", "eval", batchId), snapshot.evalFrames]] as const) {
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      await writeFile(join(directory, name), frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n", { mode: 0o600 })
+    }
+    const reviews = await readHistory({ location, query: { kind: "runs" } })
+    expect(reviews.issues).toEqual([])
+    const review = reviews.records[0]
+    if (review?.kind !== "run-finished") throw new Error("missing historical review")
+    expect(review.evidence.result.coverage).not.toHaveProperty("unpublishedCandidateIds")
+    expect(hashJson(review.evidence.result)).toBe(review.evidence.resultDigest)
+    const data = await readEvaluation(batchId, location)
+    expect(data.observations[0]?.evidence).not.toHaveProperty("requests")
+    const report = await reportEvaluation({ batchId, location, out: join(scratch, "report") })
+    expect(snapshot.inputsDigest).toBe("1acf20123095be1ef7b2cc9c65e387208998df1663aa6a6d13b497f81cc75102")
+    expect(String(report.inputsDigest)).toBe(snapshot.inputsDigest)
+    expect(report.pendingAdjudications).toBe(0)
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("acceptance preflight is read-only, needs no labels, and writes zero acceptance markers", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-preflight-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "preflight-private-sentinel" }
+    const result = await executeEvalCommand(["preflight", "--suite", "acceptance", "--config", "evals/configs/baseline.json", "--out", join(scratch, "batch"), "--family", "acc-null"], env)
+    expect(result).toMatchObject({ status: "ready", caseIds: ["acc-null:defect", "acc-null:normal", "acc-null:fix"], priceCoverage: { kind: "unavailable", reason: "missing-price" } })
+    expect(JSON.stringify(result)).not.toContain(env.REVIEW_MODEL_API_KEY)
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+    expect((await readHistory({ location, query: { kind: "acceptance" } })).records).toHaveLength(0)
+    expect(await readdir(scratch)).toEqual([])
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("preflight rejects unsafe outputs, config/catalog mismatches and invalid model settings without writes", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-preflight-invalid-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "preflight-private-sentinel" }
+    const input = { suite: "dev", configPath: "evals/configs/baseline.json", out: join(scratch, "batch") } satisfies Parameters<typeof preflightEvaluation>[0]
+    for (const out of [scratch, join(scratch, "absent", "out"), join(import.meta.dir, "preflight-forbidden")]) await expect(preflightEvaluation({ ...input, out }, env)).rejects.toThrow()
+    await expect(preflightEvaluation({ ...input, selection: { kind: "case", id: "acc-null:defect" } }, env)).rejects.toThrow("matched no cases")
+    await expect(preflightEvaluation({ ...input, configPath: "package.json" }, env)).rejects.toThrow()
+    await expect(preflightEvaluation(input, { ...env, REVIEW_MODEL_API_KEY: "" })).rejects.toThrow("model environment configuration is invalid")
+    await expect(executeEvalCommand(["preflight", "--suite", "dev", "--config", input.configPath, "--out", input.out, "--case", "dev-null:defect", "--family", "dev-null"], env)).rejects.toThrow("select a family or a case")
+    const result = await preflightEvaluation({ ...input, selection: { kind: "case", id: "dev-null:fix" } }, env)
+    expect(result.caseIds).toEqual(["dev-null:fix"])
+    expect(await readdir(scratch)).toEqual([])
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("pending lists exact digests and sorted DAG tips, and excludes explicit undecidable adjudications", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-pending-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+    const { batch, observation, judge } = vector(), items = [observation(0), observation(1, { displayedIds: [] }), observation(2)]
+    const a = judge(items[1]!), b = judge(items[1]!, { decision: "fp", rootId: null, knownInFrozenTruth: false })
+    const journal = await openJournal({ location, scope: { kind: "eval", batchId: batch.batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+    await journal.append({ kind: "batch-started", batch: z.json().parse(batch) })
+    for (const item of items) await journal.append({ kind: "observation-finished", observation: z.json().parse(item) })
+    for (const judgement of [a, b, judge(items[2]!, { decision: "undecidable", rootId: null, knownInFrozenTruth: false })]) await journal.append({ kind: "judgement", judgement: z.json().parse(judgement) })
+    await journal.close()
+    const before = await readHistory({ location, query: { kind: "batch", batchId: batch.batchId } })
+    const pending = await pendingEvaluation({ batchId: batch.batchId, location })
+    expect(pending.claims).toEqual([
+      { batchId: batch.batchId, observationId: items[0]!.observationId, observationDigest: items[0]!.digest, candidateId: "C-1", caseId: "defect", repeat: 1, arm: "standard", displayed: true, status: "unadjudicated", currentTips: [], candidate: items[0]!.candidates[0]! },
+      { batchId: batch.batchId, observationId: items[1]!.observationId, observationDigest: items[1]!.digest, candidateId: "C-1", caseId: "defect", repeat: 2, arm: "standard", displayed: false, status: "conflicting", currentTips: [a.judgementId, b.judgementId].sort(), candidate: items[1]!.candidates[0]! },
+    ])
+    expect(await executeEvalCommand(["pending", "--batch", batch.batchId], env)).toMatchObject({ ...pending, exitCode: 0 })
+    const after = await readHistory({ location, query: { kind: "batch", batchId: batch.batchId } })
+    expect(after.digest).toBe(before.digest)
+    expect(after.scannedShards).toBe(before.scannedShards)
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scratch deletion", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-b-diagnostics-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "diagnostic-private-sentinel" }
+    const summary = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-paired.json", out: join(scratch, "batch"), selection: { kind: "case", id: "dev-null:defect" } }, { env, review: (input, options) => runReview(input, { ...options, runWorker: async (worker) => {
+      const path = "src/example/OrderService.java", lines = (await readFile(join(worker.materialDirectory, "head", path), "utf8")).trimEnd().split("\n")
+      const line = lines.findIndex((value) => value.includes("return null;")) + 1
+      const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
+      const candidates = ["C-1", "C-2"].map((id) => ({ id, changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }))
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") }, requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
+    } }) })
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+    await rm(join(scratch, "batch"), { recursive: true })
+    const data = await readEvaluation(summary.batchId, location)
+    for (const slot of data.batch.schedule) {
+      const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
+      expect(observation.duplicateIds).toEqual(["C-2"])
+      expect(observation.displayedIds).toEqual(["C-1"])
+      const evidence = z.object({ cleanup: z.object({ hostClosed: z.boolean(), closeFailure: z.string() }), submission: z.object({ kind: z.string(), sessionId: z.string() }), requests: z.object({ records: z.array(z.json()), capped: z.boolean() }) }).parse(observation.evidence)
+      expect(evidence.cleanup.hostClosed).toBe(true)
+      expect(evidence.submission.kind).toBe("accepted")
+      expect(evidence.requests.records).toHaveLength(256)
+      expect(evidence.requests.capped).toBe(true)
+      expect(JSON.stringify(observation)).not.toContain(env.REVIEW_MODEL_API_KEY)
+      expect(Buffer.byteLength(JSON.stringify(observation))).toBeLessThan(256 * 1024)
+    }
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("paired Arm A never displays candidates without a complete discovery session", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-pair-incomplete-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "paired-private-sentinel" }
+    const summary = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-paired.json", out: join(scratch, "batch"), selection: { kind: "case", id: "dev-null:defect" } }, { env, review: async (input, options) => {
+      const run = await runReview(input, { ...options, runWorker: async (worker) => {
+        const path = "src/example/OrderService.java", lines = (await readFile(join(worker.materialDirectory, "head", path), "utf8")).trimEnd().split("\n")
+        const line = lines.findIndex((value) => value.includes("return null;")) + 1
+        const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
+        return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }], usage: { kind: "known", inputTokens: 20, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+      } })
+      if (!run.discovery) throw new Error("missing scripted discovery")
+      // Exercise the projection boundary with retained candidates and a non-complete session.
+      run.discovery.runtime.sessions = [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "interrupted discovery", usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }]
+      return run
+    } })
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(summary.batchId, location)
+    for (const slot of data.batch.schedule.filter(({ arm }) => arm === "paired-a")) {
+      const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
+      expect(observation.candidates).toHaveLength(1)
+      expect(observation.displayedIds).toEqual([])
+    }
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })

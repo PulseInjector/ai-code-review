@@ -162,10 +162,21 @@ bun run eval -- --suite dev --config evals/configs/baseline.json --out /tmp/eval
 bun run eval -- --suite dev --case dev-null:defect --config evals/configs/baseline.json --out /tmp/eval-null
 bun run eval -- --suite dev --config evals/configs/control-a-paired.json --out /tmp/eval-paired-new
 bun run eval -- --suite dev --config evals/configs/control-a-full-flow.json --out /tmp/eval-full-new
+bun run eval -- preflight --suite dev --config evals/configs/baseline.json --out /tmp/eval-new
+bun run eval -- pending --batch <batch-uuid>
 bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
 bun run eval -- report --batch <batch-uuid> --out /tmp/eval-report-new
 bun run eval -- compare --baseline <batch-uuid> --candidate <batch-uuid> --out /tmp/eval-compare-new
 ```
+
+`eval preflight` validates store admission, output availability, configuration,
+catalog selection, model settings, and dated price coverage without creating
+files or calling a model. It accepts the same suite, config, output, family,
+and case options as a run. Acceptance preflight never opens truth labels or
+records `acceptance-observed`. Missing prices are reported as tokens-only.
+`eval pending` lists unadjudicated or conflicting claims with exact observation
+digests and current judgement tip IDs for manual adjudication. Explicit
+undecidable judgements are listed separately in metrics, not as pending claims.
 
 Batch directories must be new and outside Git checkouts. Configurations freeze
 the experiment, at least three repeats per case, and promotion rules. Before

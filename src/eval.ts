@@ -1,30 +1,75 @@
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson, hashText } from "./canonical-json"
 import { createJavaEvalRepository, readCaseCatalog, readFamilyTruth } from "./fixtures/java-eval"
 import { openJournal, readHistory, resolveStoreLocation, type StoreLocation } from "./local-store"
 import { runReview } from "./review"
 import { loadModelConfiguration } from "./runtime/worker-process"
-import { usageSchema } from "./runtime/contracts"
+import { usageV1Schema } from "./history-wire-v1"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import { redactFloor } from "./redact"
 import { selectDisplayCandidates } from "./contracts"
 import { executeReview } from "./review-engine"
-import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationBodySchema, observationSchema, pricesSchema, renderMetricSummary, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
+import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationBodySchema, observationSchema, pricesSchema, renderMetricSummary, resolveJudgements, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
 
 const root = join(import.meta.dir, "..")
 const json = (value: unknown) => z.json().parse(value)
 const clean = (value: unknown, secrets: string[]) => JSON.parse(JSON.stringify(value, (_key, child) => typeof child === "string" ? redactFloor(child, secrets) : child))
 async function locationFor(env = process.env) { return resolveStoreLocation({ env, forbiddenCheckouts: [root] }) }
+type EvaluationInput = { suite: "dev" | "acceptance"; configPath: string; out: string; selection?: { kind: "family" | "case"; id: string } }
+async function availableOutput(out: string) {
+  const path = resolve(out)
+  await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: path }, forbiddenCheckouts: [root] })
+  const existing = await lstat(path).then(() => true, (error: unknown) => {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false
+    throw error
+  })
+  if (existing) throw new Error("evaluation output directory must be new")
+  if (!(await lstat(dirname(path))).isDirectory()) throw new Error("evaluation output parent must be an existing directory")
+  return path
+}
+function selectFamilies(catalog: Awaited<ReturnType<typeof readCaseCatalog>>, input: EvaluationInput) {
+  const selection = input.selection
+  const families = catalog.families.filter((family) => family.suite === input.suite && (selection === undefined || (selection.kind === "family" ? family.familyId === selection.id : family.cases.some(({ caseId }) => caseId === selection.id))))
+  if (!families.length) throw new Error("evaluation selection matched no cases")
+  return families
+}
+export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.ProcessEnv = process.env) {
+  const location = await locationFor(env)
+  const out = await availableOutput(input.out)
+  const config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
+  const families = selectFamilies(await readCaseCatalog(), input)
+  // Only the catalog is needed here. In particular, acceptance labels stay unopened.
+  let connection: ReturnType<typeof loadModelConfiguration>
+  try { connection = loadModelConfiguration(env) } catch { throw new Error("model environment configuration is invalid; check the four REVIEW_MODEL_* settings") }
+  const prices = pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8")))
+  const today = new Date().toISOString().slice(0, 10)
+  const price = prices.entries.filter((entry) => entry.providerId === connection.model.providerID && entry.modelId === connection.model.modelID && entry.effectiveDate <= today).sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate))[0]
+  return { status: "ready", suite: input.suite, out, store: location.root, configDigest: hashJson(config), caseIds: families.flatMap(({ cases }) => cases.filter(({ caseId }) => input.selection?.kind !== "case" || input.selection.id === caseId).map(({ caseId }) => caseId)), modelConfigured: true, priceCoverage: price ? { kind: "covered", effectiveDate: price.effectiveDate } : { kind: "unavailable", reason: "missing-price", accounting: "tokens-only" } }
+}
+export async function pendingEvaluation(input: { batchId: string; location?: StoreLocation }) {
+  const data = await readEvaluation(input.batchId, input.location)
+  const tips = resolveJudgements(data.judgements)
+  const claims = data.batch.schedule.flatMap((slot) => {
+    const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)
+    if (!observation) return []
+    return observation.candidates.flatMap((candidate) => {
+      const currentTips = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
+      if (currentTips.length === 1) return []
+      return [{ batchId: input.batchId, observationId: observation.observationId, observationDigest: observation.digest, candidateId: candidate.id, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, displayed: observation.displayedIds.includes(candidate.id), status: currentTips.length === 0 ? "unadjudicated" : "conflicting", currentTips: currentTips.map(({ judgementId }) => judgementId).sort(), candidate }]
+    })
+  })
+  return { batchId: input.batchId, pendingAdjudications: claims.length, claims }
+}
 function git(...args: string[]) {
   const result = Bun.spawnSync(["git", "-C", root, ...args], { stdout: "pipe", stderr: "pipe" })
   if (result.exitCode !== 0) throw new Error("cannot read evaluation product provenance")
   return new TextDecoder().decode(result.stdout).trim()
 }
 async function exportViews(out: string, files: Record<string, unknown>, fresh: boolean) {
-  if (fresh) { await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: resolve(out) }, forbiddenCheckouts: [root] }); await mkdir(resolve(out), { mode: 0o700 }) }
+  if (fresh) { await availableOutput(out); await mkdir(resolve(out), { mode: 0o700 }) }
   for (const [name, value] of Object.entries(files)) {
     const temporary = join(resolve(out), `.${name}.${randomUUID()}.tmp`)
     await writeFile(temporary, typeof value === "string" ? value : `${JSON.stringify(value, null, 2)}\n`, { flag: "wx", mode: 0o600 })
@@ -61,17 +106,20 @@ export async function readEvaluation(batchId: string, providedLocation?: StoreLo
 export async function executeEvalCommand(args: readonly string[], env: NodeJS.ProcessEnv) {
   const sub = args[0]?.startsWith("--") ? "run" : args[0]
   const flags = sub === "run" ? args : args.slice(1)
-  const allowed = sub === "run" ? ["--suite", "--config", "--out", "--family", "--case"] : sub === "adjudicate" ? ["--batch", "--input"] : sub === "report" ? ["--batch", "--out"] : sub === "compare" ? ["--baseline", "--candidate", "--out"] : []
-  if (!allowed.length) throw new Error("usage: eval --suite dev|acceptance --config <path> --out <new-directory>; eval adjudicate|report|compare")
+  const allowed = sub === "run" || sub === "preflight" ? ["--suite", "--config", "--out", "--family", "--case"] : sub === "pending" ? ["--batch"] : sub === "adjudicate" ? ["--batch", "--input"] : sub === "report" ? ["--batch", "--out"] : sub === "compare" ? ["--baseline", "--candidate", "--out"] : []
+  if (!allowed.length) throw new Error("usage: eval --suite dev|acceptance --config <path> --out <new-directory>; eval preflight|pending|adjudicate|report|compare")
   const values = new Map<string, string>()
   for (let index = 0; index < flags.length; index += 2) { const key = flags[index], value = flags[index + 1]; if (!key || !allowed.includes(key) || !value || value.startsWith("--") || values.has(key)) throw new Error("invalid eval options"); values.set(key, value) }
   const required = (key: string) => { const value = values.get(key); if (!value) throw new Error(`missing ${key}`); return value }
   const location = await locationFor(env)
+  if (sub === "pending") return { ...await pendingEvaluation({ batchId: required("--batch"), location }), exitCode: 0 }
   if (sub === "adjudicate") return { ...await adjudicateEvaluation({ batchId: required("--batch"), decisions: JSON.parse(await readFile(required("--input"), "utf8")), location }), exitCode: 0 }
   if (sub === "report") return { ...await reportEvaluation({ batchId: required("--batch"), out: required("--out"), location }), exitCode: 0 }
   if (sub === "compare") return { ...await compareEvaluations({ baseline: required("--baseline"), candidate: required("--candidate"), out: required("--out"), location }), exitCode: 0 }
   if (values.has("--family") && values.has("--case")) throw new Error("select a family or a case")
-  return runEvaluation({ suite: z.enum(["dev", "acceptance"]).parse(required("--suite")), configPath: required("--config"), out: required("--out"), ...(values.has("--family") ? { selection: { kind: "family", id: required("--family") } } : values.has("--case") ? { selection: { kind: "case", id: required("--case") } } : {}) }, { env, progress: (event) => console.error(JSON.stringify(event)) })
+  const input: EvaluationInput = { suite: z.enum(["dev", "acceptance"]).parse(required("--suite")), configPath: required("--config"), out: required("--out"), ...(values.has("--family") ? { selection: { kind: "family", id: required("--family") } } : values.has("--case") ? { selection: { kind: "case", id: required("--case") } } : {}) }
+  if (sub === "preflight") return { ...await preflightEvaluation(input, env), exitCode: 0 }
+  return runEvaluation(input, { env, progress: (event) => console.error(JSON.stringify(event)) })
 }
 function validateJudgements(input: { batch: FrozenBatch; observations: Observation[]; judgements: Judgement[] }) {
   for (const judgement of input.judgements) {
@@ -92,7 +140,7 @@ export async function reportEvaluation(input: { batchId: string; out: string; lo
   await exportViews(input.out, files, true)
   return { batchId: input.batchId, inputsDigest: metrics.inputsDigest, metricsPath: join(resolve(input.out), "metrics.json"), summaryPath: join(resolve(input.out), "summary.md"), pendingAdjudications: metrics.pendingAdjudications }
 }
-export async function adjudicateEvaluation(input: { batchId: string; decisions: unknown; location?: StoreLocation }) {
+export async function adjudicateEvaluation(input: { batchId: string; decisions: unknown; location?: StoreLocation }, deps: { openJournal?: typeof openJournal } = {}) {
   const location = input.location ?? await locationFor()
   const data = await readEvaluation(input.batchId, location)
   const incoming = z.array(judgementSchema).parse(clean(input.decisions, [process.env.REVIEW_MODEL_API_KEY ?? "", process.env.GITHUB_TOKEN ?? ""]))
@@ -104,8 +152,16 @@ export async function adjudicateEvaluation(input: { batchId: string; decisions: 
     all.set(judgement.judgementId, judgement); additions.push(judgement)
   }
   validateJudgements({ ...data, judgements: [...all.values()] })
-  const journal = await openJournal({ location, scope: { kind: "eval", batchId: input.batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
-  try { for (const judgement of additions) await journal.append({ kind: "judgement", judgement: json(judgement) }) } finally { await journal.close() }
+  const ordered: Judgement[] = [], visited = new Set(data.judgements.map(({ judgementId }) => judgementId))
+  const visit = (judgement: Judgement) => {
+    if (visited.has(judgement.judgementId)) return
+    for (const predecessor of judgement.predecessors) visit(all.get(predecessor)!)
+    visited.add(judgement.judgementId)
+    ordered.push(judgement)
+  }
+  for (const judgement of additions) visit(judgement)
+  const journal = await (deps.openJournal ?? openJournal)({ location, scope: { kind: "eval", batchId: input.batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  try { for (const judgement of ordered) await journal.append({ kind: "judgement", judgement: json(judgement) }) } finally { await journal.close() }
   const current = await readEvaluation(input.batchId, location)
   const exists = await lstat(current.batch.viewsDirectory).then(() => true, (error: unknown) => { if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false; throw error })
   if (exists) {
@@ -121,13 +177,11 @@ export async function compareEvaluations(input: { baseline: string; candidate: s
   return { ...result, out: resolve(input.out) }
 }
 
-export async function runEvaluation(input: { suite: "dev" | "acceptance"; configPath: string; out: string; selection?: { kind: "family" | "case"; id: string } }, deps: { env?: NodeJS.ProcessEnv; review?: typeof runReview; progress?: (event: { batchId: string; caseId: string; repeat: number; arm: string; event: "start" | "end"; status: string | null }) => void } = {}) {
+export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS.ProcessEnv; review?: typeof runReview; progress?: (event: { batchId: string; caseId: string; repeat: number; arm: string; event: "start" | "end"; status: string | null }) => void } = {}) {
   const env = deps.env ?? process.env
   const config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
   const catalog = await readCaseCatalog(), location = await locationFor(env)
-  const selection = input.selection
-  const families = catalog.families.filter((family) => family.suite === input.suite && (selection === undefined || (selection.kind === "family" ? family.familyId === selection.id : family.cases.some(({ caseId }) => caseId === selection.id))))
-  if (!families.length) throw new Error("evaluation selection matched no cases")
+  const families = selectFamilies(catalog, input)
   const batchId = randomUUID(), at = new Date().toISOString()
   await exportViews(input.out, {}, true)
   const journal = await openJournal({ location, scope: { kind: "eval", batchId }, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""], deadlineEpochMs: Date.now() + 24 * 60 * 60 * 1000 })
@@ -139,7 +193,10 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
     const truths = await Promise.all(catalog.families.filter((family) => family.suite === input.suite).map(readFamilyTruth))
     if (hashJson(truths) !== catalog.truthDigests[input.suite]) throw new Error("truth changed since the catalog was frozen")
     const arms = config.experiment === "standard" ? ["standard"] : config.experiment === "control-a-paired" ? ["paired-a", "paired-b"] : ["full-a", "full-b"]
-    const schedule = families.flatMap((family) => family.cases.filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id).flatMap((entry) => Array.from({ length: config.repeats }, (_, index) => (index % 2 ? [...arms].reverse() : arms).map((arm) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm, normal: entry.kind !== "defect", roots: truths.find((truth) => truth.familyId === family.familyId)!.cases.find(({ caseId }) => caseId === entry.caseId)!.roots, baseSha: entry.baseSha, headSha: entry.headSha }))))).flat()
+    const schedule = families.flatMap((family) => family.cases.filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id).flatMap((entry) => {
+      const roots = truths.find((truth) => truth.familyId === family.familyId)!.cases.find(({ caseId }) => caseId === entry.caseId)!.roots
+      return Array.from({ length: config.repeats }, (_, index) => (index % 2 ? [...arms].reverse() : arms).map((arm) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm, normal: roots.length === 0, roots, baseSha: entry.baseSha, headSha: entry.headSha }))).flat()
+    }))
     const connection = loadModelConfiguration(env)
     const batch = frozenBatchSchema.parse({ schemaVersion: 1, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
       provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), model: { providerId: connection.model.providerID, modelId: connection.model.modelID, endpoint: connection.model.baseURL.replace(/\/+$/u, "") }, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
@@ -167,7 +224,7 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
         const runtime = run.discovery?.runtime ?? run.failure?.runtime
         const truncated = ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "")
         const replay = Object.fromEntries(await Promise.all(["configuration.json", "timing.json", "coverage.json", "versions.json"].map(async (name) => [name, JSON.parse(await readFile(join(run.runDirectory, name), "utf8"))])))
-        body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null }), rechecks: [] }
+        body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: run.discovery?.duplicateCandidateIds ?? [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null, cleanup: runtime?.cleanup ?? null, submission: runtime?.submission ?? null, requests: runtime?.requests ?? null }), rechecks: [] }
         if (config.experiment === "control-a-paired") paired.set(pairKey, body)
         }
         if (slot.arm === "paired-a" && body.evidence !== null && typeof body.evidence === "object" && "sessions" in body.evidence) {
@@ -176,8 +233,8 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
           const discover = evidence.sessions.find(({ name }) => name === "discover")
           const coverage = z.object({ "coverage.json": z.object({ omittedPaths: z.array(z.string()) }), readBudget: z.object({ exhausted: z.boolean(), records: z.array(z.object({ pending: z.boolean() })) }).nullable() }).parse(body.evidence)
           const partial = coverage["coverage.json"].omittedPaths.length > 0 || coverage.readBudget?.exhausted || coverage.readBudget?.records.some(({ pending }) => pending) || selection.cappedIds.length > 0
-          body = { ...body, status: discover?.status === "complete" ? partial ? "partial" : "complete" : body.status, failureCode: discover?.status === "complete" ? null : body.failureCode, verifications: [], displayedIds: selection.displayed.map(({ id }) => id), duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds,
-            wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? usageSchema.parse(discover.usage) : body.usage }
+          body = { ...body, status: discover?.status === "complete" ? partial ? "partial" : "complete" : body.status, failureCode: discover?.status === "complete" ? null : body.failureCode, verifications: [], displayedIds: discover?.status === "complete" ? selection.displayed.map(({ id }) => id) : [], duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds,
+            wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? usageV1Schema.parse(discover.usage) : body.usage }
         }
       } catch (error) {
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: "failed", failureCode: "execution-failed", candidates: [], verifications: [], displayedIds: [], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([]), wallMs: Date.now() - started, sessionWorkMs: 0, stages: [], usage: { kind: "unknown", reason: "execution failed before settled evidence" }, physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" }, evidence: { failure: error instanceof Error ? error.message : "execution failed" }, rechecks: [] }

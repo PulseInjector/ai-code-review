@@ -24,6 +24,7 @@ export type DiscoveryVerificationResult = {
   issues: VerifiedIssue[]
   unknownCandidateIds: string[]
   unreportedCandidateIds: string[]
+  duplicateCandidateIds: string[]
   versions: { discoverPrompt: string; verifyPrompt: string }
   runtime: RuntimeResult
 }
@@ -230,7 +231,7 @@ export async function runDiscoveryAndVerification(options: {
       }, checkpoint)
     }
 
-    const { published: issues, unpublishedCandidateIds: unreportedCandidateIds } = deriveKeepPublication(candidates, verifications)
+    const { published: issues, unpublishedCandidateIds: unreportedCandidateIds, duplicateCandidateIds } = deriveKeepPublication(candidates, verifications)
     return {
       candidates,
       rechecks,
@@ -238,6 +239,7 @@ export async function runDiscoveryAndVerification(options: {
       issues,
       unknownCandidateIds: verifications.filter(({ decision }) => decision === "unknown").map(({ candidateId }) => candidateId),
       unreportedCandidateIds,
+      duplicateCandidateIds,
       versions: prompts.versions,
       runtime,
     }

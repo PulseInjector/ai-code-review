@@ -192,6 +192,7 @@ export function selectDisplayCandidates(candidates: readonly Candidate[]): Displ
 export function deriveKeepPublication(candidates: readonly Candidate[], verifications: readonly Verification[]): {
   published: PublishedIssue[]
   unpublishedCandidateIds: string[]
+  duplicateCandidateIds: string[]
 } {
   const byId = new Map(verifications.map((verification) => [verification.candidateId, verification]))
   const kept: PublishedIssue[] = []
@@ -205,6 +206,7 @@ export function deriveKeepPublication(candidates: readonly Candidate[], verifica
   return {
     published: kept.filter(({ candidate }) => displayed.has(candidate.id)),
     unpublishedCandidateIds: selection.cappedIds,
+    duplicateCandidateIds: selection.duplicateIds,
   }
 }
 

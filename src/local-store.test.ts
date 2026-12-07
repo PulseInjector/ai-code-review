@@ -174,3 +174,17 @@ test("eight subprocess writers preserve >8 KiB frames and SIGKILL leaves only an
   expect(snapshot.records).toHaveLength(40)
   expect(snapshot.issues.map(({ code }) => code)).toEqual(["incomplete-tail"])
 }, 30_000)
+
+test("unsafe permission errors name the path and octal mode with a private-directory override", async () => {
+  const { directory, location } = await setup()
+  await mkdir(location.root, { mode: 0o700 })
+  await chmod(location.root, 0o755)
+  await expect(resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: location.root }, forbiddenCheckouts: [] })).rejects.toThrow(`history root must have private 0700 permissions: ${location.root} has mode 0755; set REVIEW_HISTORY_DIRECTORY=<private-0700-path>`)
+  expect((await lstat(location.root)).mode & 0o777).toBe(0o755)
+  await chmod(location.root, 0o700)
+  const journals = join(location.root, "journals")
+  await mkdir(journals, { mode: 0o700 }); await chmod(journals, 0o755)
+  await expect(openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })).rejects.toThrow(`managed history directories must have private 0700 permissions: ${journals} has mode 0755; set REVIEW_HISTORY_DIRECTORY=<private-0700-path>`)
+  expect((await lstat(journals)).mode & 0o777).toBe(0o755)
+  expect(await readdir(directory)).toEqual(["store"])
+})

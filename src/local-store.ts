@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson } from "./canonical-json"
-import { candidateSchema, reviewResultSchema, verificationSchema } from "./contracts"
+import { candidateV1Schema, reviewResultV1Schema, verificationV1Schema } from "./history-wire-v1"
 import { digestSchema, instantSchema } from "./identity"
 import { redactFloor } from "./redact"
 
@@ -13,7 +13,7 @@ const uuid = z.uuidv4()
 const repositorySchema = z.strictObject({ path: z.string().min(1) })
 const runEvidenceSchema = z.strictObject({
   runId: uuid, at: instantSchema, repository: repositorySchema,
-  result: reviewResultSchema, resultDigest: digestSchema, candidates: z.array(candidateSchema), verifications: z.array(verificationSchema),
+  result: reviewResultV1Schema, resultDigest: digestSchema, candidates: z.array(candidateV1Schema), verifications: z.array(verificationV1Schema),
   configuration: z.json(), timing: z.json(), sessions: z.json(),
   terminalFailure: z.enum(["none", "budget-truncated", "run-failed"]),
 }).refine((value) => value.runId === value.result.runId, "run identity mismatch")
@@ -50,6 +50,10 @@ const missing = (error: unknown) => error !== null && typeof error === "object" 
 const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === "" || path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) }
 async function statIfPresent(path: string) { try { return await lstat(path) } catch (error) { if (missing(error)) return undefined; throw error } }
 
+function permissionError(message: string, path: string, mode: number): Error {
+  return new Error(`${message}: ${path} has mode 0${(mode & 0o7777).toString(8).padStart(3, "0")}; set REVIEW_HISTORY_DIRECTORY=<private-0700-path> to use a private directory`)
+}
+
 async function admit(root: string, forbidden: readonly string[]): Promise<void> {
   if (!isAbsolute(root)) throw new Error("history root must be absolute")
   if (forbidden.some((path) => inside(resolve(path), root))) throw new Error("history root is inside a forbidden checkout")
@@ -59,7 +63,7 @@ async function admit(root: string, forbidden: readonly string[]): Promise<void> 
     if (stat?.isSymbolicLink()) throw new Error("history path must not contain symlinks")
     if (stat && !stat.isDirectory()) throw new Error("history path must contain directories only")
     if (await statIfPresent(join(current, ".git"))) throw new Error("history root must be outside Git checkouts")
-    if (current === root && stat && (stat.mode & 0o077) !== 0) throw new Error("history root must have private 0700 permissions")
+    if (current === root && stat && (stat.mode & 0o077) !== 0) throw permissionError("history root must have private 0700 permissions", root, stat.mode)
     const parent = dirname(current)
     if (parent === current) break
     current = parent
@@ -82,7 +86,7 @@ async function privateDirectory(path: string): Promise<void> {
     await syncDirectory(parent)
   }
   const actual = await lstat(path)
-  if (!actual.isDirectory() || actual.isSymbolicLink() || (actual.mode & 0o077) !== 0) throw new Error("managed history directories must have private 0700 permissions")
+  if (!actual.isDirectory() || actual.isSymbolicLink() || (actual.mode & 0o077) !== 0) throw permissionError("managed history directories must have private 0700 permissions", path, actual.mode)
 }
 
 export async function resolveStoreLocation(input: { env: Readonly<Record<string, string | undefined>>; forbiddenCheckouts: readonly string[] }): Promise<StoreLocation> {

@@ -45,8 +45,12 @@ export async function readCaseCatalog() {
 }
 
 export async function readFamilyTruth(family: EvalFamily): Promise<FamilyTruth> {
-  const truth = truthSchema.parse(JSON.parse(await readFile(join(root, "evals/labels", family.suite, `${family.familyId}.json`), "utf8")))
-  if (truth.familyId !== family.familyId || truth.suite !== family.suite || truth.cases.some((entry) => !family.cases.some(({ caseId }) => caseId === entry.caseId)) || new Set(truth.cases.map(({ caseId }) => caseId)).size !== 3 || truth.cases.some((entry) => entry.expected === "defect" ? entry.roots.length !== 1 : entry.roots.length !== 0)) throw new Error("truth does not match the fixed family")
+  return parseFamilyTruth(family, JSON.parse(await readFile(join(root, "evals/labels", family.suite, `${family.familyId}.json`), "utf8")))
+}
+
+export function parseFamilyTruth(family: EvalFamily, value: unknown): FamilyTruth {
+  const truth = truthSchema.parse(value)
+  if (truth.familyId !== family.familyId || truth.suite !== family.suite || truth.cases.some((entry) => !family.cases.some(({ caseId }) => caseId === entry.caseId)) || new Set(truth.cases.map(({ caseId }) => caseId)).size !== 3 || truth.cases.some((entry) => entry.expected === "defect" && entry.roots.length === 0)) throw new Error("truth does not match the fixed family")
   return truth
 }
 

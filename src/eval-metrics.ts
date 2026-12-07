@@ -1,8 +1,7 @@
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
-import { candidateSchema, verificationSchema } from "./contracts"
+import { candidateV1Schema, verificationV1Schema, usageV1Schema } from "./history-wire-v1"
 import { digestSchema, instantSchema } from "./identity"
-import { usageSchema } from "./runtime/contracts"
 
 export const armSchema = z.enum(["standard", "paired-a", "paired-b", "full-a", "full-b"])
 export const evalConfigSchema = z.strictObject({
@@ -22,9 +21,9 @@ export const frozenBatchSchema = z.strictObject({
 export const observationBodySchema = z.strictObject({
   batchId: z.uuidv4(), observationId: digestSchema, at: instantSchema, physicalRunId: z.uuidv4(),
   status: z.enum(["complete", "partial", "budget-truncated", "failed", "skipped"]), failureCode: z.string().nullable(),
-  candidates: z.array(candidateSchema), verifications: z.array(verificationSchema), displayedIds: z.array(z.string()), duplicateIds: z.array(z.string()), cappedIds: z.array(z.string()), candidateCap: z.array(candidateSchema),
+  candidates: z.array(candidateV1Schema), verifications: z.array(verificationV1Schema), displayedIds: z.array(z.string()), duplicateIds: z.array(z.string()), cappedIds: z.array(z.string()), candidateCap: z.array(candidateV1Schema),
   candidateDigest: digestSchema, wallMs: z.number().nonnegative(), sessionWorkMs: z.number().nonnegative(), stages: z.array(z.strictObject({ stage: z.string(), ms: z.number().nonnegative() })),
-  usage: usageSchema, physicalUsage: usageSchema,
+  usage: usageV1Schema, physicalUsage: usageV1Schema,
   evidence: z.json(),
   rechecks: z.array(z.strictObject({ actual: z.enum(["persists", "addressed"]), predicted: z.enum(["persists", "addressed", "unknown-model", "unknown-not-run"]) })),
 })
@@ -38,10 +37,11 @@ export type FrozenBatch = z.infer<typeof frozenBatchSchema>
 export type Observation = z.infer<typeof observationSchema>
 export type Judgement = z.infer<typeof judgementSchema>
 export type Arm = z.infer<typeof armSchema>
-export type Ratio = { kind: "value"; numerator: number; denominator: number; value: number; pending: 0 } | { kind: "na"; numerator: number; denominator: number; pending: number; reason: "zero-denominator" | "pending-adjudication" | "conflicting-adjudication" }
+export type Ratio = { kind: "value"; numerator: number; denominator: number; value: number; pending: 0 } | { kind: "na"; numerator: number; denominator: number; pending: number; reason: "zero-denominator" | "pending-adjudication" | "conflicting-adjudication" | "incomplete-evaluation" | "undecidable-adjudication" }
 export type Distribution = { kind: "empty" } | { kind: "observed"; count: number; min: number; median: number; max: number; values: number[] }
 export type Cost = { kind: "known"; currency: "USD"; amount: number; priceDates: string[] } | { kind: "unavailable"; reason: "missing-price" | "unknown-usage" }
-export function ratio(numerator: number, denominator: number, pending = 0, conflict = false): Ratio {
+export function ratio(numerator: number, denominator: number, pending = 0, conflict = false, unavailable?: "incomplete-evaluation" | "undecidable-adjudication"): Ratio {
+  if (unavailable) return { kind: "na", numerator, denominator, pending, reason: unavailable }
   if (conflict || pending || denominator === 0) return { kind: "na", numerator, denominator, pending, reason: conflict ? "conflicting-adjudication" : pending ? "pending-adjudication" : "zero-denominator" }
   return { kind: "value", numerator, denominator, value: numerator / denominator, pending: 0 }
 }
@@ -79,7 +79,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
   const tips = resolveJudgements(judgements)
   const counts = { scheduled: schedule.length, complete: 0, partial: 0, budgetTruncated: 0, failed: 0, skipped: 0, unfinished: 0 }
   const losses = { executionFailed: 0, budgetTruncated: 0, discoveryMiss: 0, candidateCap: 0, verificationReject: 0, verificationUnknown: 0, displayDedup: 0, publishCap: 0, pending: 0 }
-  let tp = 0, fp = 0, fn = 0, knownFound = 0, knownTotal = 0, pending = 0, pendingRoots = 0, unresolvedClaims = 0, conflicts = false, novel = 0, undecidable = 0, repeated = 0, falseKills = 0, discoveredTrue = 0, normalTotal = 0, normalAlerts = 0, normalPending = 0
+  let tp = 0, fp = 0, fn = 0, knownFound = 0, knownTotal = 0, pending = 0, pendingRoots = 0, unresolvedClaims = 0, conflicts = false, novel = 0, undecidable = 0, repeated = 0, falseKills = 0, discoveredTrue = 0, normalTotal = 0, normalAlerts = 0, normalPending = 0, normalIncomplete = 0, normalUndecidable = 0, displayedUndecidable = 0, undecidableRoots = 0
   let persistsTotal = 0, persistsCorrect = 0, addressedTotal = 0, addressedCorrect = 0, unknownModel = 0, unknownNotRun = 0
   const walls: number[] = [], works: number[] = [], spread: number[] = [], stages = new Map<string, number[]>(), physical = new Map<string, Observation>()
   const highMisses: string[] = []
@@ -87,7 +87,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
     knownTotal += slot.roots.length
     if (slot.normal) normalTotal++
     const observation = byId.get(slot.observationId)
-    if (!observation) { counts.unfinished++; fn += slot.roots.length; losses.executionFailed += slot.roots.length; highMisses.push(...slot.roots.map(({ rootId }) => `${slot.caseId}:${slot.repeat}:${rootId}`)); continue }
+    if (!observation) { counts.unfinished++; if (slot.normal) { normalPending++; normalIncomplete++ }; fn += slot.roots.length; losses.executionFailed += slot.roots.length; highMisses.push(...slot.roots.map(({ rootId }) => `${slot.caseId}:${slot.repeat}:${rootId}`)); continue }
     if (observation.status === "budget-truncated") counts.budgetTruncated++
     else counts[observation.status]++
     walls.push(observation.wallMs); works.push(observation.sessionWorkMs)
@@ -101,13 +101,13 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       if (recheck.predicted === "unknown-not-run") unknownNotRun++
     }
     const displayedRoots = new Set<string>(), discoveredRoots = new Set<string>(), rejectedRoots = new Set<string>(), unknownRoots = new Set<string>()
-    let unresolved = 0, wrong = false
+    let unresolved = 0, undecided = 0, displayedUndecided = 0, wrong = false
     for (const candidate of observation.candidates) {
       const revisions = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
       if (revisions.length !== 1) { unresolved++; if (observation.displayedIds.includes(candidate.id)) pending++; if (revisions.length > 1) conflicts = true; continue }
       const judgement = revisions[0]!
       const displayed = observation.displayedIds.includes(candidate.id)
-      if (judgement.decision === "undecidable") { undecidable++; unresolved++; if (displayed) pending++; continue }
+      if (judgement.decision === "undecidable") { undecidable++; undecided++; if (displayed) { displayedUndecidable++; displayedUndecided++ }; continue }
       if (judgement.decision === "fp") { if (displayed) { fp++; wrong = true }; continue }
       const root = judgement.rootId!
       discoveredRoots.add(root)
@@ -133,13 +133,19 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       else {
         fn++; highMisses.push(`${slot.caseId}:${slot.repeat}:${root.rootId}`)
         if (unresolved) { pendingRoots++; losses.pending++ }
+        else if (undecided) { undecidableRoots++; losses.pending++ }
         else if (observation.status === "failed") losses.executionFailed++
         else if (observation.status === "budget-truncated") losses.budgetTruncated++
         else if (!discoveredRoots.has(root.rootId)) losses.discoveryMiss++
       }
     }
     losses.candidateCap += observation.candidateCap.length
-    if (slot.normal) { if (wrong) normalAlerts++; if (unresolved) normalPending++ }
+    if (slot.normal) {
+      if (wrong) normalAlerts++
+      if (unresolved || observation.status !== "complete") normalPending++
+      if (observation.status !== "complete") normalIncomplete++
+      if (displayedUndecided) normalUndecidable++
+    }
   }
   let input = 0, output = 0, unknownRuns = 0, amount = 0, missingPrice = false
   let logicalInput = 0, logicalOutput = 0, logicalUnknown = 0
@@ -160,9 +166,10 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
     if (!price) missingPrice = true
     else { amount += (usage.inputTokens * price.inputPerMillion + usage.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
   }
-  const cost: Cost = unknownRuns ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }
+  const cost: Cost = unknownRuns || logicalUnknown || counts.unfinished ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }
   const inputsDigest = hashJson({ batch, observations: [...observations].sort((a, b) => a.observationId.localeCompare(b.observationId)), judgements: [...judgements].sort((a, b) => a.judgementId.localeCompare(b.judgementId)), arm: arm ?? null })
-  return { version: "metrics-v1", inputsDigest, counts, precision: ratio(tp, tp + fp, pending, conflicts), recall: ratio(knownFound, knownTotal, pendingRoots, conflicts), normalFalseAlertRate: ratio(normalAlerts, normalTotal, normalPending, conflicts), truePositives: tp, falsePositives: fp, falseNegatives: fn, pendingKnownRoots: pendingRoots, novelConfirmedRoots: novel, undecidableClaims: undecidable, repeatedFeedback: repeated, falseKills: ratio(falseKills, discoveredTrue, unresolvedClaims, conflicts), pendingAdjudications: unresolvedClaims, losses, highMisses,
+  const version: "metrics-v2" = "metrics-v2"
+  return { version, inputsDigest, counts, precision: ratio(tp, tp + fp, pending, conflicts, displayedUndecidable ? "undecidable-adjudication" : undefined), recall: ratio(knownFound, knownTotal, pendingRoots, conflicts, undecidableRoots ? "undecidable-adjudication" : undefined), normalFalseAlertRate: ratio(normalAlerts, normalTotal, normalPending, conflicts, normalIncomplete ? "incomplete-evaluation" : normalUndecidable ? "undecidable-adjudication" : undefined), truePositives: tp, falsePositives: fp, falseNegatives: fn, pendingKnownRoots: pendingRoots, novelConfirmedRoots: novel, undecidableClaims: undecidable, displayedUndecidable, repeatedFeedback: repeated, falseKills: ratio(falseKills, discoveredTrue, unresolvedClaims, conflicts, undecidable ? "undecidable-adjudication" : undefined), pendingAdjudications: unresolvedClaims, losses, highMisses,
     recheck: { persists: ratio(persistsCorrect, persistsTotal), addressed: ratio(addressedCorrect, addressedTotal), unknownShare: ratio(unknownModel + unknownNotRun, persistsTotal + addressedTotal), unknownModel, unknownNotRun },
     duration: { wallMs: distribution(walls), sessionWorkMs: distribution(works), stages: [...stages].map(([stage, values]) => ({ stage, distribution: distribution(values) })) }, tokens: { settledInput: input, settledOutput: output, unknownRuns, logicalInput, logicalOutput, logicalUnknown, accounting: arm === undefined ? "physical-runs" : "logical-arm", byModel, spread: distribution(spread) }, cost }
 }
@@ -170,20 +177,28 @@ export type MetricReport = ReturnType<typeof computeMetrics>
 export function compareMetrics(baseline: { batch: FrozenBatch; metrics: MetricReport }, candidate: { batch: FrozenBatch; metrics: MetricReport }) {
   const a = baseline.metrics, b = candidate.metrics
   const decision = (kind: "promote" | "keep-baseline" | "inconclusive" | "not-comparable", reasons: string[]) => ({ decision: kind, baselineBatchId: baseline.batch.batchId, candidateBatchId: candidate.batch.batchId, changedCases: [...new Set([...a.highMisses, ...b.highMisses].filter((key) => a.highMisses.includes(key) !== b.highMisses.includes(key)))], reasons })
-  const shape = (batch: FrozenBatch) => batch.schedule.map(({ caseId, repeat, arm }) => ({ caseId, repeat, arm })).sort((x, y) => hashJson(x).localeCompare(hashJson(y)))
-  if (baseline.batch.suite !== candidate.batch.suite || baseline.batch.truthDigest !== candidate.batch.truthDigest || hashJson(shape(baseline.batch)) !== hashJson(shape(candidate.batch)) || hashJson(baseline.batch.config.rules) !== hashJson(candidate.batch.config.rules)) return decision("not-comparable", ["Suites, frozen truth, schedules, and preregistered rules must match."])
-  if ([a.precision, b.precision, a.recall, b.recall].some((value) => value.kind === "na") || a.pendingAdjudications || b.pendingAdjudications) return decision("inconclusive", ["Quality ratios have pending, conflicting, or empty denominators."])
+  const shape = (batch: FrozenBatch) => batch.schedule.map(({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots }) => ({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots })).sort((x, y) => hashJson(x).localeCompare(hashJson(y)))
+  // Rules belong to the frozen experiment; comparisons never select a later rule set.
+  if (baseline.batch.suite !== candidate.batch.suite || baseline.batch.truthDigest !== candidate.batch.truthDigest || hashJson(shape(baseline.batch)) !== hashJson(shape(candidate.batch)) || hashJson(baseline.batch.config.rules) !== hashJson(candidate.batch.config.rules)) return decision("not-comparable", ["Suites, frozen truth, full evaluation inputs, and preregistered rules must match."])
+  if ([a, b].some((value) => value.counts.unfinished > 0 || value.tokens.logicalUnknown > 0 || value.tokens.unknownRuns > 0)) return decision("inconclusive", ["Execution or logical/physical usage is incomplete; settled tokens are only a subtotal."])
+  if ([a, b].some((value) => value.normalFalseAlertRate.kind === "na" && value.normalFalseAlertRate.reason !== "zero-denominator")) return decision("inconclusive", ["Normal-case evaluation is incomplete, pending, conflicting, or undecidable."])
+  if ([a.precision, b.precision, a.recall, b.recall].some((value) => value.kind === "na") || a.pendingAdjudications || b.pendingAdjudications) return decision("inconclusive", ["Quality ratios have pending, conflicting, undecidable adjudications, or empty denominators."])
   if (b.highMisses.some((key) => !a.highMisses.includes(key))) return decision("keep-baseline", ["The candidate introduces a high-impact functional miss."])
   if (a.precision.kind !== "value" || b.precision.kind !== "value" || a.recall.kind !== "value" || b.recall.kind !== "value") return decision("inconclusive", ["Quality is unavailable."])
+  if (a.duration.wallMs.kind === "empty" || b.duration.wallMs.kind === "empty") return decision("inconclusive", ["Latency is unavailable."])
   const rules = candidate.batch.config.rules
-  const qualityGain = b.recall.value > a.recall.value || b.precision.value - a.precision.value > rules.minPrecisionGain
+  const normalA = a.normalFalseAlertRate.kind === "value" ? a.normalFalseAlertRate.value : 0
+  const normalB = b.normalFalseAlertRate.kind === "value" ? b.normalFalseAlertRate.value : 0
   const total = (value: MetricReport) => value.tokens.settledInput + value.tokens.settledOutput
-  if (b.tokens.unknownRuns || a.tokens.unknownRuns || a.duration.wallMs.kind === "empty" || b.duration.wallMs.kind === "empty") return decision("inconclusive", ["Usage or latency is unavailable."])
-  if (b.recall.value < a.recall.value || !qualityGain || b.duration.wallMs.median > a.duration.wallMs.median * rules.maxWallRatio || total(b) > total(a) * rules.maxTokenRatio) return decision("keep-baseline", ["The candidate does not satisfy the frozen quality, latency, and token rules."])
-  return decision("promote", ["The candidate improves quality without new high-impact misses and meets the frozen resource rules."])
+  const aWall = a.duration.wallMs.median, bWall = b.duration.wallMs.median, aTokens = total(a), bTokens = total(b)
+  if (b.recall.value < a.recall.value || b.precision.value < a.precision.value || normalB > normalA || bWall > aWall * rules.maxWallRatio || bTokens > aTokens * rules.maxTokenRatio) return decision("keep-baseline", ["The candidate regresses quality or exceeds the frozen latency/token limits."])
+  const qualityGain = b.recall.value > a.recall.value || b.precision.value - a.precision.value > rules.minPrecisionGain || rules.minPrecisionGain === 0 && (b.precision.value > a.precision.value || normalB < normalA)
+  const efficiencyGain = rules.minPrecisionGain === 0 && b.recall.value === a.recall.value && b.precision.value === a.precision.value && (bWall < aWall || bTokens < aTokens)
+  if (!qualityGain && !efficiencyGain) return decision("keep-baseline", ["The candidate has no qualifying quality or efficiency improvement."])
+  return decision("promote", [qualityGain ? "The candidate improves quality without regression and meets the frozen resource limits." : "The candidate preserves quality with strictly lower latency or tokens within the frozen resource limits."])
 }
 
 export function renderMetricSummary(metrics: MetricReport): string {
   const show = (value: Ratio) => `${value.kind === "value" ? value.value.toFixed(4) : `N/A (${value.reason})`} [${value.numerator}/${value.denominator}; pending ${value.pending}]`
-  return `# Evaluation report\n\nInputs digest: \`${metrics.inputsDigest}\`.\n\nScheduled: ${metrics.counts.scheduled}. Complete: ${metrics.counts.complete}. Partial: ${metrics.counts.partial}. Budget truncated: ${metrics.counts.budgetTruncated}. Failed: ${metrics.counts.failed}. Unfinished: ${metrics.counts.unfinished}.\n\nPrecision: ${show(metrics.precision)}.\n\nKnown-defect recall: ${show(metrics.recall)}.\n\nNormal false-alert rate: ${show(metrics.normalFalseAlertRate)}.\n\nVerification false kills: ${show(metrics.falseKills)}.\n\nLosses: ${JSON.stringify(metrics.losses)}.\n\nPhysical tokens: ${metrics.tokens.settledInput} input, ${metrics.tokens.settledOutput} output; ${metrics.tokens.unknownRuns} unknown runs.\n\nCost: ${metrics.cost.kind === "known" ? `${metrics.cost.amount} USD` : `unavailable (${metrics.cost.reason})`}.\n`
+  return `# Evaluation report\n\nInputs digest: \`${metrics.inputsDigest}\`.\n\nScheduled: ${metrics.counts.scheduled}. Complete: ${metrics.counts.complete}. Partial: ${metrics.counts.partial}. Budget truncated: ${metrics.counts.budgetTruncated}. Failed: ${metrics.counts.failed}. Unfinished: ${metrics.counts.unfinished}.\n\nPrecision: ${show(metrics.precision)}.\n\nKnown-defect recall: ${show(metrics.recall)}.\n\nNormal false-alert rate: ${show(metrics.normalFalseAlertRate)}.\n\nPending adjudications: ${metrics.pendingAdjudications}. Undecidable claims: ${metrics.undecidableClaims} (${metrics.displayedUndecidable} displayed).\n\nVerification false kills: ${show(metrics.falseKills)}.\n\nLosses: ${JSON.stringify(metrics.losses)}.\n\nSettled physical token subtotal: ${metrics.tokens.settledInput} input, ${metrics.tokens.settledOutput} output; ${metrics.tokens.unknownRuns} unknown runs.\n\nCost: ${metrics.cost.kind === "known" ? `${metrics.cost.amount} USD` : `unavailable (${metrics.cost.reason})`}.\n`
 }

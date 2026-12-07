@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test"
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createJavaReviewRepository } from "./fixtures/java-review"
+import { runReview } from "./review"
+import { readHistory, resolveStoreLocation } from "./local-store"
+import { RUNTIME_TIMEOUT_MS } from "./runtime/worker-process"
+import { emptyReadBudget } from "./runtime/contracts"
 import { fileURLToPath } from "node:url"
-import { isHelpOnlyCommand, parseCommand, parseReviewInput, reviewPrSummaryLine } from "./cli"
+import { dispatchCommand, isHelpOnlyCommand, parseCommand, parseReviewInput, reviewPrSummaryLine } from "./cli"
 
 const localArgs = ["--repo", "/tmp/java review", "--base", "main", "--head", "defect", "--out", "/tmp/review-1"]
 
@@ -99,3 +107,50 @@ test.each(["017", "00017", "+17", "17.0", " 17", "17 "])("noncanonical PR text %
   expect(() => parseCommand(["review", "--repository", "o/r", "--pr", pr, "--out", "/tmp/out"])).toThrow()
   expect(() => parseCommand(["publish", "--repository", "o/r", "--pr", pr, "--package", "/tmp/pkg", "--review-job-result", "success"])).toThrow()
 })
+
+test("eval help advertises preflight and pending and the public CLI rejects malformed utility options", async () => {
+  const help = await invoke("eval", "--help")
+  expect(help.exitCode).toBe(0)
+  expect(help.stdout).toContain("eval -- preflight --suite dev|acceptance")
+  expect(help.stdout).toContain("eval -- pending --batch <uuid>")
+  for (const args of [["eval", "pending"], ["eval", "pending", "--batch", "bad"], ["eval", "preflight", "--suite", "dev"]]) {
+    const result = await invoke(...args)
+    expect(result.exitCode).toBe(1)
+    expect(result.stdout).toBe("")
+  }
+})
+
+for (const terminal of ["timed-out-review", "early-failure"] as const) {
+  test(`${terminal}: local history commits terminal evidence and seals after the full review budget`, async () => {
+    const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-history-deadline-"))
+    const now = Date.now
+    try {
+      const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
+      const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "deadline-private-key" }
+      const stdout: string[] = [], stderr: string[] = []
+      const exit = await dispatchCommand(["--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha, "--out", join(scratch, "run")], {
+        env, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+        localReview: async (input, options) => {
+          if (terminal === "early-failure") { Date.now = () => now() + RUNTIME_TIMEOUT_MS; throw new Error("preparation used the full budget") }
+          const run = await runReview(input, { ...options, runWorker: async (worker) => ({ status: "timeout", code: "discovery-timeout", error: "scripted review deadline", sessions: [], usage: { kind: "unknown", reason: "deadline" }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 0, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }) })
+          Date.now = () => now() + RUNTIME_TIMEOUT_MS
+          return run
+        },
+      })
+      Date.now = now
+      expect(exit).toBe(1)
+      const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+      const history = await readHistory({ location, query: { kind: "runs" } })
+      expect(history.issues).toEqual([])
+      expect(history.records.some(({ kind }) => kind === (terminal === "early-failure" ? "run-failed-before-snapshot" : "run-finished"))).toBe(true)
+      const directory = join(location.root, "journals", "review")
+      const frames = (await readFile(join(directory, (await readdir(directory))[0]!), "utf8")).trim().split("\n").map((line) => JSON.parse(line))
+      expect(frames.at(-1).event.kind).toBe("shard-sealed")
+      if (terminal === "timed-out-review") {
+        expect(stderr).toEqual([])
+        expect(JSON.parse(stdout[0]!).history.kind).toBe("committed")
+        expect(frames[1].event.evidence.terminalFailure).toBe("budget-truncated")
+      }
+    } finally { Date.now = now; await rm(scratch, { recursive: true, force: true }) }
+  })
+}

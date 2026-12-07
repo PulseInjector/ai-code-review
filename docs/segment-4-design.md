@@ -574,7 +574,7 @@ export async function pruneReviewHistory(input: {
 export type Ratio =
   | { kind: "value"; numerator: number; denominator: number; value: number; pending: 0 }
   | { kind: "na"; numerator: number; denominator: number; pending: number;
-      reason: "zero-denominator" | "pending-adjudication" | "conflicting-adjudication" }
+      reason: "zero-denominator" | "pending-adjudication" | "conflicting-adjudication" | "incomplete-evaluation" | "undecidable-adjudication" }
 
 export type Distribution =
   | { kind: "empty" }
@@ -585,7 +585,7 @@ export type Cost =
   | { kind: "unavailable"; reason: "missing-price" | "unknown-usage" }
 
 export type MetricReport = {
-  version: "metrics-v1"
+  version: "metrics-v2"
   inputsDigest: ContentDigest
   counts: { scheduled: number; complete: number; partial: number; budgetTruncated: number; failed: number; skipped: number; unfinished: number }
   precision: Ratio
@@ -618,6 +618,58 @@ export type MetricReport = {
 - `HumanJudgement` binds to `(batchId, observationId, observationDigest)` and declares explicit `predecessors: JudgementId[]`. Concurrent unmerged tips produce `reason: "conflicting-adjudication"` (`Ratio.kind === "na"`) until an explicit merge judgement names every conflicting tip — never silent timestamp last-writer-wins.
 - A novel confirmed defect (`knownInFrozenTruth: false`) counts in precision once adjudicated, but never retroactively mutates the batch's frozen recall denominator; updating truth labels creates a new truth digest and new batch.
 - Paired Control A records one physical discovery cost and separate logical arm costs (`discovery + armWork`); it never sums two logical costs into the physical bill.
+
+### 4.6.1 Pre-C5 hardening (metrics v2 and historical wire v1)
+
+The inherited C4 journals and input digests remain immutable. New reports use
+`metrics-v2`; the wire format remains v1. `history-wire-v1.ts` owns explicit
+historical candidate, verification, usage, scope, and review-result decoders.
+These schemas have no defaults or value transforms, and do not depend on live
+production schemas. Missing optional historical fields stay absent before
+frame, observation, and metric input hashes are checked.
+
+Metrics retain every frozen slot. An unfinished or non-complete normal slot
+cannot confirm a zero-alert pass. Unadjudicated and conflicting claims count
+as pending; an explicit undecidable tip is counted separately and makes affected
+quality ratios unavailable. Non-displayed undecidable claims do not make a
+normal change pending. Incomplete execution or unknown logical/physical usage
+blocks promotion, and incomplete usage cannot produce a settled total cost.
+Comparison identity includes case, family, repeat, arm, normal classification,
+base/head commits, and roots. Both batches must carry identical preregistered
+rules. Promotion requires no new high-impact miss and no recall, precision, or
+normal-alert regression, plus the frozen latency/token limits. Strict quality
+gain qualifies; with a zero precision threshold, tied quality can also qualify
+through strictly lower latency or tokens. An empty normal suite is neutral.
+
+The evaluation controller validates the whole judgement DAG, then appends new
+nodes in predecessor order. Each persisted prefix is readable after a crash;
+replaying the same input appends only missing nodes. Tests inject failure after
+every proper prefix of reversed chains and diamond merges.
+
+`eval preflight --suite dev|acceptance --config <path> --out <new-directory>`
+(with optional family/case selection) validates store admission, a new output
+path with an existing parent outside checkouts, config/catalog selection,
+credential configuration, and dated price coverage. Missing price coverage is
+reported explicitly as tokens-only. It never opens labels, creates directories,
+records acceptance observation, or calls a model. `eval pending --batch <uuid>`
+returns each unadjudicated/conflicting claim with exact observation digest,
+current tip IDs, candidate, slot identity, and display state. Both commands are
+read-only and fail with exit 1 on invalid input.
+
+Local review history reserves 30 seconds beyond the 600-second review budget
+for terminal evidence and sealing. No model budget changes.
+Permission admission remains fail-closed and reports the offending path, octal
+mode, and private-directory override. Normal classification derives from truth
+roots rather than snapshot kind; fixed/normal snapshots may carry explicitly
+known roots without changing existing truth bytes or digests. Both Control A
+arms retain duplicate/cap dispositions, and B-arm evidence includes scrubbed
+cleanup, submission, and request diagnostics within the journal frame cap.
+
+Deterministic evidence lives in the metrics, evaluation, CLI, history, contract,
+and Java-fixture tests, followed by `bun run typecheck` and `bun run verify`.
+Separate read-only reports against the archived C4 store must preserve both
+recorded input digests and zero pending adjudications. No live model evidence
+is required for this hardening checkpoint.
 
 ### 4.7 PR triggers, `/ai-review` authorization, and `CommentState` v3 churn guardrail (`src/pr-contracts.ts`, `src/feedback.ts`, `src/state.ts`, `src/churn-guard.ts`)
 

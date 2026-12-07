@@ -2,9 +2,10 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { hashJson } from "../canonical-json"
 import { prepareContext } from "../context"
 import { buildDiscoveryPrompts } from "../discovery"
-import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, runJavaEvalOracle } from "./java-eval"
+import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, parseFamilyTruth, runJavaEvalOracle } from "./java-eval"
 
 const catalog = await readCaseCatalog()
 let scratch: string
@@ -83,3 +84,16 @@ test("the live-discovered proration overflow remains a proven novel root outside
     if (kind === "fix") expect(new TextDecoder().decode(proof.stderr)).toContain("integer product overflow: expected 100000000 but got -38547332")
   }
 }, 15_000)
+
+test("truth roots are independent of snapshot kind and existing development truth digests stay frozen", async () => {
+  const families = catalog.families.filter(({ suite }) => suite === "dev")
+  const truths = await Promise.all(families.map(readFamilyTruth))
+  expect(hashJson(truths)).toBe(catalog.truthDigests.dev)
+  for (const truth of truths) for (const entry of truth.cases) expect(entry.roots.length === 0).toBe(!entry.caseId.endsWith(":defect"))
+  const family = families[0]!, truth = structuredClone(truths[0]!)
+  const defect = truth.cases.find(({ expected }) => expected === "defect")!
+  for (const entry of truth.cases) entry.roots = [defect.roots[0]!, { ...defect.roots[0]!, rootId: "additional-known-root" }]
+  expect(parseFamilyTruth(family, truth).cases.every(({ roots }) => roots.length === 2)).toBe(true)
+  defect.roots = []
+  expect(() => parseFamilyTruth(family, truth)).toThrow("truth does not match the fixed family")
+})

@@ -24,7 +24,7 @@ test("hand-calculated failure, budget and unfinished denominators remain four kn
   const metrics = computeMetrics(batch, [complete, budget, failed, normal], [judge(complete), judge(normal, { decision: "fp", rootId: null, knownInFrozenTruth: false })])
   expect(metrics.recall).toEqual(ratio(1, 4)); expect(metrics.precision).toEqual(ratio(1, 2)); expect(metrics.normalFalseAlertRate).toEqual(ratio(1, 1))
   expect(metrics.falseNegatives).toBe(3); expect(metrics.counts.unfinished).toBe(1); expect(metrics.losses.executionFailed).toBe(2); expect(metrics.losses.budgetTruncated).toBe(1)
-  expect(metrics.cost).toEqual({ kind: "unavailable", reason: "missing-price" })
+  expect(metrics.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
 })
 test("pending claims, conflicting DAG tips, and explicit merges never pick a timestamp winner", () => {
   const { batch, observation, judge } = vector(); const item = observation(0)
@@ -53,17 +53,129 @@ test("dated sourced prices compute cost and novel roots never change frozen reca
   const { batch, observation, judge } = vector()
   batch.prices.entries = [{ providerId: "local", modelId: "model", effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: 2, outputPerMillion: 4, basis: "test price" }, { providerId: "local", modelId: "model", effectiveDate: "2027-01-01", currency: "USD", inputPerMillion: 99, outputPerMillion: 99, basis: "future price" }]
   const item = observation(0)
+  batch.schedule = [batch.schedule[0]!]
   const metrics = computeMetrics(batch, [item], [judge(item, { rootId: "novel", knownInFrozenTruth: false })])
-  expect(metrics.novelConfirmedRoots).toBe(1); expect(metrics.recall).toEqual(ratio(0, 4))
+  expect(metrics.novelConfirmedRoots).toBe(1); expect(metrics.recall).toEqual(ratio(0, 1))
   expect(metrics.cost).toEqual({ kind: "known", currency: "USD", amount: 0.00004, priceDates: ["2026-01-01"] })
 })
 
 test("new high-impact misses retain the baseline and incompatible truth cannot compare", () => {
   const { batch, observation, judge } = vector()
+  batch.schedule = batch.schedule.slice(0, 4)
   const items = [0, 1, 2, 3].map((index) => observation(index))
   const a = computeMetrics(batch, items, items.map((item) => judge(item)))
-  const changed = items.slice(1)
-  const b = computeMetrics(batch, changed, changed.map((item) => judge(item)))
+  const changed = [observation(0, { candidates: [], displayedIds: [], candidateDigest: hashJson([]) }), ...items.slice(1)]
+  const b = computeMetrics(batch, changed, changed.slice(1).map((item) => judge(item)))
   expect(compareMetrics({ batch, metrics: a }, { batch, metrics: b }).decision).toBe("keep-baseline")
   expect(compareMetrics({ batch, metrics: a }, { batch: { ...batch, truthDigest: hashJson("other truth") }, metrics: b }).decision).toBe("not-comparable")
+})
+
+function comparedVector(decisions: ("tp" | "fp" | "none")[] = ["tp", "tp", "tp", "tp", "none"], wallMs = 100, tokens = 10) {
+  const { batch, observation, judge } = vector()
+  const observations = decisions.map((decision, index) => observation(index, { wallMs, usage: { kind: "known", inputTokens: tokens, outputTokens: 0 }, physicalUsage: { kind: "known", inputTokens: tokens, outputTokens: 0 }, ...(decision === "none" ? { candidates: [], displayedIds: [], candidateDigest: hashJson([]) } : {}) }))
+  const judgements = observations.flatMap((item, index) => decisions[index] === "none" ? [] : [judge(item, decisions[index] === "fp" ? { decision: "fp", rootId: null, knownInFrozenTruth: false } : {})])
+  return { batch, observations, judgements, metrics: computeMetrics(batch, observations, judgements) }
+}
+const compare = (a: ReturnType<typeof comparedVector>, b = a) => compareMetrics(a, b).decision
+
+test.each(["unfinished", "failed", "budget-truncated", "skipped", "partial"] as const)("%s normal execution cannot confirm a zero-alert pass or promote", (status) => {
+  const a = comparedVector(), b = comparedVector(undefined, 50, 5)
+  b.observations = status === "unfinished" ? b.observations.slice(0, 4) : b.observations.map((observation, index) => index === 4 ? { ...observation, status } : observation)
+  b.metrics = computeMetrics(b.batch, b.observations, b.judgements)
+  expect(b.metrics.normalFalseAlertRate).toMatchObject({ kind: "na", numerator: 0, denominator: 1, pending: 1, reason: "incomplete-evaluation" })
+  expect(compare(a, b)).toBe("inconclusive")
+  expect(compare(b, a)).toBe("inconclusive")
+})
+
+test("unfinished execution and unknown logical or physical tokens block comparison and settled bills", () => {
+  for (const kind of ["unfinished", "logical", "physical"] as const) {
+    const a = comparedVector(), b = comparedVector(undefined, 50, 5)
+    if (kind === "unfinished") b.observations.shift()
+    else b.observations[0] = { ...b.observations[0]!, [kind === "logical" ? "usage" : "physicalUsage"]: { kind: "unknown", reason: "unsettled" } }
+    b.batch.prices.entries = [{ providerId: "local", modelId: "model", effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: 1, outputPerMillion: 1, basis: "test" }]
+    b.metrics = computeMetrics(b.batch, b.observations, b.judgements)
+    expect(b.metrics.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
+    expect(compare(a, b)).toBe("inconclusive")
+    expect(compare(b, a)).toBe("inconclusive")
+  }
+})
+
+test.each(["caseId", "familyId", "repeat", "arm", "normal", "baseSha", "headSha", "roots"] as const)("full slot identity rejects changed %s", (field) => {
+  const a = comparedVector(), b = comparedVector(undefined, 50, 5), slot = b.batch.schedule[0]!
+  const changes = { caseId: "different", familyId: "different", repeat: 99, arm: "full-b", normal: true, baseSha: "c".repeat(40), headSha: "d".repeat(40), roots: [] }
+  b.batch = frozenBatchSchema.parse({ ...b.batch, schedule: [{ ...slot, [field]: changes[field] }, ...b.batch.schedule.slice(1)] })
+  expect(compare(a, b)).toBe("not-comparable")
+})
+
+test("preregistered rules must match and every repository configuration remains valid", async () => {
+  const a = comparedVector(), b = comparedVector(undefined, 50, 5)
+  b.batch.config.rules.maxTokenRatio = 2
+  expect(compare(a, b)).toBe("not-comparable")
+  for (const name of ["baseline", "control-a-paired", "control-a-full-flow"]) expect(evalConfigSchema.safeParse(await Bun.file(`evals/configs/${name}.json`).json()).success).toBe(true)
+})
+
+test("recall gain never overrides a precision drop or a normal false-alert regression", () => {
+  const a = comparedVector(["tp", "tp", "none", "none", "none"])
+  expect(compare(a, comparedVector(["tp", "tp", "tp", "fp", "none"]))).toBe("keep-baseline")
+  const normalA = comparedVector(["tp", "fp", "none", "none", "none"])
+  expect(compare(normalA, comparedVector(["tp", "tp", "tp", "none", "fp"]))).toBe("keep-baseline")
+})
+
+test("quality improvements and same-quality efficiency gains both promote within resource limits", () => {
+  const baseline = comparedVector(["tp", "tp", "none", "none", "none"])
+  expect(compare(baseline, comparedVector(["tp", "tp", "tp", "none", "none"]))).toBe("promote")
+  expect(compare(comparedVector(["tp", "tp", "fp", "none", "none"]), baseline)).toBe("promote")
+  expect(compare(comparedVector(), comparedVector(undefined, 99))).toBe("promote")
+  expect(compare(comparedVector(), comparedVector(undefined, 100, 9))).toBe("promote")
+  expect(compare(comparedVector())).toBe("keep-baseline")
+  expect(comparedVector().metrics.version).toBe("metrics-v2")
+})
+
+test("normal alert improvement can promote with tied precision and recall", () => {
+  const a = comparedVector(["tp", "tp", "fp", "none", "none"]), b = comparedVector(["tp", "tp", "none", "none", "fp"])
+  // Move the same false alert from the normal slot to a defect slot.
+  expect(compare(b, a)).toBe("promote")
+  expect(compare(a, b)).toBe("keep-baseline")
+})
+
+test("positive precision thresholds stay strict and prohibit efficiency-only promotion", () => {
+  const a = comparedVector(["tp", "tp", "fp", "fp", "none"]), b = comparedVector(["tp", "tp", "fp", "none", "none"])
+  const gain = b.metrics.precision.kind === "value" && a.metrics.precision.kind === "value" ? b.metrics.precision.value - a.metrics.precision.value : 0
+  for (const value of [a, b]) value.batch.config.rules.minPrecisionGain = gain
+  expect(compare(a, b)).toBe("keep-baseline")
+  for (const value of [a, b]) value.batch.config.rules.minPrecisionGain = gain / 2
+  expect(compare(a, b)).toBe("promote")
+  b.metrics = { ...a.metrics, tokens: { ...a.metrics.tokens, settledInput: 0 } }
+  expect(compare(a, b)).toBe("keep-baseline")
+})
+
+test("latency and token limits constrain both promotion paths and zero normal denominators are neutral", () => {
+  for (const [wall, tokens] of [[101, 5], [50, 11]]) expect(compare(comparedVector(), comparedVector(undefined, wall, tokens))).toBe("keep-baseline")
+  const a = comparedVector(), b = comparedVector(undefined, 90, 9)
+  for (const value of [a, b]) {
+    value.batch.schedule.pop(); value.observations.pop()
+    value.metrics = computeMetrics(value.batch, value.observations, value.judgements)
+    expect(value.metrics.normalFalseAlertRate).toEqual(ratio(0, 0))
+  }
+  expect(compare(a, b)).toBe("promote")
+})
+
+test("explicit undecidable tips are separate from pending and never masquerade as missing judgements", () => {
+  const { batch, observation, judge } = vector()
+  const item = observation(4), undecidable = judge(item, { decision: "undecidable", rootId: null, knownInFrozenTruth: false })
+  batch.schedule = [batch.schedule[4]!]
+  const displayed = computeMetrics(batch, [item], [undecidable])
+  expect(displayed.pendingAdjudications).toBe(0)
+  expect(displayed.undecidableClaims).toBe(1)
+  expect(displayed.displayedUndecidable).toBe(1)
+  expect(displayed.precision).toMatchObject({ kind: "na", reason: "undecidable-adjudication", pending: 0 })
+  expect(displayed.normalFalseAlertRate).toMatchObject({ kind: "na", reason: "undecidable-adjudication", pending: 0 })
+  const hidden = { ...item, displayedIds: [] }
+  const metrics = computeMetrics(batch, [hidden], [undecidable])
+  expect(metrics.pendingAdjudications).toBe(0)
+  expect(metrics.normalFalseAlertRate).toEqual(ratio(0, 1))
+  expect(metrics.undecidableClaims).toBe(1)
+  expect(computeMetrics(batch, [item], []).pendingAdjudications).toBe(1)
+  const conflict = [undecidable, judge(item, { decision: "fp", rootId: null, knownInFrozenTruth: false })]
+  expect(computeMetrics(batch, [item], conflict).pendingAdjudications).toBe(1)
 })
