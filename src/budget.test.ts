@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -123,7 +124,7 @@ describe("the boundary matrix drives orchestration", () => {
     }
   }
 
-  const configuration = { apiKey: "boundary-key", model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" } }
+  const configuration = { apiKey: "boundary-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }) }
 
   test("a run past the preparation cap stops during preparation without a model session", async () => {
     const clock = manualClock()

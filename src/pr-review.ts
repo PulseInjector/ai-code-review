@@ -1,4 +1,6 @@
-import { applyFeedback, applyRecheck, buildStateProposal, coreOf, initializeState, matchVerifiedFindings, normalizeCredentialFreeEndpoint } from "./state"
+import { modelRoutingSchema, type ModelRouting } from "./model-routing"
+import { redactFloor } from "./redact"
+import { applyFeedback, applyRecheck, buildStateProposal, coreOf, initializeState, matchVerifiedFindings } from "./state"
 import { createHash } from "node:crypto"
 import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
@@ -87,7 +89,7 @@ export type PrReviewDependencies = {
   progress: ProgressSink
   // The non-secret model identity resolves once at initialization. The credential getter is
   // separate and lazy, so a draft, closed, fork, or all-omitted run never requires a model key.
-  modelIdentity: () => { providerId: string; modelId: string; endpoint: string }
+  modelIdentity: () => ModelRouting
   model: () => ReturnType<typeof loadModelConfiguration>
   budget: ExecutionBudget
   callerDirectory?: string
@@ -329,7 +331,11 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   // The model record captures configured identity, resolved once at initialization from the
   // non-secret model settings. An Actions execution always carries it, so resolution failure
   // fails the run; the credential itself loads only after export proves included changes exist.
-  let modelRecord: { providerId: string; modelId: string; endpoint: string } | null = null
+  const secrets: string[] = [process.env.GITHUB_TOKEN ?? ""]
+  const proseFields = new Set(["trigger", "consequence", "rootCause", "reason", "message", "note"])
+  const scrubOutcome = (outcome: PrOutcome) => prOutcomeSchema.parse(JSON.parse(JSON.stringify(outcome, (key, value) =>
+    typeof value === "string" && proseFields.has(key) ? redactFloor(value, secrets) : value)))
+  let modelRecord: ModelRouting | null = null
   let fingerprintInput: ReviewFingerprintInput | null = null
   let captured: PullRequestCapture | null = null
   let configSource: FixedRepository["configSource"] | null = null
@@ -345,7 +351,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       backup: backup.receipt,
       backupBody: backup.body,
       configSource,
-      model: modelRecord,
+      routing: modelRecord,
       artifactName,
       replayArtifactName,
       completedAt: new Date().toISOString(),
@@ -374,7 +380,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
 
   try {
     const configuredModel = deps.modelIdentity()
-    modelRecord = { ...configuredModel, endpoint: normalizeCredentialFreeEndpoint(configuredModel.endpoint) }
+    modelRecord = modelRoutingSchema.parse(configuredModel)
   } catch (error) {
     if (isActions) {
       return failureOutcome({ code: "model-config", stage: "initialization", message: boundedMessage(error) }, out, false)
@@ -401,7 +407,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       backup: backup.receipt,
       backupBody: backup.body,
       configSource: null,
-      model: modelRecord,
+      routing: modelRecord,
       artifactName,
       replayArtifactName,
       completedAt: new Date().toISOString(),
@@ -480,10 +486,9 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       Promise.all([hashProductSources(signal), hashPromptTemplates(signal)]))
     if (modelRecord === null) throw new Error("Review fingerprint requires the configured model identity")
     const fingerprint = {
-      productSourceDigest: programHash, sdkVersion: "2.2.7", providerId: modelRecord.providerId,
-      endpoint: modelRecord.endpoint, modelId: modelRecord.modelId, discoverPromptDigest: promptHashes.discoverPrompt,
+      fingerprintVersion: 2 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
       verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
-      budgetPolicyVersion: "segment-3-budget-v1" as const, effectiveReviewMs: RUNTIME_TIMEOUT_MS,
+      budgetPolicyVersion: "segment-3-budget-v1" as const, effectiveReviewMs: 600_000 as const,
     }
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
@@ -499,7 +504,12 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           rebuildReceiptPresent: backup.stateInput.prior === null ? backup.stateInput.receipt.kind === "captured" : backup.stateInput.prior.rebuildReceipt !== null,
           requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
         progress: reviewProgress,
-        model: deps.model,
+        model: () => {
+          const connection = deps.model()
+          secrets.push(connection.apiKey)
+          if (JSON.stringify(connection.routing) !== JSON.stringify(modelRecord)) throw new Error("model routing differs from the frozen fingerprint")
+          return connection
+        },
         gitEnvironment: credentialFreeGitEnvironment(),
         afterExport: async () => {
           disposeFailure = await disposeFixedRepository(fixed)
@@ -550,6 +560,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
                 ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates have unresolved root-cause matches.`]),
               ].slice(0, 128) } } })
           }
+          outcome = scrubOutcome(outcome)
           if (outcome.kind === "reviewed" && backup.stateInput) {
             const proposal = buildStateProposal({ identity: captured!.identity, execution: deps.execution,
               inputReceipt: backup.stateInput.receipt, prior: backup.stateInput.prior, feedbackDigest: backup.stateInput.feedbackDigest,
@@ -590,7 +601,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
     backup: backup.receipt,
     backupBody: backup.body,
     configSource,
-    model: modelRecord,
+    routing: modelRecord,
     artifactName,
     replayArtifactName,
     completedAt: new Date().toISOString(),

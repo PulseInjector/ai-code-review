@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "../model-routing"
 import { describe, expect, test } from "bun:test"
 import { applyReadBudget, clampReadLimit } from "./context-limits"
 import { emptyReadBudget, defaultReadLimits, workerInputSchema } from "./contracts"
@@ -9,7 +10,7 @@ import { OpenCode } from "@opencode/sdk"
 import type { Submission, WorkerProgress } from "./contracts"
 
 const config: WorkerOptions = {
-  model: { providerID: "local-model", baseURL: "http://127.0.0.1:8080/v1", modelID: "model-a" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local-model", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:8080/v1", REVIEW_MODEL_ID: "model-a" } }),
   apiKey: "secret-sentinel", runDirectory: "/tmp/review-runtime", materialDirectory: "/tmp/review-material", timeoutMs: 300_000,
   readLimits: defaultReadLimits, prompts: [{ name: "discover", text: "Review this snapshot" }, { name: "verify", text: "Check each candidate" }],
 }
@@ -71,7 +72,7 @@ describe("controlled model runtime", () => {
     expect(env).toEqual({ ...buildWorkerEnvironment(config, {}), ...proxy })
   })
   test("accepts the existing four-field provider configuration and rejects credentials in endpoint URLs", () => {
-    expect(loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "axonhub", REVIEW_MODEL_BASE_URL: "https://example.com/v1", REVIEW_MODEL_ID: "vendor/model", REVIEW_MODEL_API_KEY: "key" }).model.providerID).toBe("axonhub")
+    expect(loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "axonhub", REVIEW_MODEL_BASE_URL: "https://example.com/v1", REVIEW_MODEL_ID: "vendor/model", REVIEW_MODEL_API_KEY: "key" }).routing.discovery.providerId).toBe("axonhub")
     expect(() => loadModelConfiguration({})).toThrow()
     expect(() => loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "https://user:password@example.com", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "key" })).toThrow()
   })
@@ -308,7 +309,7 @@ test("an initialization that reaches the preparation deadline is cut off with ru
   try {
     const input = workerInputSchema.parse({
       purpose: "verified-review",
-      model: { providerID: "scripted", baseURL: "http://127.0.0.1:9/v1", modelID: "scripted-model" },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "scripted-model" } }),
       materialDirectory,
       configDirectory,
       phaseDeadlines: {

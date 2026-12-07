@@ -1,3 +1,5 @@
+import { modelRoutingSchema } from "./model-routing"
+import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { createReviewFingerprint, buildStateProposal, commentReceiptSchema } from "./state"
 import { hashJson } from "./canonical-json"
@@ -12,7 +14,7 @@ import { digestSchema, gitShaSchema, runIdSchema } from "./identity"
 import { localExecutionSchema, actionsExecutionSchema, identitySchema, prOutcomeSchema, type PullRequestIdentity } from "./pr-contracts"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import {
-  admitHandoff, backupReceiptSchema, HANDOFF_MANIFEST_BYTE_LIMIT, HANDOFF_RESULT_BYTE_LIMIT, modelRecordSchema,
+  admitHandoff, backupReceiptSchema, HANDOFF_MANIFEST_BYTE_LIMIT, HANDOFF_RESULT_BYTE_LIMIT,
   resultReceiptSchema, reviewResultFileSchema, runManifestFileSchema, serializeHandoffFile, validateHandoffRecords,
   writePrHandoff, type ExpectedPublication, type PrHandoffInput,
 } from "./handoff"
@@ -72,7 +74,7 @@ function reviewedOutcome(outcome: unknown) {
   return parsed.result
 }
 const rawManifest = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -81,7 +83,7 @@ const rawManifest = {
     discoverPrompt: hex64("c"), verifyPrompt: hex64("d"),
   },
   config: { kind: "base-blob", path: "review.config.json", sourceSha: sha, sourceDigest: hex64("e"), effectiveDigest: hex64("f"), limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 } },
-  model: { endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-test" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "openai", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "gpt-test" } }),
   result: { name: "review-result.json", bytes: 2_048, sha256: hex64("0") },
   proposalDigest: hashJson(rawResultFile().proposal),
   fingerprintInput: fingerprintFixture(),
@@ -267,7 +269,7 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
     execution: { ...rawActionsExecution, triggeredAt: maxInstant, startedAt: maxInstant },
     captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: maxInstant },
     config: { ...rawManifest.config, path: "c".repeat(1_024) },
-    model: { endpoint: "https://example.invalid/v1", providerId: "m".repeat(64), modelId: "g".repeat(256) },
+    routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "m", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "g" } }),
     result: { name: "review-result.json", bytes: HANDOFF_RESULT_BYTE_LIMIT, sha256: hex64("0") },
     completedAt: maxInstant,
   })
@@ -290,10 +292,10 @@ test("artifact names follow the exact run and attempt pattern", () => {
   expect(() => runManifestFileSchema.parse({ ...rawManifest, replayArtifactName: `ai-code-review-handoff-${runId}-1000000` })).toThrow()
 })
 
-test("the model record captures configured identity, not usage", () => {
-  expect(modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "openai", modelId: " gpt-x " }).modelId).toBe("gpt-x")
-  expect(() => modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-x", inputTokens: 10 })).toThrow()
-  expect(() => modelRecordSchema.parse({ endpoint: "https://example.invalid/v1", providerId: "-openai", modelId: "gpt-x" })).toThrow()
+test("routing captures phase identities and rejects unknown manifest versions", () => {
+  expect(modelRoutingSchema.parse(rawManifest.routing)).toEqual(rawManifest.routing)
+  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 2 })).toThrow()
+  expect(() => modelRoutingSchema.parse({ ...rawManifest.routing, apiKey: "secret" })).toThrow()
 })
 
 test("backup receipts carry comment identity or an admission failure code", () => {
@@ -317,7 +319,7 @@ test("record mismatches between result and manifest are rejected with admission 
 test("a reviewed outcome requires a configuration record, a merge base, and, for Actions, a model record", () => {
   const result = parsedResult()
   expect(codes(validateHandoffRecords(result, parsedManifest({ config: null })))).toContain("artifact-invalid")
-  expect(codes(validateHandoffRecords(result, parsedManifest({ model: null })))).toContain("artifact-invalid")
+  expect(codes(validateHandoffRecords(result, parsedManifest({ routing: null })))).toContain("artifact-invalid")
   expect(codes(validateHandoffRecords(result, parsedManifest({ captured: { ...rawManifest.captured, mergeBaseSha: null } })))).toContain("artifact-invalid")
 })
 
@@ -327,7 +329,7 @@ test("an Actions manifest requires a model record whatever the outcome", () => {
     failure: { code: "model-auth", stage: "verification", message: "the model rejected the key" },
     snapshot: null,
   })
-  expect(codes(validateHandoffRecords(failed, parsedManifest({ model: null })))).toContain("artifact-invalid")
+  expect(codes(validateHandoffRecords(failed, parsedManifest({ routing: null })))).toContain("artifact-invalid")
 })
 
 test("reviewed versions must equal the manifest provenance", () => {
@@ -357,10 +359,10 @@ test("local manifests keep null artifact names", () => {
   expect(codes(validateHandoffRecords(localResult, parsedManifest({ execution: rawLocalExecution })))).toContain("artifact-invalid")
 })
 
-test("a local manifest may carry a null model record", () => {
+test("a reviewed local manifest requires routing bound to its fingerprint", () => {
   const localResult = parsedResult({ kind: "reviewed", result: reviewedResult({ runId: rawLocalExecution.reviewRunId }) }, { execution: rawLocalExecution })
-  const localManifest = parsedManifest({ proposalDigest: hashJson(localResult.proposal), execution: rawLocalExecution, artifactName: null, replayArtifactName: null, model: null })
-  expect(validateHandoffRecords(localResult, localManifest)).toEqual([])
+  const localManifest = parsedManifest({ proposalDigest: hashJson(localResult.proposal), execution: rawLocalExecution, artifactName: null, replayArtifactName: null, routing: null })
+  expect(codes(validateHandoffRecords(localResult, localManifest))).toContain("artifact-provenance")
 })
 
 test("a skipped run may capture base and head without a merge base", () => {
@@ -428,7 +430,7 @@ async function validHandoffInput(overrides: Partial<PrHandoffInput> = {}): Promi
     effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 },
     stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) },
     configSource: { kind: "base-blob", path: "review.config.json", sha: fixedSha, digest: sourceDigest },
-    model: { endpoint: "https://example.invalid/v1", providerId: "openai", modelId: "gpt-test" },
+    routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "openai", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "gpt-test" } }),
     artifactName: `ai-code-review-handoff-${runId}-1000000`,
     replayArtifactName: `ai-code-review-replay-${runId}-1000000`,
     completedAt: instant,

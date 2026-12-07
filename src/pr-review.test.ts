@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
@@ -96,7 +97,7 @@ const statusResponse = (status: number): Response => new Response("", { status }
 
 const configuration = {
   apiKey: "test-key",
-  model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }),
 }
 const reference = { side: "head", path: "src/example/OrderService.java", startLine: 11, endLine: 11, excerpt: "      return null;" } satisfies Candidate["changeLocation"]
 const candidate: Candidate = {
@@ -135,7 +136,7 @@ beforeAll(async () => {
 afterAll(async () => { await rm(root, { recursive: true, force: true }) })
 
 const localExecution = () => readExecutionContext({}, freshBudget(), { fetch: failingFetch }).then((resolved) => resolved.execution)
-const testModelIdentity = () => ({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+const testModelIdentity = () => configuration.routing
 const failingModel = (): never => { throw new Error("the model credential must not load before included changes are proven") }
 
 function trackFixedRepository(reader: GitHubReader, dispose = (fixed: FixedRepository) => fixed.dispose()) {
@@ -273,7 +274,7 @@ test("a PR review reproduces the local review over the same fixed objects", asyn
   expect(JSON.parse(JSON.stringify(handoff.result.identity))).toEqual({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 })
   expect(handoff.result.backup).toEqual({ kind: "absent" })
   expect(handoff.manifest.config?.kind).toBe("product-default")
-  expect(handoff.manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+  expect(handoff.manifest.routing).toEqual(configuration.routing)
   expect(handoff.manifest.artifactName).toBeNull()
   expect(String(handoff.manifest.captured?.mergeBaseSha)).toBe(local.artifacts.result.snapshot.mergeBaseSha)
 
@@ -739,7 +740,7 @@ test("an all-omitted change reviews without ever loading the model credential", 
     expect(outcome.outcome.result.issues).toHaveLength(0)
     expect(outcome.outcome.result.coverage.omittedPaths).toContain("secrets/token.txt")
     expect(outcome.exitCode).toBe(0)
-    expect((await readHandoff(join(root, "all-omitted"))).manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+    expect((await readHandoff(join(root, "all-omitted"))).manifest.routing).toEqual(configuration.routing)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
@@ -982,9 +983,9 @@ test("a real hung worker finishes inside the run budget and exports no sentinels
       progress: () => {},
       model: () => ({
         apiKey: "model-sentinel-key",
-        model: { providerID: "scripted", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "stalled" },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "stalled" } }),
       }),
-      modelIdentity: () => ({ providerId: "scripted", modelId: "stalled", endpoint: "https://example.invalid/v1" }),
+      modelIdentity: () => resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_ID: "stalled", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1` } }),
       budget: createBudget(systemClock, 20_000),
     })
     const elapsed = Date.now() - started
@@ -1702,3 +1703,22 @@ test("the public dispatcher initializes, rebuilds, rejects unsafe state and surv
   expect(parseStateBlock(comments[0]!.body).rebuildReceipt).toBeNull()
   expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).not.toBeNull()
 }, 30_000)
+
+test("finding prose is scrubbed before the proposal and handoff receive identical results", async () => {
+  const tracked = trackDefectRepository()
+  const secret = "ghp_abcdefgh\u0007ijklmnop"
+  const out = join(root, "scrub-prose")
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => completed([{ ...candidate, trigger: `${secret} ${configuration.apiKey}` }], [{ ...keep, reason: `${secret} ${configuration.apiKey}` }]),
+  })
+  expect(result.outcome.kind).toBe("reviewed")
+  const handoff = await readHandoff(out)
+  const text = JSON.stringify(handoff)
+  expect(text).not.toContain("ghp_")
+  expect(text).not.toContain(configuration.apiKey)
+  const replay = JSON.parse(await readFile(join(out, "replay/result.json"), "utf8"))
+  if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+  expect(replay).toEqual(handoff.result.outcome.result)
+})

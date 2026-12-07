@@ -348,3 +348,12 @@ test("the bounded summary reserves enough room for a stale annotation without ch
   expect(annotated.state.lastAttempt.resultDigest).toBe(initial.state.lastAttempt.resultDigest)
   expect(Buffer.byteLength(canonicalJson(annotated.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
 })
+
+test("comment rendering scrubs tokens split with control bytes before shortening prose", () => {
+  const text = "ghp_abcdefgh\u0007ijklmnop sk-abcdefgh\u001bijklmnop AKIA12345678\u000012345678"
+  const rendered = renderComment(withIssues([issue(1, text)]))
+  expect(rendered.body).not.toContain("ghp_")
+  expect(rendered.body).not.toContain("sk-")
+  expect(rendered.body).not.toContain("AKIA")
+  expect(sanitizeCommentText(text)).toContain("redacted")
+})

@@ -87,7 +87,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: live ? evidence : scratch, REVIEW_HISTORY_DIRECTORY: join(scratch, "history") }
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key]
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
-  if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "" })
+  if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "", REVIEW_VERIFICATION_MODEL_ID: "" })
 
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
   const drive: Drive = async (name, argv, overrides) => {
@@ -114,7 +114,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const local: Record<Area, Check[]> = {
     cli: [cli("cli")],
     snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts", "src/fixtures/java-eval.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
+    runtime: [sdk, command("runtime-tests", test("src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
     github: [{ name: "github journeys", run: async () => {
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)

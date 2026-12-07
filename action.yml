@@ -10,6 +10,9 @@ inputs:
   pr:
     description: Pull request number
     required: true
+  verification-model-id:
+    description: Verification and recheck model on the primary provider and endpoint
+    default: ''
   model-api-key:
     description: Model credential used only by the review command step
     default: ''
@@ -45,5 +48,6 @@ runs:
         REVIEW_ACTION_PR: ${{ inputs.pr }}
         REVIEW_PRODUCT_DIRECTORY: ${{ github.action_path }}
         REVIEW_PRODUCT_COMMIT: ${{ github.action_ref }}
+        REVIEW_VERIFICATION_MODEL_ID: ${{ inputs.mode == 'review' && inputs.verification-model-id || '' }}
         REVIEW_MODEL_API_KEY: ${{ inputs.mode == 'review' && inputs.model-api-key || '' }}
       run: bun --no-env-file run "$GITHUB_ACTION_PATH/src/action-entry.ts"

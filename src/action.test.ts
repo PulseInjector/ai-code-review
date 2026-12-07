@@ -11,6 +11,7 @@ test("the root composite preserves the fixed inputs, outputs, steps, and secret 
       mode: { description: "review or publish", required: true },
       config: { description: "Configuration path in the frozen base tree", default: "review.config.json" },
       pr: { description: "Pull request number", required: true },
+      "verification-model-id": { description: "Verification and recheck model on the primary provider and endpoint", default: "" },
       "model-api-key": { description: "Model credential used only by the review command step", default: "" },
     },
     outputs: Object.fromEntries(["status", "run-directory", "handoff-directory", "handoff-artifact", "replay-artifact", "comment-id"].map((name) => [name, { value: `\${{ steps.command.outputs.${name} }}` }])),
@@ -20,6 +21,7 @@ test("the root composite preserves the fixed inputs, outputs, steps, and secret 
       { name: "Run product command", id: "command", shell: "bash", env: {
         REVIEW_ACTION_MODE: "${{ inputs.mode }}", REVIEW_ACTION_CONFIG: "${{ inputs.config }}", REVIEW_ACTION_PR: "${{ inputs.pr }}",
         REVIEW_PRODUCT_DIRECTORY: "${{ github.action_path }}", REVIEW_PRODUCT_COMMIT: "${{ github.action_ref }}",
+        REVIEW_VERIFICATION_MODEL_ID: "${{ inputs.mode == 'review' && inputs.verification-model-id || '' }}",
         REVIEW_MODEL_API_KEY: "${{ inputs.mode == 'review' && inputs.model-api-key || '' }}",
       }, run: 'bun --no-env-file run "$GITHUB_ACTION_PATH/src/action-entry.ts"' },
     ] },

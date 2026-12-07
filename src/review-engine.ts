@@ -199,7 +199,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
     runUrl: null,
   })
   const runConfig = {
-    limits: context.limits, model: configuration?.model ?? null,
+    limits: context.limits, routing: configuration?.routing ?? null, orchestration: { kind: "monolithic" },
     budgetMs: deadline - started, readLimits: defaultReadLimits, maxStepsPerSession: 12, maxCandidates: 8, maxPublishedIssues: 5,
     budgetPolicyVersion: "segment-3-budget-v1", profile, phaseDeadlines,
   }

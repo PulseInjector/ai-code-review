@@ -117,7 +117,7 @@ export async function runDiscoveryAndVerification(options: {
   materialDirectory: string
   runDirectory: string
   apiKey?: string
-  model?: ReturnType<typeof loadModelConfiguration>["model"]
+  routing?: ReturnType<typeof loadModelConfiguration>["routing"]
   timeoutMs?: number
   phaseDeadlines?: PhaseDeadlines
   runWorker?: DiscoveryWorker
@@ -142,14 +142,14 @@ export async function runDiscoveryAndVerification(options: {
   // fully validated empty work stays a verified checkpoint and absent work stays kind none.
   let checkpoint: PhaseCheckpoint = { kind: "none" }
   try {
-    const { model, apiKey } = options.model && options.apiKey
-      ? { model: options.model, apiKey: options.apiKey }
+    const { routing, apiKey } = options.routing && options.apiKey
+      ? { routing: options.routing, apiKey: options.apiKey }
       : loadModelConfiguration()
     const workerOptions = {
       materialDirectory: options.materialDirectory,
       runDirectory: options.runDirectory,
       apiKey,
-      model,
+      routing,
       timeoutMs: options.timeoutMs ?? RUNTIME_TIMEOUT_MS,
       ...(options.phaseDeadlines ? { phaseDeadlines: options.phaseDeadlines } : {}),
       readLimits: defaultReadLimits,

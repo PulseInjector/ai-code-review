@@ -341,6 +341,14 @@ export const reviewFingerprintInputSchema = z.strictObject({
 
 *Unconstructable states:* A routing object cannot contain an API key, a credential-bearing URL, a verification/recheck route pointing to a different provider or endpoint in Segment 4, or a recheck model diverging from verification. A fingerprint cannot omit routing or orchestration policy, and cannot vary on API keys or realized change tier.
 
+C5 implements these phase routes, fingerprint v2, and manifest v3 directly.
+Frozen evaluation batches use schema version 2 with `provenance.routing`.
+Version 1 batches are unsupported by the current evaluator; their original
+journals and frozen C4 reports remain reproducible at the recorded Git revision.
+Per-session model IDs and usage survive in replay and durable observations.
+Price coverage requires every configured phase model. Missing phase attribution
+or missing prices cannot produce a complete money-cost estimate.
+
 ### 4.2 Specialist registry, change-scope tiering, and candidate merge (`src/orchestration.ts`)
 
 ```ts

@@ -12,17 +12,8 @@ export { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSch
 
 export const reviewFingerprintSchema = digestSchema
 
-export function normalizeCredentialFreeEndpoint(value: string): string {
-  const url = new URL(value)
-  if (!new Set(["https:", "http:"]).has(url.protocol) || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
-    throw new Error("model endpoint must be a credential-free HTTP URL without query or fragment")
-  }
-  const path = url.pathname.replace(/\/+$/u, "")
-  return `${url.origin.toLowerCase()}${path === "" ? "/" : path}`
-}
-
 export function createReviewFingerprint(input: ReviewFingerprintInput): Sha256 {
-  return reviewFingerprintSchema.parse(hashJson(reviewFingerprintInputSchema.parse({ ...input, endpoint: normalizeCredentialFreeEndpoint(input.endpoint) })))
+  return reviewFingerprintSchema.parse(hashJson(reviewFingerprintInputSchema.parse(input)))
 }
 
 export function selectReviewScope(input: {

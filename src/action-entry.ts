@@ -86,8 +86,8 @@ export async function runAction(env: NodeJS.ProcessEnv = process.env, deps: Acti
     await readProductIdentity(env)
     const childEnv: NodeJS.ProcessEnv = {}
     for (const name of Object.keys(env)) {
-      if (name === "OPENAI_API_KEY" || name.startsWith("INPUT_MODEL_") || name === "INPUT_MODEL-API-KEY" ||
-        mode === "publish" && name.startsWith("REVIEW_MODEL_")) continue
+      if (name === "OPENAI_API_KEY" || name.startsWith("INPUT_MODEL_") || name === "INPUT_MODEL-API-KEY" || name === "INPUT_VERIFICATION_MODEL_ID" || name === "INPUT_VERIFICATION-MODEL-ID" ||
+        mode === "publish" && (name.startsWith("REVIEW_MODEL_") || name.startsWith("REVIEW_VERIFICATION_") || name.startsWith("REVIEW_RECHECK_"))) continue
       childEnv[name] = env[name]
     }
     const argv = [process.execPath, "--no-env-file", "run", join(directory, "src/cli.ts")]

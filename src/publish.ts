@@ -1,3 +1,4 @@
+import { redactFloor } from "./redact"
 import { buildStateProposal, coreOf, initializeState, stateProposalSchema, confirmReport, createCheckpointWrite, confirmCheckpointWrite,
   type StateProposal, type ConfirmedReport, type CheckpointReceipt, type CompleteCheckpoint } from "./state"
 import { hashJson, hashText } from "./canonical-json"
@@ -51,10 +52,10 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
   if (run.outcome.kind !== "reviewed") throw new Error("a usable report is required")
   const result = run.outcome.result
   const issues = result.issues.map((issue, index): ReportSummary["issues"][number] => {
-    const trigger = truncateSummary(issue.candidate.trigger, 240)
-    const consequence = truncateSummary(issue.candidate.consequence, 240)
-    const rootCause = truncateSummary(issue.candidate.rootCause, 240)
-    const verification = truncateSummary(issue.verification.reason, 240)
+    const trigger = truncateSummary(redactFloor(issue.candidate.trigger), 240)
+    const consequence = truncateSummary(redactFloor(issue.candidate.consequence), 240)
+    const rootCause = truncateSummary(redactFloor(issue.candidate.rootCause), 240)
+    const verification = truncateSummary(redactFloor(issue.verification.reason), 240)
     const { excerpt: _, ...location } = issue.candidate.changeLocation
     return { ordinal: index + 1, trigger: trigger.text, consequence: consequence.text, rootCause: rootCause.text, verification: verification.text,
       findingId: run.proposal?.draft.findings.find((finding) => finding.path === issue.candidate.changeLocation.path && finding.rootCause === issue.candidate.rootCause)?.id ?? null,
@@ -426,7 +427,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
 }
 
 function sanitizePublicationText(value: string): string {
-  let text = value
+  let text = redactFloor(value)
   for (const secret of [process.env.GITHUB_TOKEN, process.env.REVIEW_MODEL_API_KEY]) {
     if (secret !== undefined && secret !== "") text = text.replaceAll(secret, "[redacted]")
   }

@@ -18,6 +18,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
           "model-provider-id": { type: "string", required: true },
           "model-base-url": { type: "string", required: true },
           "model-id": { type: "string", required: true },
+          "verification-model-id": { type: "string", default: "" },
         },
         secrets: { "model-api-key": { required: true } },
       },
@@ -41,6 +42,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
               mode: "review",
               config: "${{ inputs.config }}",
               pr: "${{ inputs.pr }}",
+              "verification-model-id": "${{ inputs.verification-model-id }}",
               "model-api-key": "${{ secrets.model-api-key }}",
             },
             env: {

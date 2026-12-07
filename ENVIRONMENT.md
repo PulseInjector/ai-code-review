@@ -90,6 +90,12 @@ Copy `.env.example` to `.env.local` and set all four fields:
 | `REVIEW_MODEL_ID` | Model ID exposed by that endpoint. |
 | `REVIEW_MODEL_API_KEY` | Nonempty API key required by the current smoke check. |
 
+`REVIEW_VERIFICATION_MODEL_ID` optionally selects a second model for verification
+and old-finding rechecks. It shares the primary provider, endpoint, and API key.
+Unset or empty uses the primary model for every phase. Separate provider, endpoint,
+and credential overrides are rejected. Both configured IDs must be enabled in the
+isolated host. `sessions.json` and `usage.json` retain each phase's model and usage.
+
 `.env.local` is ignored by Git. To make a live model request, run:
 
 ```sh

@@ -1,10 +1,11 @@
+import { resolveModelRouting } from "../model-routing"
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { z } from "zod"
 import { recoverableFailureCodes } from "../pr-contracts"
 import { assertCleanSystemConfig, assertSeparateDirectories, validateMaterialDirectory } from "./isolation"
 import {
-  defaultReadLimits, modelSchema, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
+  defaultReadLimits, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
   workerInputSchema, workerInputBaseSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
@@ -25,15 +26,10 @@ export type WorkerOptions = z.input<typeof workerOptionsSchema>
 
 // The non-secret model identity resolves once at initialization so a zero-request run records
 // its configured model without ever loading the credential.
-export function loadModelIdentity(env: NodeJS.ProcessEnv = process.env) {
-  const model = modelSchema.parse({ providerID: env.REVIEW_MODEL_PROVIDER_ID, baseURL: env.REVIEW_MODEL_BASE_URL, modelID: env.REVIEW_MODEL_ID })
-  return { providerId: model.providerID, modelId: model.modelID }
-}
-
 export function loadModelConfiguration(env: NodeJS.ProcessEnv = process.env) {
-  const model = modelSchema.parse({ providerID: env.REVIEW_MODEL_PROVIDER_ID, baseURL: env.REVIEW_MODEL_BASE_URL, modelID: env.REVIEW_MODEL_ID })
+  const routing = resolveModelRouting({ env })
   const apiKey = z.string().trim().min(1).parse(env.REVIEW_MODEL_API_KEY)
-  return { model, apiKey }
+  return { routing, apiKey }
 }
 
 export function serializeWorkerInput(options: WorkerOptions, phaseDeadlines: PhaseDeadlines): string {

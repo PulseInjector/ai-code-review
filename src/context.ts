@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
 import { parseSnapshot, relativePathSchema, type Snapshot } from "./contracts"
-import { createReviewFingerprint, normalizeCredentialFreeEndpoint, selectReviewScope, type CompleteCheckpoint } from "./state"
+import { createReviewFingerprint, selectReviewScope, type CompleteCheckpoint } from "./state"
 import { type ReviewFingerprintInput, type ReviewScope } from "./scope"
 import { digestSchema as sha256Schema } from "./identity"
 import { createHash } from "node:crypto"
@@ -178,7 +178,7 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
   let scope: ReviewScope | null = null
   let fingerprintInput: ReviewFingerprintInput | null = null
   if (options?.scope !== undefined) {
-    fingerprintInput = { ...options.scope.fingerprint, endpoint: normalizeCredentialFreeEndpoint(options.scope.fingerprint.endpoint), baseRulesDigest }
+    fingerprintInput = { ...options.scope.fingerprint, baseRulesDigest }
     const fingerprint = createReviewFingerprint(fingerprintInput)
     const checkpointHead = options.scope.checkpoint?.snapshot.headSha
     let historyAvailable = false

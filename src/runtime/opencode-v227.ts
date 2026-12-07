@@ -200,8 +200,9 @@ async function runSession(options: {
 }): Promise<PhaseResult> {
   const { host, input, prompt, signal, stopped, phase, policy, reportSubmission } = options
   const now = options.now ?? (() => Date.now())
+  const route = input.routing[phase.phase === "discovery" ? "discovery" : prompt.name.startsWith("recheck-") ? "recheck" : "verification"]
   const session = await host.sessions.create({
-    location: { directory: input.materialDirectory }, model: { providerID: input.model.providerID, id: input.model.modelID }, permissions: readOnlyPermissions(prompt.name),
+    location: { directory: input.materialDirectory }, model: { providerID: route.providerId, id: route.id }, permissions: readOnlyPermissions(prompt.name),
   })
   const sessionID = session.id
   const eventController = new AbortController()
@@ -386,7 +387,7 @@ export async function runRuntime(
           permissions: readOnlyPermissions(), agents: { build: { steps: 12 } },
           experimental: { background_compaction: false },
           plugins: ["-opencode.config.instruction"], snapshots: false, share: "disabled", lsp: false, formatter: false,
-          providers: { [input.model.providerID]: { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: input.model.baseURL, apiKey: "{env:OPENAI_API_KEY}" }, models: { [input.model.modelID]: {} } } },
+          providers: { [input.routing.discovery.providerId]: { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: input.routing.discovery.endpoint, apiKey: "{env:OPENAI_API_KEY}" }, models: Object.fromEntries([...new Set([input.routing.discovery.id, input.routing.verification.id])].map((id) => [id, {}])) } },
         }),
       },
       models: { fetch: false }, fs: { filewatcher: false },
@@ -402,7 +403,7 @@ export async function runRuntime(
       host.model.list({ location: { directory: input.materialDirectory }, types: ["chat"] }),
       initDeadline,
     ])
-    if (!models.data.some((model) => model.enabled && model.providerID === input.model.providerID && model.id === input.model.modelID)) {
+    if ([input.routing.discovery, input.routing.verification].some((route) => !models.data.some((model) => model.enabled && model.providerID === route.providerId && model.id === route.id))) {
       throw new RuntimeClassifiedError("model-config", "configured model is not enabled in the isolated runtime")
     }
     // Preparation, initialization, and every capture-side step before this point share the
@@ -457,7 +458,7 @@ export async function runRuntime(
       }
       phaseActive = false
       if (result.status !== "complete" && !recoverableFailureCodes.has(result.code)) fatal = true
-      sessions.push({ ...result, durationMs: Date.now() - phaseStarted })
+      sessions.push({ ...result, modelId: input.routing[kind === "discovery" ? "discovery" : "verification"].id, sessionRole: prompt.name, durationMs: Date.now() - phaseStarted })
       emitProgress()
       return result
     }

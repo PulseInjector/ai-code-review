@@ -20,6 +20,9 @@ on:
       model-id:
         type: string
         required: true
+      verification-model-id:
+        type: string
+        default: ''
     secrets:
       model-api-key:
         required: true
@@ -43,6 +46,7 @@ jobs:
           mode: review
           config: \${{ inputs.config }}
           pr: \${{ inputs.pr }}
+          verification-model-id: \${{ inputs.verification-model-id }}
           model-api-key: \${{ secrets.model-api-key }}
         env:
           GITHUB_TOKEN: \${{ github.token }}

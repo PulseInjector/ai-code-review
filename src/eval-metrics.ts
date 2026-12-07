@@ -1,3 +1,4 @@
+import { modelRoutingSchema, priceTableSchema, lookupModelPrice } from "./model-routing"
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
 import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema } from "./history-wire"
@@ -8,15 +9,15 @@ export const evalConfigSchema = z.strictObject({
   schemaVersion: z.literal(1), experiment: z.enum(["standard", "control-a-paired", "control-a-full-flow"]), repeats: z.int().min(3).max(20),
   rules: z.strictObject({ minPrecisionGain: z.number().min(0).max(1), maxRecallDrop: z.literal(0), maxWallRatio: z.number().positive(), maxTokenRatio: z.number().positive() }),
 })
-export const pricesSchema = z.strictObject({ schemaVersion: z.literal(1), entries: z.array(z.strictObject({ providerId: z.string(), modelId: z.string(), effectiveDate: z.iso.date(), currency: z.literal("USD"), inputPerMillion: z.number().nonnegative(), outputPerMillion: z.number().nonnegative(), basis: z.string().min(1) })) })
+export const pricesSchema = priceTableSchema
 const rootSchema = z.strictObject({ rootId: z.string(), impact: z.literal("high-functional"), businessRule: z.string(), trigger: z.string(), rootCause: z.string(), consequence: z.string(), paths: z.array(z.string()) })
 export const slotSchema = z.strictObject({ observationId: digestSchema, caseId: z.string(), familyId: z.string(), repeat: z.int().positive(), arm: armSchema, normal: z.boolean(), roots: z.array(rootSchema), baseSha: z.string(), headSha: z.string() })
 export const frozenBatchSchema = z.strictObject({
-  schemaVersion: z.literal(1), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
+  schemaVersion: z.literal(2), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
   viewsDirectory: z.string().startsWith("/"),
   truthDigest: digestSchema, config: evalConfigSchema, configDigest: digestSchema, prices: pricesSchema,
   schedule: z.array(slotSchema).min(1),
-  provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), model: z.strictObject({ providerId: z.string(), modelId: z.string(), endpoint: z.string() }), budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
+  provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), routing: modelRoutingSchema, budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
 }).refine((batch) => new Set(batch.schedule.map(({ observationId }) => observationId)).size === batch.schedule.length && batch.configDigest === hashJson(batch.config), "invalid frozen schedule or config digest")
 export const observationBodySchema = z.strictObject({
   batchId: z.uuidv4(), observationId: digestSchema, at: instantSchema, physicalRunId: z.uuidv4(),
@@ -159,12 +160,22 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
     const usage = arm === undefined ? observation.physicalUsage : observation.usage
     if (usage.kind === "unknown") { unknownRuns++; continue }
     input += usage.inputTokens; output += usage.outputTokens
-    const model = batch.provenance.model
-    const key = `${model.providerId}/${model.modelId}`
-    byModel[key] = { input: (byModel[key]?.input ?? 0) + usage.inputTokens, output: (byModel[key]?.output ?? 0) + usage.outputTokens }
-    const price = batch.prices.entries.filter((price) => price.providerId === model.providerId && price.modelId === model.modelId && price.effectiveDate <= batch.at.slice(0, 10)).sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate))[0]
-    if (!price) missingPrice = true
-    else { amount += (usage.inputTokens * price.inputPerMillion + usage.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
+    const routing = batch.provenance.routing
+    const singleModel = routing.discovery.id === routing.verification.id
+    const parsed = z.object({ sessions: z.array(z.object({ name: z.string(), modelId: z.string(), usage: historyUsageSchema })) }).safeParse(observation.evidence)
+    const sessions = parsed.success ? parsed.data.sessions.filter((session) => arm !== "paired-a" || session.name === "discover") : []
+    const attributed = singleModel ? [{ modelId: routing.discovery.id, usage }] : sessions
+    if (!singleModel && (sessions.some((session) => session.usage.kind === "unknown") ||
+      sessions.reduce((sum, session) => sum + (session.usage.kind === "known" ? session.usage.inputTokens : 0), 0) !== usage.inputTokens ||
+      sessions.reduce((sum, session) => sum + (session.usage.kind === "known" ? session.usage.outputTokens : 0), 0) !== usage.outputTokens)) { unknownRuns++; continue }
+    for (const session of attributed) {
+      if (session.usage.kind !== "known") continue
+      const key = `${routing.discovery.providerId}/${session.modelId}`
+      byModel[key] = { input: (byModel[key]?.input ?? 0) + session.usage.inputTokens, output: (byModel[key]?.output ?? 0) + session.usage.outputTokens }
+      const price = lookupModelPrice(batch.prices, { providerId: routing.discovery.providerId, modelId: session.modelId }, batch.at.slice(0, 10))
+      if (!price) missingPrice = true
+      else { amount += (session.usage.inputTokens * price.inputPerMillion + session.usage.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
+    }
   }
   const cost: Cost = unknownRuns || logicalUnknown || counts.unfinished ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }
   const inputsDigest = hashJson({ batch, observations: [...observations].sort((a, b) => a.observationId.localeCompare(b.observationId)), judgements: [...judgements].sort((a, b) => a.judgementId.localeCompare(b.judgementId)), arm: arm ?? null })

@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdtemp, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -13,7 +14,7 @@ test("Arm A runs only discovery with unchanged Segment 3 reservations and cannot
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "engine-observation-"))
   try {
     const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
-    const result = await executeReview({ purpose: "eval-discovery-observation", input: { repo, base: commits.baseSha, head: commits.defectSha, out: join(scratch, "observation") }, experiment: { batchId: crypto.randomUUID(), observationId: "a".repeat(64) }, options: { model: () => ({ model: { providerID: "test", modelID: "test", baseURL: "http://localhost/v1" }, apiKey: "{{SECRET_pbcgkz3w}}" }), runWorker: async (options) => {
+    const result = await executeReview({ purpose: "eval-discovery-observation", input: { repo, base: commits.baseSha, head: commits.defectSha, out: join(scratch, "observation") }, experiment: { batchId: crypto.randomUUID(), observationId: "a".repeat(64) }, options: { model: () => ({ routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://localhost/v1", REVIEW_MODEL_ID: "test" } }), apiKey: "{{SECRET_pbcgkz3w}}" }), runWorker: async (options) => {
       expect(options.prompts.map(({ name }) => name)).toEqual(["discover"])
       expect(options.purpose).toBe("eval-discovery-observation")
       const wire = JSON.parse(serializeWorkerInput(options, options.phaseDeadlines!))

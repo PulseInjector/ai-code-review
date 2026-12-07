@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -65,7 +66,7 @@ function mockWorker(result: RuntimeResult, inspect?: (prompts: Array<{ name: str
 
 const options = (context: ContextManifest, materialDirectory: string, root: string, runWorker: DiscoveryWorker) => ({
   context, materialDirectory, runDirectory: root, apiKey: "test-key",
-  model: { providerID: "openai", baseURL: "https://models.example.test/v1", modelID: "reviewer" }, runWorker,
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "openai", REVIEW_MODEL_BASE_URL: "https://models.example.test/v1", REVIEW_MODEL_ID: "reviewer" } }), runWorker,
 })
 
 test("runs two phases and never publishes a candidate rejected by caller protection", async () => {

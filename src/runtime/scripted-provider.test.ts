@@ -1,3 +1,5 @@
+import { resolveModelRouting } from "../model-routing"
+import { z } from "zod"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -320,7 +322,7 @@ test("a discovery signal delivered during verification does not interrupt it", a
   } })
   const pending = runIsolatedWorker({
     runDirectory: root, materialDirectory: material,
-    model: { providerID: "scripted", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "scripted-model" },
+    routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }),
     apiKey: "scripted-provider-key", timeoutMs: 12_000, cleanupGraceMs: 1_000,
     phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
     prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
@@ -342,3 +344,37 @@ test("a discovery signal delivered during verification does not interrupt it", a
     await rm(root, { recursive: true, force: true })
   }
 }, 20_000)
+
+test("one host sends discovery and verification to their configured model IDs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "phase-routing-"))
+  const material = join(root, "material")
+  await mkdir(join(material, "head"), { recursive: true })
+  await writeFile(join(material, "head/change.txt"), "change\n")
+  const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } as const
+  const ids: string[] = []
+  const submitted = new Set<string>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = z.object({ model: z.string() }).parse(await request.json())
+    ids.push(body.model)
+    if (submitted.has(body.model)) return streamResponse("Done")
+    submitted.add(body.model)
+    return body.model === "primary"
+      ? resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ id: "C-1", changeLocation: reference, trigger: "trigger", consequence: "effect", rootCause: "cause", citations: [reference] }] }))
+      : resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "guarded", evidence: [reference] }] }))
+  } })
+  try {
+    const result = await runIsolatedWorker({
+      runDirectory: root, materialDirectory: material,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary", REVIEW_VERIFICATION_MODEL_ID: "candidate" } }),
+      apiKey: "routing-test-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
+      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
+    })
+    expect(result.status).toBe("complete")
+    expect(ids.filter((id) => id === "primary").length).toBeGreaterThan(0)
+    expect(ids.filter((id) => id === "candidate").length).toBeGreaterThan(0)
+    expect(ids.every((id, index) => id === "primary" ? !ids.slice(0, index).includes("candidate") : id === "candidate")).toBe(true)
+    expect(result.sessions.map(({ modelId, sessionRole, usage }) => ({ modelId, sessionRole, usage: usage.kind })))
+      .toEqual([{ modelId: "primary", sessionRole: "discover", usage: "known" }, { modelId: "candidate", sessionRole: "verify", usage: "known" }])
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 30_000)

@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
 import { hashJson } from "./canonical-json"
@@ -7,7 +8,7 @@ import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, ju
 export function vector() {
   const config = evalConfigSchema.parse({ schemaVersion: 1, experiment: "standard", repeats: 3, rules: { minPrecisionGain: 0, maxRecallDrop: 0, maxWallRatio: 1, maxTokenRatio: 1 } })
   const root = { rootId: "root-1", impact: "high-functional", businessRule: "rule", trigger: "trigger", rootCause: "cause", consequence: "failure", paths: ["A.java"] }
-  const batch = frozenBatchSchema.parse({ schemaVersion: 1, batchId: randomUUID(), at: "2026-12-07T00:00:00Z", suite: "dev", viewsDirectory: "/nonexistent-evaluation-fixture", truthDigest: hashJson("truth"), config, configDigest: hashJson(config), prices: { schemaVersion: 1, entries: [] }, schedule: Array.from({ length: 5 }, (_, i) => ({ observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", familyId: "family", repeat: i + 1, arm: "standard", normal: i === 4, roots: i === 4 ? [] : [root], baseSha: "a".repeat(40), headSha: "b".repeat(40) })), provenance: { gitRevision: "a".repeat(40), dirtyWorktree: false, programDigest: hashJson("program"), promptDigests: { discovery: hashJson("discover"), verification: hashJson("verify") }, model: { providerId: "local", modelId: "model", endpoint: "http://localhost/v1" }, budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" } })
+  const batch = frozenBatchSchema.parse({ schemaVersion: 2, batchId: randomUUID(), at: "2026-12-07T00:00:00Z", suite: "dev", viewsDirectory: "/nonexistent-evaluation-fixture", truthDigest: hashJson("truth"), config, configDigest: hashJson(config), prices: { schemaVersion: 1, entries: [] }, schedule: Array.from({ length: 5 }, (_, i) => ({ observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", familyId: "family", repeat: i + 1, arm: "standard", normal: i === 4, roots: i === 4 ? [] : [root], baseSha: "a".repeat(40), headSha: "b".repeat(40) })), provenance: { gitRevision: "a".repeat(40), dirtyWorktree: false, programDigest: hashJson("program"), promptDigests: { discovery: hashJson("discover"), verification: hashJson("verify") }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }), budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" } })
   const ref = { side: "head", path: "A.java", startLine: 1, endLine: 1, excerpt: "broken();" }
   const candidate = candidateSchema.parse({ id: "C-1", changeLocation: ref, trigger: "trigger", consequence: "failure", rootCause: "cause", citations: [ref] })
   const observation = (index: number, patch: Partial<Observation> = {}) => {
@@ -178,4 +179,19 @@ test("explicit undecidable tips are separate from pending and never masquerade a
   expect(computeMetrics(batch, [item], []).pendingAdjudications).toBe(1)
   const conflict = [undecidable, judge(item, { decision: "fp", rootId: null, knownInFrozenTruth: false })]
   expect(computeMetrics(batch, [item], conflict).pendingAdjudications).toBe(1)
+})
+
+test("tiered token attribution uses both model prices and refuses incomplete phase accounting", () => {
+  const { batch, observation, judge } = vector()
+  batch.schedule = [batch.schedule[0]!]
+  batch.provenance.routing = resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_VERIFICATION_MODEL_ID: "verifier", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } })
+  batch.prices.entries = ["model", "verifier"].map((modelId, index) => ({ providerId: "local", modelId, effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: index + 1, outputPerMillion: index + 2, basis: "test" }))
+  const sessions = [{ name: "discover", modelId: "model", usage: { kind: "known", inputTokens: 7, outputTokens: 3 } }, { name: "verify", modelId: "verifier", usage: { kind: "known", inputTokens: 3, outputTokens: 2 } }]
+  const item = observation(0, { evidence: { sessions } })
+  const metrics = computeMetrics(batch, [item], [judge(item)])
+  expect(metrics.tokens.byModel).toEqual({ "local/model": { input: 7, output: 3 }, "local/verifier": { input: 3, output: 2 } })
+  expect(metrics.cost.kind).toBe("known")
+  if (metrics.cost.kind === "known") expect(metrics.cost.amount).toBeCloseTo(0.000025, 12)
+  const missing = observation(0, { evidence: { sessions: sessions.slice(0, 1) } })
+  expect(computeMetrics(batch, [missing], [judge(missing)]).cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
 })

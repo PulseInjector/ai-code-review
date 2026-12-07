@@ -1,3 +1,4 @@
+import { redactFloor } from "./redact"
 import { createHash } from "node:crypto"
 import { canonicalJson, runUrl } from "./canonical-json"
 export { canonicalJson, compareExecutions, runUrl } from "./canonical-json"
@@ -74,7 +75,7 @@ export function canRebuildOwnedComment(body: string, identity: PullRequestIdenti
 }
 
 export function sanitizeCommentText(value: string): string {
-  const text = value.replaceAll("<!--", "<! -").replaceAll(PRODUCT_MARKER, "ai-code-review (marker removed)")
+  const text = redactFloor(value).replaceAll("<!--", "<! -").replaceAll(PRODUCT_MARKER, "ai-code-review (marker removed)")
     .replaceAll(STATE_TOKEN, "ai-code-review-state (marker removed)").replace(/\r\n?/gu, "\n").replace(/\n/gu, " ")
   return Array.from(text, (char) => {
     const code = char.codePointAt(0)!

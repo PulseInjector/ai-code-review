@@ -1,3 +1,4 @@
+import { lookupModelPrice } from "./model-routing"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
@@ -46,8 +47,9 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   try { connection = loadModelConfiguration(env) } catch { throw new Error("model environment configuration is invalid; check the four REVIEW_MODEL_* settings") }
   const prices = pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8")))
   const today = new Date().toISOString().slice(0, 10)
-  const price = prices.entries.filter((entry) => entry.providerId === connection.model.providerID && entry.modelId === connection.model.modelID && entry.effectiveDate <= today).sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate))[0]
-  return { status: "ready", suite: input.suite, out, store: location.root, configDigest: hashJson(config), caseIds: families.flatMap(({ cases }) => cases.filter(({ caseId }) => input.selection?.kind !== "case" || input.selection.id === caseId).map(({ caseId }) => caseId)), modelConfigured: true, priceCoverage: price ? { kind: "covered", effectiveDate: price.effectiveDate } : { kind: "unavailable", reason: "missing-price", accounting: "tokens-only" } }
+  const routes = [connection.routing.discovery, connection.routing.verification]
+  const covered = routes.map((route) => lookupModelPrice(prices, { providerId: route.providerId, modelId: route.id }, today))
+  return { status: "ready", suite: input.suite, out, store: location.root, configDigest: hashJson(config), caseIds: families.flatMap(({ cases }) => cases.filter(({ caseId }) => input.selection?.kind !== "case" || input.selection.id === caseId).map(({ caseId }) => caseId)), modelConfigured: true, priceCoverage: covered.every((price) => price !== null) ? { kind: "covered", effectiveDate: covered[0]!.effectiveDate } : { kind: "unavailable", reason: "missing-price", accounting: "tokens-only" } }
 }
 export async function pendingEvaluation(input: { batchId: string; location?: StoreLocation }) {
   const data = await readEvaluation(input.batchId, input.location)
@@ -198,8 +200,8 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
       return Array.from({ length: config.repeats }, (_, index) => (index % 2 ? [...arms].reverse() : arms).map((arm) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm, normal: roots.length === 0, roots, baseSha: entry.baseSha, headSha: entry.headSha }))).flat()
     }))
     const connection = loadModelConfiguration(env)
-    const batch = frozenBatchSchema.parse({ schemaVersion: 1, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
-      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), model: { providerId: connection.model.providerID, modelId: connection.model.modelID, endpoint: connection.model.baseURL.replace(/\/+$/u, "") }, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
+    const batch = frozenBatchSchema.parse({ schemaVersion: 2, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
+      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), routing: connection.routing, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
     await journal.append({ kind: "batch-started", batch: json(batch) })
     await exportViews(input.out, { "batch.json": batch }, false)
     const repositories = new Map<string, string>()

@@ -148,7 +148,7 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     ...options.files,
     ["report.md", renderMarkdown(result)],
     ["coverage.json", `${JSON.stringify(result.coverage, null, 2)}\n`],
-    ["timing.json", `${JSON.stringify({ ...options.timing, durationMs: result.durationMs, phases: runtime?.sessions.map(({ name, durationMs }) => ({ name, durationMs: durationMs ?? null })) ?? [] }, null, 2)}\n`],
+    ["timing.json", `${JSON.stringify({ ...options.timing, durationMs: result.durationMs, wallMs: result.durationMs, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, phases: runtime?.sessions.map(({ name, durationMs }) => ({ name, durationMs: durationMs ?? null })) ?? [] }, null, 2)}\n`],
     ["versions.json", `${JSON.stringify(result.versions, null, 2)}\n`],
     ["candidates.json", `${JSON.stringify(options.discovery?.candidates ?? options.candidates ?? [], null, 2)}\n`],
     ["verifications.json", `${JSON.stringify(options.discovery?.verifications ?? options.verifications ?? [], null, 2)}\n`],
@@ -157,7 +157,7 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     // and the cap that stopped further requests is recorded instead of hidden.
     ["requests.json", `${JSON.stringify(requestEvidence, null, 2)}\n`],
     ["sessions.json", `${JSON.stringify(runtime?.sessions ?? [], null, 2)}\n`],
-    ["usage.json", `${JSON.stringify(result.usage, null, 2)}\n`],
+    ["usage.json", `${JSON.stringify({ ...result.usage, phases: runtime?.sessions.map(({ name, modelId, usage }) => ({ phase: name, modelId: modelId ?? null, usage })) ?? [] }, null, 2)}\n`],
     ["cleanup.json", `${JSON.stringify(runtime?.cleanup ?? { hostClosed: false, forced: false, notStarted: true }, null, 2)}\n`],
     ["result.json", `${JSON.stringify(result, null, 2)}\n`],
   ]

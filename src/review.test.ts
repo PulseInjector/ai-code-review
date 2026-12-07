@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -20,7 +21,7 @@ afterAll(async () => { await rm(root, { recursive: true, force: true }) })
 
 const configuration = {
   apiKey: "test-key",
-  model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }),
 }
 const reference = { side: "head", path: "src/example/OrderService.java", startLine: 11, endLine: 11, excerpt: "      return null;" } satisfies Candidate["changeLocation"]
 const candidate: Candidate = {

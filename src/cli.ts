@@ -2,7 +2,7 @@ import type { ReviewInput } from "./context"
 import { relativePathSchema } from "./contracts"
 import { createBudget, systemClock, type ExecutionBudget } from "./budget"
 import { createGitHubReader, createGitHubPublisher, readExecutionContext } from "./github"
-import { modelRecordSchema } from "./handoff"
+import { resolveModelRouting } from "./model-routing"
 import { canonicalPrInputSchema, repositoryNameSchema } from "./identity"
 import { jobResultSchema, type JobResult } from "./pr-contracts"
 import type { PrReviewDependencies, ReviewCommandOutcome } from "./pr-review"
@@ -183,7 +183,7 @@ async function productionPrDependencies(command: PrCommand, budget: ExecutionBud
     github: createGitHubReader(env),
     execution: executionContext.execution,
     progress: (event) => stderr(JSON.stringify(event)),
-    modelIdentity: () => modelRecordSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, modelId: env.REVIEW_MODEL_ID, endpoint: env.REVIEW_MODEL_BASE_URL }),
+    modelIdentity: () => resolveModelRouting({ env }),
     model: () => loadModelConfiguration(env),
     budget,
     productCommit: await readProductCommit(),

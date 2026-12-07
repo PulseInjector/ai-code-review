@@ -198,7 +198,7 @@ for (const shape of ["reversed-chain", "diamond"] as const) {
   })
 }
 
-test("frozen C4 v1 frames, batch, observation and judgement preserve parsing and inputsDigest", async () => {
+test("historical frames remain intact while unsupported evaluation batch versions fail closed", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-frozen-wire-"))
   try {
     const snapshot = z.object({ reviewFrames: z.array(z.json()), evalFrames: z.array(z.json()), inputsDigest: z.string() }).parse(JSON.parse(await readFile(new URL("./testdata/history-wire.json", import.meta.url), "utf8")))
@@ -215,12 +215,12 @@ test("frozen C4 v1 frames, batch, observation and judgement preserve parsing and
     if (review?.kind !== "run-finished") throw new Error("missing historical review")
     expect(review.evidence.result.coverage).not.toHaveProperty("unpublishedCandidateIds")
     expect(hashJson(review.evidence.result)).toBe(review.evidence.resultDigest)
-    const data = await readEvaluation(batchId, location)
-    expect(data.observations[0]?.evidence).not.toHaveProperty("requests")
-    const report = await reportEvaluation({ batchId, location, out: join(scratch, "report") })
+    const stored = await readHistory({ location, query: { kind: "batch", batchId } })
+    expect(stored.issues).toEqual([])
+    expect(stored.records.some((event) => event.kind === "batch-started")).toBe(true)
+    await expect(readEvaluation(batchId, location)).rejects.toThrow("schemaVersion")
+    await expect(reportEvaluation({ batchId, location, out: join(scratch, "report") })).rejects.toThrow("schemaVersion")
     expect(snapshot.inputsDigest).toBe("1acf20123095be1ef7b2cc9c65e387208998df1663aa6a6d13b497f81cc75102")
-    expect(String(report.inputsDigest)).toBe(snapshot.inputsDigest)
-    expect(report.pendingAdjudications).toBe(0)
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
 

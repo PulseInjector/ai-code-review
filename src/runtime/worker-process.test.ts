@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "../model-routing"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -35,7 +36,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
     await mkdir(material)
     const options = {
       runDirectory: root, materialDirectory: material, apiKey: "proxy-test-key", timeoutMs: 8_000, cleanupGraceMs: 500,
-      model: { providerID: "test", modelID: "test-model", baseURL: "http://review-model.invalid/v1" },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://review-model.invalid/v1", REVIEW_MODEL_ID: "test-model" } }),
       phaseValidation: { changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover through the configured proxy." }],
     }
@@ -100,7 +101,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
       await writeFile(join(material, "head/change.txt"), "change\n")
       const result = await runIsolatedWorker({
         runDirectory: root, materialDirectory: material, apiKey: "submission-test-key",
-        model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
         prompts: [{ name: "discover", text: "Discover the change through the result tool." }],
       })
@@ -161,7 +162,7 @@ test("validated empty discovery skips all verify sessions and requests, using sc
     await mkdir(material)
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "structured-test-key",
-      model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       phaseValidation: { changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover structured result" }, { name: "verify", text: "Verify structured result" }],
     })
@@ -205,7 +206,7 @@ test("nonempty discovery still verifies every candidate in ordinary four-item ba
     await writeFile(join(material, "head/change.txt"), "change\n")
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "nonempty-batch-key",
-      model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })
@@ -230,7 +231,7 @@ for (const scenario of ["failed", "malformed"] as const) {
     try {
       await mkdir(material)
       const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "invalid-discovery-key",
-        model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         phaseValidation: { changedHeadPaths: [], includedFiles: [] },
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
       })
@@ -255,7 +256,7 @@ test("a stalled model worker exits within the parent deadline and retains unknow
     const started = Date.now()
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material,
-      model: { providerID: "test", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "stalled" },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "stalled" } }),
       apiKey: "timeout-sentinel-key", timeoutMs: 8_000, cleanupGraceMs: 500,
       // The explicit plan leaves the two-second model admission minimum room inside the analysis
       // window, so the stalled request really reaches the provider before the deadline fires.
@@ -316,7 +317,7 @@ setInterval(() => {}, 1_000)
 `)
       const result = await runIsolatedWorker({
         runDirectory: root, materialDirectory: material, apiKey: "test-key", phaseDeadlines,
-        model: { providerID: "test", modelID: "hung", baseURL: "http://127.0.0.1:9/v1" },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "hung" } }),
         prompts: [{ name: "discover", text: "Discover" }, { name: "verify", text: "Verify" }],
       }, { workerPath: script, clock: deadlineClock })
       expect(result).toMatchObject({
@@ -350,7 +351,7 @@ await import(${JSON.stringify(workerPath)})
 `)
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "late-model-key",
-      model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
       phaseValidation: { changedHeadPaths: [], includedFiles: [] },
     }, { workerPath: script, clock: deadlineClock })
@@ -416,7 +417,7 @@ await import(${JSON.stringify(workerPath)})
 `)
       pending = runIsolatedWorker({
         runDirectory: root, materialDirectory: material, apiKey: "late-validation-key", phaseDeadlines,
-        model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
         phaseValidation: { changedHeadPaths: [location.path], includedFiles: [location, evidence].map(({ side, path }) => ({ side, path })) },
       }, { workerPath: script, clock: deadlineClock })
@@ -483,7 +484,7 @@ test("a rejected model citation keeps its bounded raw phase output for replay", 
     const started = Date.now()
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "invalid-citation-test-key",
-      model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       phaseDeadlines: {
         prepareInitEpochMs: started + 5_000, discoveryEpochMs: null, analysisStopEpochMs: started + 20_000,
         workerKillEpochMs: started + 25_000, finalEpochMs: started + 26_000,
@@ -548,7 +549,7 @@ setInterval(() => {}, 1_000)
 `, { mode: 0o600 })
     pending = runIsolatedWorker({
       runDirectory: root, materialDirectory: material,
-      model: { providerID: "test", baseURL: "http://127.0.0.1:9/v1", modelID: "hung" },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "hung" } }),
       apiKey: "test-key", prompts: [{ name: "smoke", text: "Reply OK." }],
       phaseDeadlines,
     }, { clock, workerPath: script })
@@ -618,7 +619,7 @@ test("the installed SDK corrects a foreign root-cause match in the same verifica
   } })
   try {
     const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, timeoutMs: 60_000,
-      apiKey: "local-match-key", model: { providerID: "scripted", modelID: "match", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      apiKey: "local-match-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "match" } }),
       phaseValidation: { changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
       prompts: [{ name: "discover", text: "Find defects." }, { name: "verify", text: "Independent matching phase. Verify the candidate and match the retained root." }],
     })
