@@ -108,11 +108,13 @@ Mutation replacements require exactly one source match. If a refactor breaks a r
 
 ## Coverage record
 
-- Sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
+- Sync commit: `ce1543ef8af62e05246f10c3481235cccca5714a`.
+- C6 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass.
+- Previous sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
 - Previous recorded baseline: `d63f9a102a5451ba2ed5e785c05dfdcfdafbe916`. The model also changed in `66c01979057067f8238df922379d86540728e587`, without moving that baseline to the checked commit.
 - Covered-code commits read since that baseline: `66c01979057067f8238df922379d86540728e587`, `cc95829408e283a6c01f52986b9309fdbddc5a30`, `0e51192afba78e8af1bb7ff9d438baf8e56c2a6e`, and `80278fa9b083decb1033ce8df86c1d4e0fa6483c`.
 - The source at `3a620b9289527918f218621f75c343f36ef8fc9e` was checked first. Concurrent documentation-only commit `5bdd14de7ec38b9103a9d34eb3c1691203a03088` was then inspected and changes no covered source, model, or runner.
-- Model files: `RequestPolicy.tla`, `RequestPolicy.cfg`, `RequestPolicy-phase.cfg`, and `RequestPolicy-broken.cfg`.
+- Model files: `RequestPolicy.tla`, `RequestPolicy.cfg`, `RequestPolicy-phase.cfg`, `RequestPolicy-broken.cfg`, `ConcurrentSessions.tla`, and `ConcurrentSessions.cfg`.
 - Runner: [`scripts/check-request-policy-model.ts`](../../../scripts/check-request-policy-model.ts).
 - Maintenance outcome: **updated**. The old model passed on a stale description. The updated normal configurations and real hooks pass. All deliberate defects produce their expected failures. No product bug was found within this scope.
 
