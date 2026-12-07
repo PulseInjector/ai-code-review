@@ -1,3 +1,5 @@
+import { mergeDiscovery, specialistSessionName, specialistSessionNameSchema, type SpecialistObservation } from "../orchestration"
+import { openSessionEventBus, type SessionEventBus } from "./session-events"
 import { createHash } from "node:crypto"
 import { OpenCode } from "@opencode/sdk"
 import type { SessionMessageInfo } from "@opencode/client"
@@ -193,7 +195,10 @@ async function runSession(options: {
   stopped: () => "interrupted" | "read-budget-exhausted"
   phase: PhaseState
   policy: RequestPolicy
-  reportSubmission: (submission: Submission) => void
+  registerSession: (sessionId: string) => void
+  reportSubmission: (sessionId: string, submission: Submission) => void
+  eventBus: SessionEventBus
+  maxSteps: 6 | 12
   reviewOutput: ReturnType<typeof createReviewOutput>
   reviewPhase?: ReviewPhase
   now?: () => number
@@ -202,11 +207,11 @@ async function runSession(options: {
   const now = options.now ?? (() => Date.now())
   const route = input.routing[phase.phase === "discovery" ? "discovery" : prompt.name.startsWith("recheck-") ? "recheck" : "verification"]
   const session = await host.sessions.create({
-    location: { directory: input.materialDirectory }, model: { providerID: route.providerId, id: route.id }, permissions: readOnlyPermissions(prompt.name),
+    location: { directory: input.materialDirectory }, agent: options.maxSteps === 6 ? "review-trivial" : "build", model: { providerID: route.providerId, id: route.id }, permissions: readOnlyPermissions(prompt.name),
   })
   const sessionID = session.id
-  const eventController = new AbortController()
-  const iterator = host.events.subscribe({ types: ["session.status"], signal: eventController.signal })[Symbol.asyncIterator]()
+  policy.register({ sessionId: sessionID, phase })
+  options.registerSession(sessionID)
   let settleInterrupt: (() => void) | undefined
   const interruption = new Promise<void>((resolve) => { settleInterrupt = resolve })
   let interruptRequested = false
@@ -229,15 +234,6 @@ async function runSession(options: {
     if (options.reviewPhase) releaseOutput = options.reviewOutput.bind(sessionID, { phase: options.reviewPhase, signal, deadlineEpochMs: phase.deadlineEpochMs })
     if (signal.aborted) onAbort()
     if (interruptRequested) return interruptedResult()
-    // Advancing the lazy stream and observing server.connected proves subscription before the prompt.
-    while (true) {
-      const connected = await Promise.race([iterator.next(), interruption.then(() => undefined)])
-      if (!connected) return interruptedResult()
-      if (connected.done) throw new Error("SDK event stream closed before connecting")
-      if (connected.value.type === "server.connected") break
-    }
-    let nextEvent = iterator.next().catch(() => undefined)
-    let streamOpen = true
     // The baseline read happens before submission, so recovery can tell a new user message from
     // every message that already existed.
     const baselineUserIds = (await listMessages(host, sessionID))
@@ -249,7 +245,7 @@ async function runSession(options: {
       timeoutCode: stageTimeoutCode(phase.phase),
       interrupted: interruption,
       isStopped: () => interruptRequested,
-      report: reportSubmission,
+      report: (submission) => reportSubmission(sessionID, submission),
       now,
     })
     if (submitted.kind === "stopped") return interruptedResult()
@@ -290,21 +286,11 @@ async function runSession(options: {
         return { name: prompt.name, sessionID, status: "timeout", error: "the phase deadline elapsed before the session settled",
           code: stageTimeoutCode(phase.phase), usage }
       }
-      // After interruption continue reading the durable terminal message until the parent deadline.
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        const event = await Promise.race([...(streamOpen ? [nextEvent] : []), new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), 1000)
-        })])
-        if (event?.done) streamOpen = false
-        else if (event) nextEvent = iterator.next().catch(() => undefined)
-      } finally { if (timer) clearTimeout(timer) }
+      await options.eventBus.wait(sessionID, signal)
     }
   } finally {
     releaseOutput()
     signal.removeEventListener("abort", onAbort)
-    eventController.abort()
-    await iterator.return?.()
   }
 }
 
@@ -328,6 +314,7 @@ export async function runRuntime(
   createHost = OpenCode.create,
 ): Promise<RuntimeResult> {
   const controller = new AbortController()
+  const discoveryController = new AbortController()
   let stopped: "interrupted" | "read-budget-exhausted" = "interrupted"
   const budget = emptyReadBudget()
   const ledger = emptyRequestLedger()
@@ -338,21 +325,20 @@ export async function runRuntime(
   )
   signal.addEventListener("abort", forwardAbort, { once: true })
   if (signal.aborted) forwardAbort()
-  let submission: Submission = { kind: "not-submitted" }
+  const submissions: RuntimeResult["submissions"] = []
+  let eventBus: SessionEventBus | undefined
   let checkpointSequence = 0
   const sessions: PhaseResult[] = []
   const cleanup: RuntimeResult["cleanup"] = { hostClosed: false, forced: false }
   let host: OpenCode.Interface | undefined
   let outcome: RuntimeResult | undefined
   const emitProgress = () => {
-    const checkpoint = { sessions: [...sessions], readBudget: budget, cleanup: { ...cleanup }, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: { ...echoedDeadlines } }
+    const checkpoint = { sessions: [...sessions], readBudget: budget, cleanup: { ...cleanup }, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, phaseDeadlines: { ...echoedDeadlines } }
     if (outcome) onProgress({ kind: "terminal", record: { ...outcome, ...checkpoint } })
     else onProgress({ kind: "running", record: { ...checkpoint, usage: unknownUsage("active session usage is not settled") } })
   }
   let phaseActive = false
-  const interruptDiscovery = () => {
-    if (phaseActive && phaseState.phase === "discovery") controller.abort("discovery-timeout")
-  }
+  const interruptDiscovery = () => discoveryController.abort("discovery-timeout")
   discoveryDeadline?.addEventListener("abort", interruptDiscovery, { once: true })
   // The abandoned create settles after the run gave up on it; closing it then is best effort and
   // prevents an unresolved host from outliving the worker's own exit.
@@ -372,7 +358,6 @@ export async function runRuntime(
     if (!process.env.OPENAI_API_KEY?.trim()) throw new RuntimeClassifiedError("model-auth", "model API key must be nonempty")
     const policy = createRequestPolicyPlugin({
       ledger,
-      phase: () => phaseState,
       onChange: emitProgress,
       limits: input.phaseDeadlines.requestLimits ?? requestLimits,
     })
@@ -384,7 +369,7 @@ export async function runRuntime(
       config: {
         directory: input.configDirectory, project: false, claude: false,
         content: JSON.stringify({
-          permissions: readOnlyPermissions(), agents: { build: { steps: 12 } },
+          permissions: readOnlyPermissions(), agents: { build: { steps: 12 }, "review-trivial": { steps: 6 } },
           experimental: { background_compaction: false },
           plugins: ["-opencode.config.instruction"], snapshots: false, share: "disabled", lsp: false, formatter: false,
           providers: { [input.routing.discovery.providerId]: { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: input.routing.discovery.endpoint, apiKey: "{env:OPENAI_API_KEY}" }, models: Object.fromEntries([...new Set([input.routing.discovery.id, input.routing.verification.id])].map((id) => [id, {}])) } },
@@ -413,10 +398,12 @@ export async function runRuntime(
       throw new RuntimeClassifiedError("runtime-init", "runtime initialization exceeded the preparation deadline")
     }
     // The first phase is a durable phase transition, so the initialization timer ends here.
+    eventBus = await Promise.race([openSessionEventBus(host), initDeadline])
     clearInitTimer()
     let previousOutput: string | undefined
     let discovered: Candidate[] | undefined
     let unstarted = false
+    let discoveryUnavailable = false
     let fatal = false
     const validation = input.phaseValidation ?? { changedHeadPaths: [], includedFiles: [] }
     const limits = input.phaseDeadlines.requestLimits ?? requestLimits
@@ -429,15 +416,16 @@ export async function runRuntime(
       const kind = reviewPhase?.name === "discover" ? "discovery" : "verification"
       const activeDeadline = Math.min(deadline, input.phaseDeadlines.analysisStopEpochMs,
         batch ? Date.now() + limits.batchMs : deadline)
-      phaseState = { phase: kind, deadlineEpochMs: activeDeadline }
-      submission = { kind: "not-submitted" }
+      const phase: PhaseState = { phase: kind, deadlineEpochMs: activeDeadline }
+      phaseState = phase
       emitProgress()
       phaseActive = true
       const phaseStarted = Date.now()
       const attempted = await withinDeadline((deadlineSignal) => runSession({ host: host!, input, prompt,
-        signal: AbortSignal.any([controller.signal, deadlineSignal]), stopped: () => stopped,
-        phase: phaseState, policy, reviewOutput, reviewPhase,
-        reportSubmission: (value) => { submission = value; emitProgress() } }), activeDeadline)
+        signal: AbortSignal.any([controller.signal, deadlineSignal, ...(kind === "discovery" ? [discoveryController.signal] : [])]), stopped: () => stopped,
+        phase, policy, reviewOutput, reviewPhase, eventBus: eventBus!, maxSteps: kind === "discovery" && input.discovery?.plan.kind === "monolithic" ? input.discovery.plan.maxSteps : 12,
+        registerSession: (sessionId) => { submissions.push({ name: prompt.name, sessionId, submission: { kind: "not-submitted" } }); emitProgress() },
+        reportSubmission: (sessionId, value) => { const registration = submissions.find((item) => item.sessionId === sessionId); if (!registration) throw new Error("unregistered prompt submission"); registration.submission = value; emitProgress() } }), activeDeadline)
       let result: PhaseResult = attempted.kind === "completed" ? attempted.value : {
         name: prompt.name, status: "timeout", code: stageTimeoutCode(kind),
         error: "the session exceeded its batch or stage deadline", usage: unknownUsage("session did not settle before its deadline"),
@@ -446,7 +434,7 @@ export async function runRuntime(
         const { text, ...phase } = result
         try {
           const checked = await withinDeadline(async () => {
-            if (reviewPhase?.name === "discover") discovered = await validateDiscoveryText(text, validation, input.materialDirectory)
+            if (reviewPhase?.name === "discover") { const candidates = await validateDiscoveryText(text, validation, input.materialDirectory); if (prompt.name === "discover") discovered = candidates }
             if (reviewPhase?.name === "verify") await validateVerificationText(text, reviewPhase.candidates, validation, input.materialDirectory)
             if (reviewPhase?.name === "recheck") await validateRecheckValue(JSON.parse(text), reviewPhase.due, reviewPhase.snapshot, validation, input.materialDirectory)
           }, activeDeadline)
@@ -457,7 +445,10 @@ export async function runRuntime(
         }
       }
       phaseActive = false
-      if (result.status !== "complete" && !recoverableFailureCodes.has(result.code)) fatal = true
+      if (result.status !== "complete" && (!specialistSessionNameSchema.safeParse(prompt.name).success ? !recoverableFailureCodes.has(result.code) : ["model-auth", "model-config", "model-refusal"].includes(result.code))) {
+        fatal = true
+        discoveryController.abort("fatal-discovery")
+      }
       sessions.push({ ...result, modelId: input.routing[kind === "discovery" ? "discovery" : "verification"].id, sessionRole: prompt.name, durationMs: Date.now() - phaseStarted })
       emitProgress()
       return result
@@ -484,6 +475,22 @@ export async function runRuntime(
             { name: "verify", candidates }, input.phaseDeadlines.analysisStopEpochMs, true)
           if (!result) break
         }
+      } else if (prompt.name === "discover" && input.discovery?.plan.kind === "specialists") {
+        const group = input.discovery
+        const settled = await Promise.allSettled(group.jobs.map((job) => runPhase({ name: specialistSessionName(job.role), text: job.text }, { name: "discover" },
+          input.phaseDeadlines.discoveryEpochMs ?? input.phaseDeadlines.analysisStopEpochMs, false)))
+        const observations: SpecialistObservation[] = []
+        for (const [index, slot] of settled.entries()) {
+          const job = group.jobs[index]!
+          if (slot.status === "rejected") sessions.push({ name: specialistSessionName(job.role), modelId: input.routing.discovery.id,
+            sessionRole: job.role, status: "failed", code: "model-format", error: boundedErrorText(slot.reason), usage: unknownUsage("specialist did not settle") })
+          const result = slot.status === "fulfilled" ? slot.value : undefined
+          if (result?.status === "complete") observations.push({ kind: "complete", role: job.role, candidates: await validateDiscoveryText(result.text, validation, input.materialDirectory) })
+          else observations.push({ kind: "incomplete", role: job.role, cause: !result ? "not-started" : result.code === "request-budget" ? "request-limit" : result.status === "timeout" ? "timeout" : "invalid-output", message: result ? result.error : "specialist did not return a result" })
+        }
+        const merge = mergeDiscovery({ snapshot: group.snapshot, planned: group.plan, observations })
+        discovered = observations.some(({ kind }) => kind === "complete") ? merge.candidates : undefined
+        if (!discovered) { unstarted = true; discoveryUnavailable = true }
       } else {
         const result = await runPhase({ ...prompt, text: resolvePhasePrompt(prompt.text, previousOutput) },
           prompt.name === "discover" ? { name: "discover" } : undefined,
@@ -495,22 +502,23 @@ export async function runRuntime(
     await runOld(input.phaseDeadlines.analysisStopEpochMs)
     unstarted ||= oldIndex < oldBatches.length
     const failures = sessions.filter((session): session is Exclude<PhaseResult, { status: "complete" }> => session.status !== "complete")
-    const failed = failures.find(({ code }) => !recoverableFailureCodes.has(code)) ?? failures[0]
-    if (failed) outcome = { status: failed.status, error: failed.error, code: failed.code, sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
+    const relevant = failures.filter((session) => !specialistSessionNameSchema.safeParse(session.name).success || ["model-auth", "model-config", "model-refusal"].includes(session.code))
+    const failed = relevant.find(({ code }) => !recoverableFailureCodes.has(code)) ?? relevant[0] ?? (discoveryUnavailable ? failures[0] : undefined)
+    if (failed) outcome = { status: failed.status, error: failed.error, code: failed.code, sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, phaseDeadlines: echoedDeadlines }
     else if (unstarted || input.prompts.some((prompt) =>
-      !(prompt.name === "verify" && discovered?.length === 0) && !sessions.some((session) => session.name === prompt.name))) {
+      !(prompt.name === "verify" && discovered?.length === 0) && !(prompt.name === "discover" && input.discovery?.plan.kind === "specialists" && discovered !== undefined) && !sessions.some((session) => session.name === prompt.name))) {
       // The loop stopped before a phase could start. A time-based stop is the stage timeout of
       // the phase that never ran; an abort carries the stop reason the tool budget recorded.
       const timedOut = !controller.signal.aborted
       outcome = {
         status: timedOut ? "timeout" : stopped,
         error: timedOut ? "the analysis stop was reached before every phase could run" : "runtime stopped before all sessions completed",
-        code: timedOut ? "verification-timeout" : budget.exhausted ? "read-budget" : "run-interrupted",
+        code: timedOut ? discoveryUnavailable ? "discovery-timeout" : "verification-timeout" : budget.exhausted ? "read-budget" : "run-interrupted",
         sessions, usage: unknownUsage("remaining sessions were not run"), readBudget: budget, cleanup,
-        checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines,
+        checkpointSequence: ++checkpointSequence, submissions, requests: ledger, phaseDeadlines: echoedDeadlines,
       }
     }
-    else outcome = { status: "complete", sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
+    else outcome = { status: "complete", sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, phaseDeadlines: echoedDeadlines }
   } catch (error) {
     // A failed run no longer waits on its pending SDK create: when it settles later, the abandoned
     // host closes instead of keeping the worker's event loop alive.
@@ -518,7 +526,7 @@ export async function runRuntime(
     const message = boundedErrorText(error)
     const code = error instanceof RuntimeClassifiedError ? error.code
       : phaseActive || sessions.length === 0 ? "runtime-init" : validationFailureCode(message)
-    outcome = { status: "failed", error: message, code, sessions, usage: !phaseActive && sessions.length ? sumUsage(sessions) : unknownUsage("runtime failed before usage settled"), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
+    outcome = { status: "failed", error: message, code, sessions, usage: !phaseActive && sessions.length ? sumUsage(sessions) : unknownUsage("runtime failed before usage settled"), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, phaseDeadlines: echoedDeadlines }
   } finally {
     signal.removeEventListener("abort", forwardAbort)
     discoveryDeadline?.removeEventListener("abort", interruptDiscovery)
@@ -527,6 +535,7 @@ export async function runRuntime(
     try { emitProgress() }
     finally {
       try {
+        await eventBus?.close()
         if (host) { await host.close(); cleanup.hostClosed = true }
       } catch (error) {
         cleanup.closeFailure = boundedErrorText(error)

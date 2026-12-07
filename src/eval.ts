@@ -1,3 +1,4 @@
+import { type DiscoveryPolicy } from "./orchestration"
 import { lookupModelPrice } from "./model-routing"
 import { randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
@@ -9,11 +10,11 @@ import { openJournal, readHistory, resolveStoreLocation, type StoreLocation } fr
 import { runReview } from "./review"
 import { loadModelConfiguration } from "./runtime/worker-process"
 import { historyUsageSchema } from "./history-wire"
-import { hashProductSources, hashPromptTemplates } from "./product-identity"
+import { hashProductSources, hashPromptTemplates, hashSpecialistRegistry } from "./product-identity"
 import { redactFloor } from "./redact"
 import { selectDisplayCandidates } from "./contracts"
 import { executeReview } from "./review-engine"
-import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationBodySchema, observationSchema, pricesSchema, renderMetricSummary, resolveJudgements, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
+import { compareMetrics, compareControlB, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationBodySchema, observationSchema, pricesSchema, renderMetricSummary, resolveJudgements, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
 
 const root = join(import.meta.dir, "..")
 const json = (value: unknown) => z.json().parse(value)
@@ -57,7 +58,7 @@ export async function pendingEvaluation(input: { batchId: string; location?: Sto
   const claims = data.batch.schedule.flatMap((slot) => {
     const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)
     if (!observation) return []
-    return observation.candidates.flatMap((candidate) => {
+    return [...observation.candidates, ...observation.candidateCap].flatMap((candidate) => {
       const currentTips = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
       if (currentTips.length === 1) return []
       return [{ batchId: input.batchId, observationId: observation.observationId, observationDigest: observation.digest, candidateId: candidate.id, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, displayed: observation.displayedIds.includes(candidate.id), status: currentTips.length === 0 ? "unadjudicated" : "conflicting", currentTips: currentTips.map(({ judgementId }) => judgementId).sort(), candidate }]
@@ -127,7 +128,7 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
   for (const judgement of input.judgements) {
     const observation = input.observations.find(({ observationId }) => observationId === judgement.observationId)
     const slot = input.batch.schedule.find(({ observationId }) => observationId === judgement.observationId)
-    if (judgement.batchId !== input.batch.batchId || !observation || observation.digest !== judgement.observationDigest || !observation.candidates.some(({ id }) => id === judgement.candidateId)) throw new Error("judgement references an unknown observation or candidate")
+    if (judgement.batchId !== input.batch.batchId || !observation || observation.digest !== judgement.observationDigest || ![...observation.candidates, ...observation.candidateCap].some(({ id }) => id === judgement.candidateId)) throw new Error("judgement references an unknown observation or candidate")
     if (judgement.decision === "tp" && judgement.knownInFrozenTruth !== slot!.roots.some(({ rootId }) => rootId === judgement.rootId)) throw new Error("judgement frozen-root classification mismatch")
   }
   computeMetrics(input.batch, input.observations, input.judgements)
@@ -135,7 +136,7 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
 function evaluationViews(data: Awaited<ReturnType<typeof readEvaluation>>) {
   const metrics = computeMetrics(data.batch, data.observations, data.judgements)
   const byArm = Object.fromEntries([...new Set(data.batch.schedule.map(({ arm }) => arm))].map((arm) => [arm, computeMetrics(data.batch, data.observations, data.judgements, arm)]))
-  return { metrics, files: { "batch.json": data.batch, "cases.jsonl": data.observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + "\n", "metrics.json": { ...metrics, byArm }, "summary.md": renderMetricSummary(metrics) + Object.entries(byArm).map(([arm, report]) => `\n## ${arm}\n\n${renderMetricSummary(report).replace("# Evaluation report\n", "")}`).join("") } }
+  return { metrics, files: { "batch.json": data.batch, "cases.jsonl": data.observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + "\n", "metrics.json": { ...metrics, byArm, controlB: compareControlB(data.batch, data.observations, data.judgements) }, "summary.md": renderMetricSummary(metrics) + Object.entries(byArm).map(([arm, report]) => `\n## ${arm}\n\n${renderMetricSummary(report).replace("# Evaluation report\n", "")}`).join("") } }
 }
 export async function reportEvaluation(input: { batchId: string; out: string; location?: StoreLocation }) {
   const { metrics, files } = evaluationViews(await readEvaluation(input.batchId, input.location))
@@ -194,14 +195,14 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
     if (input.suite === "acceptance") await journal.append({ kind: "acceptance-observed", batchId, at, truthDigest: catalog.truthDigests.acceptance })
     const truths = await Promise.all(catalog.families.filter((family) => family.suite === input.suite).map(readFamilyTruth))
     if (hashJson(truths) !== catalog.truthDigests[input.suite]) throw new Error("truth changed since the catalog was frozen")
-    const arms = config.experiment === "standard" ? ["standard"] : config.experiment === "control-a-paired" ? ["paired-a", "paired-b"] : ["full-a", "full-b"]
+    const arms = config.experiment === "control-b" ? ["monolithic", "forced-specialists", "tiered-specialists"] : config.experiment === "standard" ? ["standard"] : config.experiment === "control-a-paired" ? ["paired-a", "paired-b"] : ["full-a", "full-b"]
     const schedule = families.flatMap((family) => family.cases.filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id).flatMap((entry) => {
       const roots = truths.find((truth) => truth.familyId === family.familyId)!.cases.find(({ caseId }) => caseId === entry.caseId)!.roots
       return Array.from({ length: config.repeats }, (_, index) => (index % 2 ? [...arms].reverse() : arms).map((arm) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm, normal: roots.length === 0, roots, baseSha: entry.baseSha, headSha: entry.headSha }))).flat()
     }))
     const connection = loadModelConfiguration(env)
-    const batch = frozenBatchSchema.parse({ schemaVersion: 2, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
-      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), routing: connection.routing, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
+    const batch = frozenBatchSchema.parse({ schemaVersion: 3, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
+      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), routing: connection.routing, registryDigest: await hashSpecialistRegistry(), budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
     await journal.append({ kind: "batch-started", batch: json(batch) })
     await exportViews(input.out, { "batch.json": batch }, false)
     const repositories = new Map<string, string>()
@@ -211,22 +212,24 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
       deps.progress?.({ batchId, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, event: "start", status: null })
       await journal.append({ kind: "observation-intent", batchId, observationId: slot.observationId, at: new Date().toISOString() })
       const started = Date.now(), runId = randomUUID()
+      const discovery: DiscoveryPolicy = slot.arm === "monolithic" || slot.arm === "forced-specialists" ? { kind: slot.arm }
+        : slot.arm === "tiered-specialists" ? { kind: "tiered-specialists", classifierVersion: "scope-v1" } : config.discovery
       const pairKey = `${slot.caseId}:${slot.repeat}`
       let body: z.infer<typeof observationBodySchema>
       try {
         const cached = paired.get(pairKey)
         if (cached) body = { ...cached, observationId: slot.observationId }
         else if (slot.arm === "full-a") {
-          const outcome = await executeReview({ purpose: "eval-discovery-observation", input: { repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, options: { runId, model: () => connection }, experiment: { batchId, observationId: slot.observationId } })
+          const outcome = await executeReview({ purpose: "eval-discovery-observation", input: { repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, options: { runId, model: () => connection, discovery }, experiment: { batchId, observationId: slot.observationId } })
           const evidence = outcome.evidence, selection = selectDisplayCandidates(evidence.candidates)
           body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: outcome.terminal === "complete" && selection.cappedIds.length ? "partial" : outcome.terminal, failureCode: outcome.failureCode, candidates: evidence.candidates, verifications: [], displayedIds: outcome.terminal === "failed" ? [] : selection.displayed.map(({ id }) => id), duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds, candidateCap: [], candidateDigest: evidence.discoveryDigest, wallMs: evidence.durationMs, sessionWorkMs: evidence.runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: evidence.runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: evidence.usage, physicalUsage: evidence.usage, evidence: json(evidence), rechecks: [] }
         } else {
-        const run = await (deps.review ?? runReview)({ repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, { runId, model: () => connection })
+        const run = await (deps.review ?? runReview)({ repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, { runId, model: () => connection, discovery })
         const candidates = run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications = run.discovery?.verifications ?? run.failure?.verifications ?? []
         const runtime = run.discovery?.runtime ?? run.failure?.runtime
         const truncated = ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "")
-        const replay = Object.fromEntries(await Promise.all(["configuration.json", "timing.json", "coverage.json", "versions.json"].map(async (name) => [name, JSON.parse(await readFile(join(run.runDirectory, name), "utf8"))])))
-        body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: run.discovery?.duplicateCandidateIds ?? [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null, cleanup: runtime?.cleanup ?? null, submission: runtime?.submission ?? null, requests: runtime?.requests ?? null }), rechecks: [] }
+        const replay = Object.fromEntries(await Promise.all(["configuration.json", "timing.json", "coverage.json", "versions.json", "discovery-merge.json"].map(async (name) => [name, JSON.parse(await readFile(join(run.runDirectory, name), "utf8"))])))
+        body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: run.discovery?.duplicateCandidateIds ?? [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: run.discovery?.merge?.dispositions.flatMap((item) => item.kind === "candidate-cap" ? [item.candidate] : []) ?? [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null, cleanup: runtime?.cleanup ?? null, submissions: runtime?.submissions ?? [], requests: runtime?.requests ?? null }), rechecks: [] }
         if (config.experiment === "control-a-paired") paired.set(pairKey, body)
         }
         if (slot.arm === "paired-a" && body.evidence !== null && typeof body.evidence === "object" && "sessions" in body.evidence) {
@@ -255,7 +258,7 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
     await journal.close()
     const metrics = computeMetrics(batch, observations, [])
     const byArm = Object.fromEntries([...new Set(batch.schedule.map(({ arm }) => arm))].map((arm) => [arm, computeMetrics(batch, observations, [], arm)]))
-    await exportViews(input.out, { "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": "", "metrics.json": { ...metrics, byArm }, "summary.md": renderMetricSummary(metrics) }, false)
+    await exportViews(input.out, { "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": "", "metrics.json": { ...metrics, byArm, controlB: compareControlB(batch, observations, []) }, "summary.md": renderMetricSummary(metrics) }, false)
     return { batchId, status, scheduled: batch.schedule.length, completed: observations.length, failed, unfinished: 0, pendingAdjudications: metrics.pendingAdjudications, out: resolve(input.out), history: { kind: "committed" }, exitCode: failed ? 1 : 0 }
   } catch (error) { await journal.close().catch(() => {}); throw error }
 }

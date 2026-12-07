@@ -378,3 +378,13 @@ test("a fatal setup outcome is durable before the SDK host closes", async () => 
     await rm(root, { recursive: true, force: true })
   }
 }, 15_000)
+
+test("the shared read arbiter admits the exact 512 KiB boundary and no byte beyond it", async () => {
+  const budget = emptyReadBudget()
+  const chunk = "x".repeat(32 * 1024)
+  const delivered = await Promise.all(Array.from({ length: 16 }, async () => applyReadBudget(chunk, defaultReadLimits, budget)))
+  expect(delivered.reduce((sum, value) => sum + Buffer.byteLength(value), 0)).toBe(512 * 1024)
+  expect(budget.consumedBytes).toBe(512 * 1024)
+  expect(budget.exhausted).toBe(true)
+  expect(applyReadBudget("one byte too many", defaultReadLimits, budget)).toBe("")
+})

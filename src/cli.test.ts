@@ -116,7 +116,7 @@ test("empty verified review persists discovery-only report, timing, usage and v1
       localReview: (input, options) => runReview(input, { ...options, runWorker: async (worker) => {
         expect(worker.prompts.map(({ name }) => name)).toEqual(["discover", "verify"])
         return { status: "complete", sessions, usage: sessions[0]!.usage, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
-          checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+          checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
       } }),
     })
     expect(exit).toBe(0)
@@ -128,7 +128,7 @@ test("empty verified review persists discovery-only report, timing, usage and v1
     const json = async (name: string) => JSON.parse(await readFile(join(out, name), "utf8"))
     expect(await json("sessions.json")).toEqual(sessions)
     expect((await json("timing.json")).phases).toEqual([{ name: "discover", durationMs: 17 }])
-    expect(await json("usage.json")).toEqual(sessions[0]!.usage)
+    expect(await json("usage.json")).toEqual({ ...sessions[0]!.usage, phases: [{ phase: "discover", modelId: null, usage: sessions[0]!.usage }] })
     expect(await json("coverage.json")).toEqual(summary.result.coverage)
     expect(await json("versions.json")).toEqual(summary.result.versions)
     expect(summary.result.versions.discoverPrompt).toMatch(/^[a-f0-9]{64}$/u)
@@ -172,7 +172,7 @@ for (const terminal of ["timed-out-review", "early-failure"] as const) {
         env, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
         localReview: async (input, options) => {
           if (terminal === "early-failure") { Date.now = () => now() + RUNTIME_TIMEOUT_MS; throw new Error("preparation used the full budget") }
-          const run = await runReview(input, { ...options, runWorker: async (worker) => ({ status: "timeout", code: "discovery-timeout", error: "scripted review deadline", sessions: [], usage: { kind: "unknown", reason: "deadline" }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 0, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }) })
+          const run = await runReview(input, { ...options, runWorker: async (worker) => ({ status: "timeout", code: "discovery-timeout", error: "scripted review deadline", sessions: [], usage: { kind: "unknown", reason: "deadline" }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 0, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }) })
           Date.now = () => now() + RUNTIME_TIMEOUT_MS
           return run
         },

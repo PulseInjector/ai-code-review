@@ -106,7 +106,7 @@ describe("the boundary matrix drives orchestration", () => {
         readBudget: emptyReadBudget(),
         cleanup: { hostClosed: true, forced: false },
         checkpointSequence: 1,
-        submission: { kind: "not-submitted" },
+        submissions: [],
         requests: { records: [], capped: false },
         phaseDeadlines: null,
       }
@@ -118,7 +118,7 @@ describe("the boundary matrix drives orchestration", () => {
       readBudget: emptyReadBudget(),
       cleanup: { hostClosed: true, forced: false },
       checkpointSequence: 1,
-      submission: { kind: "not-submitted" },
+      submissions: [],
       requests: { records: [], capped: false },
       phaseDeadlines: null,
     }

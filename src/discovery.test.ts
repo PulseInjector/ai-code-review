@@ -46,7 +46,7 @@ function runtimeResult(discoveryText: string, verificationText: string): Runtime
     usage: { kind: "known", inputTokens: 20, outputTokens: 20 },
     readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] },
     cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
 
@@ -199,5 +199,27 @@ test("the parent aborts a worker adapter that never settles", async () => {
       ...options(state.context, state.materialDirectory, state.root, hung), timeoutMs: 100,
     })).rejects.toMatchObject({ failure: { code: "discovery-timeout" }, checkpoint: { kind: "none" } })
     expect(workerSignal?.aborted).toBe(true)
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("the parent independently merges specialist peers and retains incomplete-role evidence", async () => {
+  const state = await fixture()
+  try {
+    const { buildDiscoveryPrompts } = await import("./discovery")
+    const prompts = await buildDiscoveryPrompts(state.context, state.materialDirectory, undefined, [], { kind: "forced-specialists" })
+    const result = emptyDiscoveryResult()
+    result.sessions = [
+      { name: "discover-logic", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-contract", status: "failed", code: "model-format", error: "invalid role output", usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "B-1", decision: "reject", reason: "guarded", evidence: [candidate.changeLocation] }] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+    ]
+    const output = await runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })
+    expect(output.candidates.map(({ id }) => id)).toEqual(["B-1"])
+    expect(output.merge?.incompleteRoles).toMatchObject([{ role: "contract", cause: "invalid-output" }])
+    const verify = result.sessions.find(({ name }) => name === "verify")!
+    if (verify.status !== "complete") throw new Error("test requires completed verification")
+    verify.text = JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "foreign worker merge", evidence: [candidate.changeLocation] }] })
+    await expect(runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })).rejects.toThrow("IDs do not match")
   } finally { await rm(state.root, { recursive: true, force: true }) }
 })

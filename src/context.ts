@@ -34,6 +34,7 @@ export type ChangeEntry = {
   newPath?: string
   included: boolean
   patch?: string
+  patchStats?: { bytes: number; changedLines: number }
   reason?: OmissionReason
 }
 export type ContextManifest = {
@@ -283,6 +284,7 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
           for (const item of assessed) await addFile(item.side, item.path, item.content!)
           entry.included = true
           entry.patch = `material/patches/${patchName}`
+          entry.patchStats = { bytes, changedLines: patch.split("\n").filter((line) => /^[+-]/u.test(line) && !/^(?:--- |\+\+\+ )/u.test(line)).length }
           patchBytes += bytes
           changedFiles++
         }

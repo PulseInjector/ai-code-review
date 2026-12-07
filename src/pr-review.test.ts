@@ -113,7 +113,7 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
       ...(candidates.length > 0 ? [{ name: "verify", status: "complete" as const, text: JSON.stringify({ verifications }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 }] : []),
     ],
     usage: { kind: "known", inputTokens: candidates.length > 0 ? 12 : 5, outputTokens: candidates.length > 0 ? 5 : 2 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
 const worker = async (): Promise<RuntimeResult> => completed([candidate], [keep])
@@ -853,7 +853,7 @@ const failedSessionRuntime = (options: {
     readBudget: emptyReadBudget(),
     cleanup: options.cleanup,
     checkpointSequence: 3,
-    submission: { kind: "not-submitted" },
+    submissions: [],
     requests: { records: [{ sequence: 1, phase: "discovery", sessionId: "session", kind: "primary", attempt: 1, startedAt: "2026-11-21T00:00:01.000Z", finishedAt: null, status: null, outcome: "started" }], capped: false },
     phaseDeadlines: null,
   }
@@ -945,7 +945,7 @@ test("a discovery timeout without validated work fails the review with its typed
     readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: true },
     checkpointSequence: 2,
-    submission: { kind: "acceptance-unknown", sessionId: "session", promptDigest: sha256("prompt") as Sha256 },
+    submissions: [{ name: "discover", sessionId: "session", submission: { kind: "acceptance-unknown", sessionId: "session", promptDigest: sha256("prompt") as Sha256 } }],
     requests: { records: [], capped: false },
     phaseDeadlines: null,
   }
@@ -1031,7 +1031,7 @@ test("invalid verification text under a recoverable runtime stop fails instead o
     ],
     usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "invalid-verification")
   expect(outcome.outcome.kind).toBe("failed")
@@ -1055,19 +1055,13 @@ test("a session with the wrong phase name never contributes a checkpoint", async
     ],
     usage: { kind: "unknown", reason: "active session usage was not settled" }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: true },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "wrong-phase-name")
-  // The discover session still forms a discovered checkpoint, so the recoverable timeout yields a
-  // partial, but the misnamed session's text never validates as verification work: no keep is
-  // published and the discovered candidate stays unverified.
-  expect(outcome.outcome.kind).toBe("reviewed")
-  if (outcome.outcome.kind !== "reviewed") throw new Error("unreachable")
-  expect(outcome.outcome.result.status).toBe("partial")
-  expect(outcome.outcome.result.issues).toEqual([])
-  expect(outcome.outcome.result.coverage.unverifiedCandidateIds).toEqual(["C-1"])
-  expect(outcome.exitCode).toBe(1)
-  expect(JSON.parse(await readFile(join(outcome.runDirectory, "verifications.json"), "utf8"))).toEqual([])
+  expect(outcome.outcome.kind).toBe("failed")
+  if (outcome.outcome.kind !== "failed") throw new Error("unexpected phase metadata must fail closed")
+  expect(outcome.outcome.failure.code).toBe("model-format")
+
 })
 
 test("fully verified empty work under a cleanup failure stays a red partial", async () => {
@@ -1082,7 +1076,7 @@ test("fully verified empty work under a cleanup failure stays a red partial", as
     ],
     usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "verified-empty-cleanup")
   expect(outcome.outcome.kind).toBe("reviewed")
@@ -1105,7 +1099,7 @@ test("an outright model failure keeps its code when the host close also fails", 
     ],
     usage: { kind: "unknown", reason: "worker usage was not settled" }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false, closeFailure: "the SDK host close failed after the model failure" },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "auth-close-failure")
   expect(outcome.outcome.kind).toBe("failed")
@@ -1192,7 +1186,7 @@ test("the replay export preserves every request, submission, and phase deadline"
   const runtime = completed([candidate], [keep])
   runtime.requests.records.push({ sequence: 1, phase: "discovery", sessionId: "discover", kind: "primary", attempt: 1,
     startedAt: "2026-11-21T10:00:00Z", finishedAt: "2026-11-21T10:00:01Z", status: 200, outcome: "response" })
-  runtime.submission = { kind: "accepted", sessionId: "discover", userMessageId: "user-1", promptDigest: sha256("prompt") as Sha256 }
+  runtime.submissions = [{ name: "discover", sessionId: "discover", submission: { kind: "accepted", sessionId: "discover", userMessageId: "user-1", promptDigest: sha256("prompt") as Sha256 } }]
   runtime.phaseDeadlines = { prepareInitEpochMs: 60_000, discoveryEpochMs: 180_000, analysisStopEpochMs: 290_000, workerKillEpochMs: 298_000, finalEpochMs: 300_000 }
   const api = apiFetch({ pull: { response: pullFixture(commits.baseSha, commits.defectSha) } })
   const out = join(root, "request-export")

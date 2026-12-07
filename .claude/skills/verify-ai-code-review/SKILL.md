@@ -13,7 +13,7 @@ This is a short-lived CLI; there is no server to keep alive. From the repository
 bun run verify
 ```
 
-It runs type checking, unit tests, SDK lifecycle, Java toolchain, and the `review` CLI against two isolated temporary Git repositories. No real credentials or live model endpoint are used. For a focused run, pass one of `--area cli`, `--area snapshot`, `--area runtime`, `--area github`, or `--area java`. A full live acceptance is explicit:
+It runs type checking, unit tests, SDK lifecycle, Java toolchain, and the `review` CLI against two isolated temporary Git repositories. No real credentials or live model endpoint are used. For a focused run, pass one of `--area cli`, `--area snapshot`, `--area runtime`, `--area orchestration`, `--area github`, or `--area java`. A full live acceptance is explicit:
 
 ```sh
 bun run verify --live

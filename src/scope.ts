@@ -12,7 +12,11 @@ export const reviewFingerprintInputSchema = z.strictObject({
   sdkVersion: z.literal("2.2.7"),
   fingerprintVersion: z.literal(2),
   routing: modelRoutingSchema,
-  orchestration: z.strictObject({ kind: z.literal("monolithic") }),
+  orchestration: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("monolithic") }),
+    z.strictObject({ kind: z.literal("tiered-specialists"), classifierVersion: z.literal("scope-v1"), registryDigest: digestSchema }),
+    z.strictObject({ kind: z.literal("forced-specialists"), registryDigest: digestSchema }),
+  ]),
   discoverPromptDigest: digestSchema,
   verifyPromptDigest: digestSchema,
   baseRulesDigest: digestSchema.nullable(),

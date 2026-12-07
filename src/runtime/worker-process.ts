@@ -1,3 +1,4 @@
+import { specialistSessionNameSchema } from "../orchestration"
 import { resolveModelRouting } from "../model-routing"
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -78,15 +79,7 @@ async function readRecord<T>(path: string, signal: AbortSignal, schema: z.ZodTyp
   } catch { return undefined }
 }
 
-const progressSchema = z.union([workerProgressSchema, runtimeResultSchema]).transform((progress): WorkerProgress => {
-  if ("kind" in progress) return progress
-  // Legacy progress used an interrupted run result as its running placeholder.
-  if (progress.status === "interrupted" && progress.code === "run-interrupted") {
-    const { status: _status, code: _code, error: _error, ...record } = progress
-    return { kind: "running", record }
-  }
-  return { kind: "terminal", record: progress }
-})
+const progressSchema = workerProgressSchema
 
 const outcomeStrength = (result: RuntimeResult): number =>
   result.status !== "complete" && !recoverableFailureCodes.has(result.code) ? 2 : 1
@@ -122,7 +115,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
     // Older workers could settle a phase and then block in cleanup with only a running record.
     // Check nested phase outcomes as well as the top-level outcome; a fatal must not become partial.
     for (const session of record.sessions) {
-      if (session.status !== "complete") {
+      if (session.status !== "complete" && (!specialistSessionNameSchema.safeParse(session.name).success || ["model-auth", "model-config", "model-refusal"].includes(session.code))) {
         const { status, code, error } = session
         terminal = strongerOutcome(terminal, { ...record, status, code, error })
       }

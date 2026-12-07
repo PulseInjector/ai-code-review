@@ -144,7 +144,7 @@ test("paired Arm A displays validated candidates without constructing keep decis
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidate = { id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     expect(runs).toBe(3); expect(summary.failed).toBe(0)
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(summary.batchId, location)
@@ -287,7 +287,7 @@ test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scra
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidates = ["C-1", "C-2"].map((id) => ({ id, changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }))
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") }, requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     await rm(join(scratch, "batch"), { recursive: true })
@@ -296,9 +296,9 @@ test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scra
       const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
       expect(observation.duplicateIds).toEqual(["C-2"])
       expect(observation.displayedIds).toEqual(["C-1"])
-      const evidence = z.object({ cleanup: z.object({ hostClosed: z.boolean(), closeFailure: z.string() }), submission: z.object({ kind: z.string(), sessionId: z.string() }), requests: z.object({ records: z.array(z.json()), capped: z.boolean() }) }).parse(observation.evidence)
+      const evidence = z.object({ cleanup: z.object({ hostClosed: z.boolean(), closeFailure: z.string() }), submissions: z.array(z.object({ submission: z.object({ kind: z.string(), sessionId: z.string() }) })), requests: z.object({ records: z.array(z.json()), capped: z.boolean() }) }).parse(observation.evidence)
       expect(evidence.cleanup.hostClosed).toBe(true)
-      expect(evidence.submission.kind).toBe("accepted")
+      expect(evidence.submissions[0]?.submission.kind).toBe("accepted")
       expect(evidence.requests.records).toHaveLength(256)
       expect(evidence.requests.capped).toBe(true)
       expect(JSON.stringify(observation)).not.toContain(env.REVIEW_MODEL_API_KEY)
@@ -316,7 +316,7 @@ test("paired Arm A never displays candidates without a complete discovery sessio
         const path = "src/example/OrderService.java", lines = (await readFile(join(worker.materialDirectory, "head", path), "utf8")).trimEnd().split("\n")
         const line = lines.findIndex((value) => value.includes("return null;")) + 1
         const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
-        return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }], usage: { kind: "known", inputTokens: 20, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+        return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }], usage: { kind: "known", inputTokens: 20, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
       } })
       if (!run.discovery) throw new Error("missing scripted discovery")
       // Exercise the projection boundary with retained candidates and a non-complete session.
@@ -331,3 +331,38 @@ test("paired Arm A never displays candidates without a complete discovery sessio
     }
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
+
+test("Control B freezes and executes three policies with separate physical runs and no label leakage", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-control-b-")), requests: string[] = []
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const text = await request.text(); requests.push(text)
+    const parsed = z.object({ tool_choice: z.unknown().optional() }).parse(JSON.parse(text))
+    if (parsed.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+  } })
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "loopback", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "control-b-test-key" }
+    const configPath = join(scratch, "control-b.json")
+    const config = JSON.parse(await readFile("evals/configs/control-b.json", "utf8")); config.repeats = 3
+    await writeFile(configPath, JSON.stringify(config))
+    const result = await executeEvalCommand(["--suite", "dev", "--config", configPath, "--out", join(scratch, "batch"), "--case", "dev-null:defect"], env)
+    expect(result).toHaveProperty("scheduled", 9)
+    if (!("batchId" in result)) throw new Error("missing batch")
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(String(result.batchId), location)
+    expect(new Set(data.observations.map(({ physicalRunId }) => physicalRunId)).size).toBe(9)
+    for (const slot of data.batch.schedule) {
+      const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
+      expect(observation.status).toBe("complete")
+      expect(observation.stages).toHaveLength(slot.arm === "forced-specialists" ? 3 : 1)
+      expect(observation.evidence).toMatchObject({ "configuration.json": { orchestration: { kind: slot.arm }, discovery: { tier: "lite", kind: slot.arm === "forced-specialists" ? "specialists" : "monolithic" } } })
+    }
+    for (const request of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "knownInFrozenTruth"]) expect(request).not.toContain(sentinel)
+    const before = JSON.parse(await readFile(join(scratch, "batch/metrics.json"), "utf8"))
+    await rm(join(scratch, "batch"), { recursive: true })
+    const report = await reportEvaluation({ batchId: data.batch.batchId, out: join(scratch, "recomputed"), location })
+    expect(report.inputsDigest).toBe(before.inputsDigest)
+    const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
+    expect(restored.controlB).toHaveLength(2)
+    expect(restored.byArm.monolithic.recall.denominator).toBe(3)
+  } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
+}, 30_000)

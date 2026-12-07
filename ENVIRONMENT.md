@@ -53,7 +53,7 @@ bun run verify --area snapshot
 bun run verify --area github
 ```
 
-`doctor` checks the checkout, locked dependency versions, and local toolchain without starting the SDK. `verify` runs type checking, tests, and the SDK and Java checks, then drives the public `review` command on disposable Git repositories. Use `--area cli`, `--area snapshot`, `--area runtime`, `--area github`, or `--area java` to run one group. The GitHub area checks the Action contract and exercises the handoff, admission, and publication journeys through injected adapters. Its composite-equivalent runner uses an offline frozen install and the loopback scripted model endpoint. These checks do not contact a live GitHub or model service.
+`doctor` checks the checkout, locked dependency versions, and local toolchain without starting the SDK. `verify` runs type checking, tests, and the SDK and Java checks, then drives the public `review` command on disposable Git repositories. Use `--area cli`, `--area snapshot`, `--area runtime`, `--area orchestration`, `--area github`, or `--area java` to run one group. The GitHub area checks the Action contract and exercises the handoff, admission, and publication journeys through injected adapters. Its composite-equivalent runner uses an offline frozen install and the loopback scripted model endpoint. These checks do not contact a live GitHub or model service.
 
 The command prints an evidence directory containing `summary.json`, command logs, and any generated review reports. Temporary fixture repositories are removed; the evidence remains. A verification command exits `1` if a check fails. See the [project verification skill](.claude/skills/verify-ai-code-review/SKILL.md) for what each journey proves. A relative symlink at `.agents/skills/verify-ai-code-review` keeps the same content discoverable for agents that read `.agents/skills` instead.
 
@@ -168,6 +168,7 @@ bun run eval -- --suite dev --config evals/configs/baseline.json --out /tmp/eval
 bun run eval -- --suite dev --case dev-null:defect --config evals/configs/baseline.json --out /tmp/eval-null
 bun run eval -- --suite dev --config evals/configs/control-a-paired.json --out /tmp/eval-paired-new
 bun run eval -- --suite dev --config evals/configs/control-a-full-flow.json --out /tmp/eval-full-new
+bun run eval -- --suite dev --config evals/configs/control-b.json --out /tmp/eval-control-b-new
 bun run eval -- preflight --suite dev --config evals/configs/baseline.json --out /tmp/eval-new
 bun run eval -- pending --batch <batch-uuid>
 bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
@@ -183,6 +184,13 @@ records `acceptance-observed`. Missing prices are reported as tokens-only.
 `eval pending` lists unadjudicated or conflicting claims with exact observation
 digests and current judgement tip IDs for manual adjudication. Explicit
 undecidable judgements are listed separately in metrics, not as pending claims.
+
+Control B freezes monolithic, forced-specialists, and tiered-specialists arms
+under identical model routes and budgets. Its preregistered rules require a
+precision gain of at least 0.01, no new high-impact miss, and no latency or token
+increase. Monolithic remains the product default until the evidence passes.
+Metrics v3 includes per-arm comparisons. The current config schema is version 2
+and the frozen-batch schema is version 3; older versions fail closed.
 
 Batch directories must be new and outside Git checkouts. Configurations freeze
 the experiment, at least three repeats per case, and promotion rules. Before

@@ -3,12 +3,12 @@ import { expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
 import { hashJson } from "./canonical-json"
 import { candidateSchema } from "./contracts"
-import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationSchema, ratio, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
+import { compareMetrics, compareControlB, computeMetrics, armSchema, evalConfigSchema, frozenBatchSchema, judgementSchema, observationSchema, ratio, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
 
 export function vector() {
-  const config = evalConfigSchema.parse({ schemaVersion: 1, experiment: "standard", repeats: 3, rules: { minPrecisionGain: 0, maxRecallDrop: 0, maxWallRatio: 1, maxTokenRatio: 1 } })
+  const config = evalConfigSchema.parse({ schemaVersion: 2, discovery: { kind: "monolithic" }, experiment: "standard", repeats: 3, rules: { minPrecisionGain: 0, maxRecallDrop: 0, maxWallRatio: 1, maxTokenRatio: 1 } })
   const root = { rootId: "root-1", impact: "high-functional", businessRule: "rule", trigger: "trigger", rootCause: "cause", consequence: "failure", paths: ["A.java"] }
-  const batch = frozenBatchSchema.parse({ schemaVersion: 2, batchId: randomUUID(), at: "2026-12-07T00:00:00Z", suite: "dev", viewsDirectory: "/nonexistent-evaluation-fixture", truthDigest: hashJson("truth"), config, configDigest: hashJson(config), prices: { schemaVersion: 1, entries: [] }, schedule: Array.from({ length: 5 }, (_, i) => ({ observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", familyId: "family", repeat: i + 1, arm: "standard", normal: i === 4, roots: i === 4 ? [] : [root], baseSha: "a".repeat(40), headSha: "b".repeat(40) })), provenance: { gitRevision: "a".repeat(40), dirtyWorktree: false, programDigest: hashJson("program"), promptDigests: { discovery: hashJson("discover"), verification: hashJson("verify") }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }), budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" } })
+  const batch = frozenBatchSchema.parse({ schemaVersion: 3, batchId: randomUUID(), at: "2026-12-07T00:00:00Z", suite: "dev", viewsDirectory: "/nonexistent-evaluation-fixture", truthDigest: hashJson("truth"), config, configDigest: hashJson(config), prices: { schemaVersion: 1, entries: [] }, schedule: Array.from({ length: 5 }, (_, i) => ({ observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", familyId: "family", repeat: i + 1, arm: "standard", normal: i === 4, roots: i === 4 ? [] : [root], baseSha: "a".repeat(40), headSha: "b".repeat(40) })), provenance: { gitRevision: "a".repeat(40), dirtyWorktree: false, programDigest: hashJson("program"), promptDigests: { discovery: hashJson("discover"), verification: hashJson("verify") }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }), registryDigest: hashJson("registry"), budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" } })
   const ref = { side: "head", path: "A.java", startLine: 1, endLine: 1, excerpt: "broken();" }
   const candidate = candidateSchema.parse({ id: "C-1", changeLocation: ref, trigger: "trigger", consequence: "failure", rootCause: "cause", citations: [ref] })
   const observation = (index: number, patch: Partial<Observation> = {}) => {
@@ -129,7 +129,7 @@ test("quality improvements and same-quality efficiency gains both promote within
   expect(compare(comparedVector(), comparedVector(undefined, 99))).toBe("promote")
   expect(compare(comparedVector(), comparedVector(undefined, 100, 9))).toBe("promote")
   expect(compare(comparedVector())).toBe("keep-baseline")
-  expect(comparedVector().metrics.version).toBe("metrics-v2")
+  expect(comparedVector().metrics.version).toBe("metrics-v3")
 })
 
 test("normal alert improvement can promote with tied precision and recall", () => {
@@ -194,4 +194,35 @@ test("tiered token attribution uses both model prices and refuses incomplete pha
   if (metrics.cost.kind === "known") expect(metrics.cost.amount).toBeCloseTo(0.000025, 12)
   const missing = observation(0, { evidence: { sessions: sessions.slice(0, 1) } })
   expect(computeMetrics(batch, [missing], [judge(missing)]).cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
+})
+
+test("Control B compares matching cases across arms and retains the baseline without quality gain", () => {
+  const { batch, observation, judge } = vector()
+  batch.config.experiment = "control-b"
+  batch.config.rules.minPrecisionGain = 0.01
+  const first = batch.schedule[0]!
+  batch.schedule = ["monolithic", "forced-specialists", "tiered-specialists"].map((arm) => ({ ...first, arm: armSchema.parse(arm), observationId: hashJson(arm) }))
+  const items = batch.schedule.map((_slot, index) => observation(index))
+  const comparisons = compareControlB(batch, items, items.map((item) => judge(item)))
+  expect(comparisons.map(({ arm, decision }) => ({ arm, decision }))).toEqual([{ arm: "forced-specialists", decision: "keep-baseline" }, { arm: "tiered-specialists", decision: "keep-baseline" }])
+})
+
+test("a true candidate lost at admission is distinct from discovery misses and verification false kills", () => {
+  const { batch, observation, judge, candidate } = vector()
+  batch.schedule = [batch.schedule[0]!]
+  const item = observation(0, { status: "partial", candidates: [], candidateCap: [candidate], candidateDigest: hashJson([]), displayedIds: [] })
+  const metrics = computeMetrics(batch, [item], [judge(item)])
+  expect(metrics.recall).toEqual(ratio(0, 1))
+  expect(metrics.losses).toMatchObject({ candidateCap: 1, candidateCapClaims: 1, discoveryMiss: 0, verificationReject: 0 })
+  expect(metrics.falseKills).toEqual(ratio(0, 0))
+})
+
+test("matching failed defect slots with settled usage cannot justify promotion", () => {
+  const { batch, observation, judge } = vector()
+  batch.schedule = batch.schedule.slice(0, 2)
+  const good = observation(0), failed = observation(1, { status: "failed", candidates: [], displayedIds: [], candidateDigest: hashJson([]) })
+  const metrics = computeMetrics(batch, [good, failed], [judge(good)])
+  expect(metrics.tokens.unknownRuns).toBe(0)
+  expect(metrics.counts.failed).toBe(1)
+  expect(compareMetrics({ batch, metrics }, { batch, metrics }).decision).toBe("inconclusive")
 })

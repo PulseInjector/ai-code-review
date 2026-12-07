@@ -37,7 +37,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const ledger = emptyRequestLedger()
 const phaseState: PhaseState = { phase: "discovery", deadlineEpochMs: Date.now() + 120_000 }
 const submissions: Submission[] = []
-const policy = createRequestPolicyPlugin({ ledger, phase: () => phaseState, onChange: () => {}, suppressTitle: config.scenario !== "kinds" && config.scenario !== "title-failure" })
+const policy = createRequestPolicyPlugin({ ledger, onChange: () => {}, suppressTitle: config.scenario !== "kinds" && config.scenario !== "title-failure" })
 
 type Observation = {
   scenario: Scenario
@@ -113,6 +113,7 @@ async function createSession() {
     model: { providerID: "scripted", id: "scripted-model" },
     permissions: readOnlyPermissions(),
   })
+  policy.register({ sessionId: session.id, phase: phaseState })
   return session
 }
 

@@ -10,6 +10,7 @@ The runtime runs an isolated SDK worker under a shared phase plan, bounds tool r
 - `runtime-proxy` inherits the operator's uppercase and lowercase `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` settings while keeping isolated home and configuration directories. Proxy values stay out of run inputs and configuration artifacts.
 - `runtime-submission` requires an accepted phase-specific tool result for discovery, verification, and rechecks. It validates snapshot evidence, rejects wrong-phase or conflicting results, and retains bounded submission traces.
 - `runtime-request-policy` admits requests only while phase time remains, caps a logical call at three wire attempts within 60 seconds, applies deterministic retry delays, disables model-request redirects while allowing SDK dependency redirects, blocks standalone `generate`, and records a bounded request ledger.
+- `runtime-specialists` uses one shared event subscription, immutable session registration, per-session prompt acceptance, independent discovery cancellation, and a shared read budget.
 - `runtime-recovery` identifies an accepted prompt from the durable message list in the same session after a lost response. It never resubmits the accepted prompt.
 - `runtime-live-review` runs discovery and verification against the configured model.
 
@@ -38,3 +39,14 @@ Preconditions:
 - Live tests can incur provider charges and must not run as part of the default local suite.
 - Timeout usage must remain unknown when a request is interrupted before the SDK settles the terminal turn.
 - Request admission, retry classification, retry caps, delay selection, and phase deadlines have a separate TLA+ gate in the `verify-request-policy` skill. Run `bun run scripts/check-request-policy-model.ts` after changing `src/runtime/request-policy.ts` or the deadline set. Surfaces the model excludes, such as provider response duration, compaction, title and `generate` calls, redirects, and ledger capacity, are covered by the TypeScript tests above, not by the model.
+
+## Specialist concurrency
+
+`bun run verify --area orchestration` drives three installed SDK sessions against
+loopback providers. It proves overlapping requests, surviving peers after invalid
+output or `SIGUSR2`, fatal authentication cancellation, six-step trivial review,
+512 KiB aggregate and 32 KiB tool caps, and per-session pending-page ownership.
+The parent independently validates specialist outputs and recomputes candidate
+IDs, deduplication, and admission order before validating verification output.
+Replay retains per-session `submissions`, model IDs, read bytes by phase,
+wall time, and summed session work.

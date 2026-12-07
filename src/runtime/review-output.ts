@@ -1,3 +1,4 @@
+import { specialistSessionNameSchema } from "../orchestration"
 import { Plugin } from "@opencode/plugin"
 import { z } from "zod"
 import type { SessionMessageInfo } from "@opencode/client"
@@ -21,7 +22,7 @@ type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 
 export function reviewOutputTool(name: string): string | undefined {
   return name.startsWith("recheck-") ? definitions.recheck.name : name.startsWith("verify") ? definitions.verify.name
-    : name === "discover" ? definitions.discover.name : undefined
+    : (name === "discover" || specialistSessionNameSchema.safeParse(name).success) ? definitions.discover.name : undefined
 }
 
 export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string }) {

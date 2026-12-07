@@ -38,7 +38,7 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
     status: "complete",
     sessions,
     usage: sumUsage(sessions), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 },
+    checkpointSequence: 1, submissions: [{ name: "discover", sessionId: "session", submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 } }],
     requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
@@ -148,4 +148,21 @@ test("no changes skip the model and zero included changes report partial coverag
   const partial = await runReview(input("no-material"), { runWorker, limits: { maxChangedFiles: 0, maxSnapshotBytes: 8388608, maxPatchBytes: 262144 } })
   expect(partial.artifacts.result.status).toBe("partial")
   expect(partial.artifacts.result.coverage.omittedPaths).toContain("src/example/OrderService.java")
+})
+
+test("verified peers survive incomplete specialist coverage as a partial public review", async () => {
+  const run = await runReview(input("partial-specialists"), { discovery: { kind: "forced-specialists" }, model: () => configuration, runWorker: async () => {
+    const result = completed([], [])
+    result.sessions = [
+      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-logic", status: "complete", text: '{"candidates":[]}', usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-contract", status: "timeout", code: "discovery-timeout", error: "deadline", usage: { kind: "unknown", reason: "not settled" } },
+      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ ...keep, candidateId: "B-1" }] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+    ]
+    result.usage = sumUsage(result.sessions)
+    return result
+  } })
+  expect(run.artifacts.result.status).toBe("partial")
+  expect(run.artifacts.result.issues.map(({ candidate }) => candidate.id)).toEqual(["B-1"])
+  expect(run.artifacts.result.coverage.notes.some((note) => note.includes("contract") && note.includes("timeout"))).toBe(true)
 })

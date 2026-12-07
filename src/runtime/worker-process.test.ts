@@ -289,8 +289,14 @@ test("a stalled model worker exits within the parent deadline and retains unknow
   }
 }, 15_000)
 
+function runningRecord(result: RuntimeResult) {
+  if (result.status === "complete") { const { status: _status, ...record } = result; return { kind: "running", record } }
+  const { status: _status, code: _code, error: _error, ...record } = result
+  return { kind: "running", record }
+}
+
 for (const conflictingFinal of [false, true]) {
-  test(`forced cleanup preserves a legacy verification failure ${conflictingFinal ? "over a newer timeout result" : "without a final result"}`, async () => {
+  test(`forced cleanup preserves a recorded verification failure ${conflictingFinal ? "over a newer timeout result" : "without a final result"}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-hung-terminal-"))
     const material = join(root, "material")
     const script = join(root, "worker.ts")
@@ -311,7 +317,7 @@ for (const conflictingFinal of [false, true]) {
       await writeFile(script, `
 import { writeFileSync } from "node:fs"
 process.on("SIGINT", () => {})
-writeFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(progress))})
+writeFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))})
 ${conflictingFinal ? `writeFileSync(process.argv[3], ${JSON.stringify(JSON.stringify(final))})` : ""}
 setInterval(() => {}, 1_000)
 `)
@@ -543,7 +549,7 @@ const { writeFileSync } = require("node:fs")
 process.on("SIGINT", () => writeFileSync(${JSON.stringify(signalPath)}, "interrupted"))
 process.on("SIGUSR2", () => writeFileSync(${JSON.stringify(discoverySignalPath)}, "discovery interrupted"))
 const child = Bun.spawn([process.execPath, "-e", ${JSON.stringify(hungTreeChild)}], { stdout: "ignore", stderr: "ignore", stdin: "ignore" })
-writeFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(progress))})
+writeFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))})
 writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({ pid: process.pid, child: child.pid }))
 setInterval(() => {}, 1_000)
 `, { mode: 0o600 })

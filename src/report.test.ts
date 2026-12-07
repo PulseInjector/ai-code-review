@@ -70,7 +70,7 @@ test("local assembly treats rejected candidates as conclusive verification", () 
       runtime: runtimeResultSchema.parse({
         status: "complete", sessions: [], usage: { kind: "known", inputTokens: 0, outputTokens: 0 },
         readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] },
-        cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submission: { kind: "not-submitted" },
+        cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [],
         requests: emptyRequestLedger(), phaseDeadlines: null,
       }),
     },

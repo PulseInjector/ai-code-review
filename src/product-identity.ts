@@ -1,3 +1,5 @@
+import { SPECIALISTS } from "./orchestration"
+import { hashJson } from "./canonical-json"
 import { createHash } from "node:crypto"
 import { readFile, readdir, realpath } from "node:fs/promises"
 import { isAbsolute, join, resolve } from "node:path"
@@ -25,9 +27,16 @@ export async function hashPromptTemplates(signal?: AbortSignal): Promise<{ disco
     readFile(join(sourceDirectory, "../prompts/recheck.md"), { signal }),
   ])
   return {
-    discoverPrompt: digestSchema.parse(createHash("sha256").update(discover).digest("hex")),
+    discoverPrompt: digestSchema.parse(createHash("sha256").update(discover).update("\0").update(await hashSpecialistRegistry(signal)).digest("hex")),
     verifyPrompt: digestSchema.parse(createHash("sha256").update(verify).update("\0").update(recheck).digest("hex")),
   }
+}
+
+export async function hashSpecialistRegistry(signal?: AbortSignal): Promise<Sha256> {
+  const registry = await Promise.all(SPECIALISTS.map(async (spec) => ({ ...spec,
+    digest: createHash("sha256").update(await readFile(join(sourceDirectory, "../prompts", spec.prompt), { signal })).digest("hex"),
+  })))
+  return hashJson(registry)
 }
 
 export async function readProductCommit(): Promise<GitSha> {

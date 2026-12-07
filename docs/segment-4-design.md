@@ -342,8 +342,10 @@ export const reviewFingerprintInputSchema = z.strictObject({
 *Unconstructable states:* A routing object cannot contain an API key, a credential-bearing URL, a verification/recheck route pointing to a different provider or endpoint in Segment 4, or a recheck model diverging from verification. A fingerprint cannot omit routing or orchestration policy, and cannot vary on API keys or realized change tier.
 
 C5 implements these phase routes, fingerprint v2, and manifest v3 directly.
-Frozen evaluation batches use schema version 2 with `provenance.routing`.
-Version 1 batches are unsupported by the current evaluator; their original
+Frozen evaluation batches use schema version 3 with `provenance.routing` and
+the specialist registry digest. Evaluation configs use version 2; reports use
+`metrics-v3`.
+Earlier batch versions are unsupported by the current evaluator; their original
 journals and frozen C4 reports remain reproducible at the recorded Git revision.
 Per-session model IDs and usage survive in replay and durable observations.
 Price coverage requires every configured phase model. Missing phase attribution
@@ -604,7 +606,7 @@ export type Cost =
   | { kind: "unavailable"; reason: "missing-price" | "unknown-usage" }
 
 export type MetricReport = {
-  version: "metrics-v2"
+  version: "metrics-v3"
   inputsDigest: ContentDigest
   counts: { scheduled: number; complete: number; partial: number; budgetTruncated: number; failed: number; skipped: number; unfinished: number }
   precision: Ratio
@@ -921,8 +923,14 @@ and contract checks passed. Both configured models passed live smoke checks,
 and a tiered dev-branch local review completed with one verified issue and exact
 per-model token attribution. The initial candidate transport error and a separate
 citation-invalid, batch-truncated review remain retained failure evidence.
-The current fingerprint is version 2, the handoff manifest is version 3, and
-frozen evaluation batches use schema version 2. C6 follows next.
+C5 established fingerprint v2, handoff manifest v3, and frozen-batch schema v2.
+C6 adds the canonical specialist registry, fixed-material scope tiers,
+concurrent session ownership, parent-side merge validation, and Control B.
+Its current batch schema is v3, config schema is v2, and metrics version is v3.
+Deterministic checks cover three real concurrent SDK sessions, isolated signals,
+shared read and request caps, and a bounded interleaved request-policy model.
+The [Control B protocol](segment-4-control-b-results.md) freezes five repeats
+per development case before live evaluation. Monolithic remains the default.
 
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 

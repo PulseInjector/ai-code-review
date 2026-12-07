@@ -61,10 +61,10 @@ Init ==
   /\ s = [phase |-> "modelCall", lastAttempt |-> 0, retrying |-> FALSE, now |-> 0,
            pendingError |-> NoError, pendingRetryAfter |-> 0, lastDelay |-> 0,
            outcome |-> "none", activeDeadline |-> InitialRemaining,
-           sessionDeadline |-> 0, requestDeadline |-> 0, backoffUntil |-> 0,
+           sessionDeadline |-> InitialRemaining, requestDeadline |-> 0, backoffUntil |-> 0,
            admissionSafe |-> TRUE, approvalSafe |-> TRUE, delaySafe |-> TRUE]
 
-\* request-policy.ts: modelHook and phaseFor. The first hook is time zero.
+\* request-policy.ts: modelHook and phaseFor. Registration captures the stage before the first hook.
 \* Each synchronous hook is indivisible. An approved retry keeps both deadlines.
 ModelRequest ==
   /\ s.phase = "modelCall"

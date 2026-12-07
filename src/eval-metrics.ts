@@ -1,23 +1,24 @@
+import { discoveryPolicySchema } from "./orchestration"
 import { modelRoutingSchema, priceTableSchema, lookupModelPrice } from "./model-routing"
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
 import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 
-export const armSchema = z.enum(["standard", "paired-a", "paired-b", "full-a", "full-b"])
+export const armSchema = z.enum(["standard", "paired-a", "paired-b", "full-a", "full-b", "monolithic", "forced-specialists", "tiered-specialists"])
 export const evalConfigSchema = z.strictObject({
-  schemaVersion: z.literal(1), experiment: z.enum(["standard", "control-a-paired", "control-a-full-flow"]), repeats: z.int().min(3).max(20),
+  schemaVersion: z.literal(2), discovery: discoveryPolicySchema, experiment: z.enum(["standard", "control-a-paired", "control-a-full-flow", "control-b"]), repeats: z.int().min(3).max(20),
   rules: z.strictObject({ minPrecisionGain: z.number().min(0).max(1), maxRecallDrop: z.literal(0), maxWallRatio: z.number().positive(), maxTokenRatio: z.number().positive() }),
-})
+}).refine((config) => config.experiment === "standard" || config.discovery.kind === "monolithic", "control experiments fix their discovery policies")
 export const pricesSchema = priceTableSchema
 const rootSchema = z.strictObject({ rootId: z.string(), impact: z.literal("high-functional"), businessRule: z.string(), trigger: z.string(), rootCause: z.string(), consequence: z.string(), paths: z.array(z.string()) })
 export const slotSchema = z.strictObject({ observationId: digestSchema, caseId: z.string(), familyId: z.string(), repeat: z.int().positive(), arm: armSchema, normal: z.boolean(), roots: z.array(rootSchema), baseSha: z.string(), headSha: z.string() })
 export const frozenBatchSchema = z.strictObject({
-  schemaVersion: z.literal(2), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
+  schemaVersion: z.literal(3), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
   viewsDirectory: z.string().startsWith("/"),
   truthDigest: digestSchema, config: evalConfigSchema, configDigest: digestSchema, prices: pricesSchema,
   schedule: z.array(slotSchema).min(1),
-  provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), routing: modelRoutingSchema, budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
+  provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), routing: modelRoutingSchema, registryDigest: digestSchema, budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
 }).refine((batch) => new Set(batch.schedule.map(({ observationId }) => observationId)).size === batch.schedule.length && batch.configDigest === hashJson(batch.config), "invalid frozen schedule or config digest")
 export const observationBodySchema = z.strictObject({
   batchId: z.uuidv4(), observationId: digestSchema, at: instantSchema, physicalRunId: z.uuidv4(),
@@ -28,7 +29,7 @@ export const observationBodySchema = z.strictObject({
   evidence: z.json(),
   rechecks: z.array(z.strictObject({ actual: z.enum(["persists", "addressed"]), predicted: z.enum(["persists", "addressed", "unknown-model", "unknown-not-run"]) })),
 })
-export const observationSchema = observationBodySchema.extend({ digest: digestSchema }).refine(({ digest, ...body }) => digest === hashJson(body) && body.candidateDigest === hashJson(body.candidates) && new Set(body.candidates.map(({ id }) => id)).size === body.candidates.length && body.displayedIds.every((id) => body.candidates.some((candidate) => candidate.id === id)), "observation digest or candidates mismatch")
+export const observationSchema = observationBodySchema.extend({ digest: digestSchema }).refine(({ digest, ...body }) => digest === hashJson(body) && body.candidateDigest === hashJson(body.candidates) && new Set([...body.candidates, ...body.candidateCap].map(({ id }) => id)).size === body.candidates.length + body.candidateCap.length && body.displayedIds.every((id) => body.candidates.some((candidate) => candidate.id === id)), "observation digest or candidates mismatch")
 export const judgementSchema = z.strictObject({
   judgementId: z.uuidv4(), batchId: z.uuidv4(), observationId: digestSchema, observationDigest: digestSchema,
   candidateId: z.string(), predecessors: z.array(z.uuidv4()), decision: z.enum(["tp", "fp", "undecidable"]), rootId: z.string().nullable(), knownInFrozenTruth: z.boolean(),
@@ -79,7 +80,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
   const byId = new Map(observations.map((observation) => [observation.observationId, observation]))
   const tips = resolveJudgements(judgements)
   const counts = { scheduled: schedule.length, complete: 0, partial: 0, budgetTruncated: 0, failed: 0, skipped: 0, unfinished: 0 }
-  const losses = { executionFailed: 0, budgetTruncated: 0, discoveryMiss: 0, candidateCap: 0, verificationReject: 0, verificationUnknown: 0, displayDedup: 0, publishCap: 0, pending: 0 }
+  const losses = { executionFailed: 0, budgetTruncated: 0, discoveryMiss: 0, candidateCap: 0, candidateCapClaims: 0, verificationReject: 0, verificationUnknown: 0, displayDedup: 0, publishCap: 0, pending: 0 }
   let tp = 0, fp = 0, fn = 0, knownFound = 0, knownTotal = 0, pending = 0, pendingRoots = 0, unresolvedClaims = 0, conflicts = false, novel = 0, undecidable = 0, repeated = 0, falseKills = 0, discoveredTrue = 0, normalTotal = 0, normalAlerts = 0, normalPending = 0, normalIncomplete = 0, normalUndecidable = 0, displayedUndecidable = 0, undecidableRoots = 0
   let persistsTotal = 0, persistsCorrect = 0, addressedTotal = 0, addressedCorrect = 0, unknownModel = 0, unknownNotRun = 0
   const walls: number[] = [], works: number[] = [], spread: number[] = [], stages = new Map<string, number[]>(), physical = new Map<string, Observation>()
@@ -101,9 +102,9 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       if (recheck.predicted === "unknown-model") unknownModel++
       if (recheck.predicted === "unknown-not-run") unknownNotRun++
     }
-    const displayedRoots = new Set<string>(), discoveredRoots = new Set<string>(), rejectedRoots = new Set<string>(), unknownRoots = new Set<string>()
+    const cappedRoots = new Set<string>(), displayedRoots = new Set<string>(), discoveredRoots = new Set<string>(), rejectedRoots = new Set<string>(), unknownRoots = new Set<string>()
     let unresolved = 0, undecided = 0, displayedUndecided = 0, wrong = false
-    for (const candidate of observation.candidates) {
+    for (const candidate of [...observation.candidates, ...observation.candidateCap]) {
       const revisions = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
       if (revisions.length !== 1) { unresolved++; if (observation.displayedIds.includes(candidate.id)) pending++; if (revisions.length > 1) conflicts = true; continue }
       const judgement = revisions[0]!
@@ -111,6 +112,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       if (judgement.decision === "undecidable") { undecidable++; undecided++; if (displayed) { displayedUndecidable++; displayedUndecided++ }; continue }
       if (judgement.decision === "fp") { if (displayed) { fp++; wrong = true }; continue }
       const root = judgement.rootId!
+      if (observation.candidateCap.some(({ id }) => id === candidate.id)) { cappedRoots.add(root); continue }
       discoveredRoots.add(root)
       if (!displayed) {
         const verification = observation.verifications.find(({ candidateId }) => candidateId === candidate.id)
@@ -137,10 +139,11 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
         else if (undecided) { undecidableRoots++; losses.pending++ }
         else if (observation.status === "failed") losses.executionFailed++
         else if (observation.status === "budget-truncated") losses.budgetTruncated++
+        else if (!discoveredRoots.has(root.rootId) && cappedRoots.has(root.rootId)) losses.candidateCap++
         else if (!discoveredRoots.has(root.rootId)) losses.discoveryMiss++
       }
     }
-    losses.candidateCap += observation.candidateCap.length
+    losses.candidateCapClaims += observation.candidateCap.length
     if (slot.normal) {
       if (wrong) normalAlerts++
       if (unresolved || observation.status !== "complete") normalPending++
@@ -179,19 +182,27 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
   }
   const cost: Cost = unknownRuns || logicalUnknown || counts.unfinished ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }
   const inputsDigest = hashJson({ batch, observations: [...observations].sort((a, b) => a.observationId.localeCompare(b.observationId)), judgements: [...judgements].sort((a, b) => a.judgementId.localeCompare(b.judgementId)), arm: arm ?? null })
-  const version: "metrics-v2" = "metrics-v2"
+  const version: "metrics-v3" = "metrics-v3"
   return { version, inputsDigest, counts, precision: ratio(tp, tp + fp, pending, conflicts, displayedUndecidable ? "undecidable-adjudication" : undefined), recall: ratio(knownFound, knownTotal, pendingRoots, conflicts, undecidableRoots ? "undecidable-adjudication" : undefined), normalFalseAlertRate: ratio(normalAlerts, normalTotal, normalPending, conflicts, normalIncomplete ? "incomplete-evaluation" : normalUndecidable ? "undecidable-adjudication" : undefined), truePositives: tp, falsePositives: fp, falseNegatives: fn, pendingKnownRoots: pendingRoots, novelConfirmedRoots: novel, undecidableClaims: undecidable, displayedUndecidable, repeatedFeedback: repeated, falseKills: ratio(falseKills, discoveredTrue, unresolvedClaims, conflicts, undecidable ? "undecidable-adjudication" : undefined), pendingAdjudications: unresolvedClaims, losses, highMisses,
     recheck: { persists: ratio(persistsCorrect, persistsTotal), addressed: ratio(addressedCorrect, addressedTotal), unknownShare: ratio(unknownModel + unknownNotRun, persistsTotal + addressedTotal), unknownModel, unknownNotRun },
     duration: { wallMs: distribution(walls), sessionWorkMs: distribution(works), stages: [...stages].map(([stage, values]) => ({ stage, distribution: distribution(values) })) }, tokens: { settledInput: input, settledOutput: output, unknownRuns, logicalInput, logicalOutput, logicalUnknown, accounting: arm === undefined ? "physical-runs" : "logical-arm", byModel, spread: distribution(spread) }, cost }
 }
 export type MetricReport = ReturnType<typeof computeMetrics>
+export function compareControlB(batch: FrozenBatch, observations: readonly Observation[], judgements: readonly Judgement[]) {
+  if (batch.config.experiment !== "control-b") return []
+  const project = (arm: Arm) => ({
+    batch: { ...batch, schedule: batch.schedule.filter((slot) => slot.arm === arm).map((slot) => ({ ...slot, arm: "standard" as const })) },
+    metrics: computeMetrics(batch, observations, judgements, arm),
+  })
+  return (["forced-specialists", "tiered-specialists"] as const).map((arm) => ({ arm, ...compareMetrics(project("monolithic"), project(arm)) }))
+}
 export function compareMetrics(baseline: { batch: FrozenBatch; metrics: MetricReport }, candidate: { batch: FrozenBatch; metrics: MetricReport }) {
   const a = baseline.metrics, b = candidate.metrics
   const decision = (kind: "promote" | "keep-baseline" | "inconclusive" | "not-comparable", reasons: string[]) => ({ decision: kind, baselineBatchId: baseline.batch.batchId, candidateBatchId: candidate.batch.batchId, changedCases: [...new Set([...a.highMisses, ...b.highMisses].filter((key) => a.highMisses.includes(key) !== b.highMisses.includes(key)))], reasons })
   const shape = (batch: FrozenBatch) => batch.schedule.map(({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots }) => ({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots })).sort((x, y) => hashJson(x).localeCompare(hashJson(y)))
   // Rules belong to the frozen experiment; comparisons never select a later rule set.
   if (baseline.batch.suite !== candidate.batch.suite || baseline.batch.truthDigest !== candidate.batch.truthDigest || hashJson(shape(baseline.batch)) !== hashJson(shape(candidate.batch)) || hashJson(baseline.batch.config.rules) !== hashJson(candidate.batch.config.rules)) return decision("not-comparable", ["Suites, frozen truth, full evaluation inputs, and preregistered rules must match."])
-  if ([a, b].some((value) => value.counts.unfinished > 0 || value.tokens.logicalUnknown > 0 || value.tokens.unknownRuns > 0)) return decision("inconclusive", ["Execution or logical/physical usage is incomplete; settled tokens are only a subtotal."])
+  if ([a, b].some((value) => value.counts.unfinished > 0 || value.counts.failed > 0 || value.counts.budgetTruncated > 0 || value.counts.partial > 0 || value.counts.skipped > 0 || value.tokens.logicalUnknown > 0 || value.tokens.unknownRuns > 0)) return decision("inconclusive", ["Execution or logical/physical usage is incomplete; settled tokens are only a subtotal."])
   if ([a, b].some((value) => value.normalFalseAlertRate.kind === "na" && value.normalFalseAlertRate.reason !== "zero-denominator")) return decision("inconclusive", ["Normal-case evaluation is incomplete, pending, conflicting, or undecidable."])
   if ([a.precision, b.precision, a.recall, b.recall].some((value) => value.kind === "na") || a.pendingAdjudications || b.pendingAdjudications) return decision("inconclusive", ["Quality ratios have pending, conflicting, undecidable adjudications, or empty denominators."])
   if (b.highMisses.some((key) => !a.highMisses.includes(key))) return decision("keep-baseline", ["The candidate introduces a high-impact functional miss."])

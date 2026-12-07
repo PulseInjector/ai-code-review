@@ -4,7 +4,7 @@ import { join } from "node:path"
 import pkg from "../../package.json"
 
 const root = join(import.meta.dir, "../..")
-const areas = ["cli", "snapshot", "runtime", "github", "java", "history", "eval"] as const
+const areas = ["cli", "snapshot", "runtime", "github", "java", "history", "eval", "orchestration"] as const
 type Area = (typeof areas)[number]
 type Mode = { kind: "local"; areas?: Area[] } | { kind: "live" } | { kind: "doctor"; live: boolean } | { kind: "help" }
 const usage = `Usage: bun run verify [--area ${areas.join("|")} | --live]\n       bun run verify doctor [--live]`
@@ -114,7 +114,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const local: Record<Area, Check[]> = {
     cli: [cli("cli")],
     snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts", "src/fixtures/java-eval.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
+    runtime: [sdk, command("runtime-tests", test("src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts", "src/runtime/specialists.test.ts"))],
     github: [{ name: "github journeys", run: async () => {
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)
@@ -124,6 +124,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       const { verifyHistoryCli } = await import("./history-cli")
       await verifyHistoryCli({ drive, scratch, evidence })
     } }],
+    orchestration: [command("orchestration-tests", test("src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"))],
     eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
