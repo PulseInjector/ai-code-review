@@ -836,8 +836,12 @@ C2 is committed as `0e73363`, with all 32 external Java oracle outcomes and
 24 fixed review snapshots verified. Its maintainer attribution names the
 operator-authorized agent and makes no independent-human claim. C3 is
 committed as `7d11070`, with hand-computed metrics, DAG conflicts and merges,
-and durable reconstruction after scratch deletion. C4 retains the primary
-model connection; phase routing and fingerprint changes remain C5 work.
+and durable reconstruction after scratch deletion. C4 is committed as
+`6f98c40`, with 108 real development reviews, 144 complete observations,
+64 adjudicated claims, and scratch-deleted report reconstruction. The
+[Control A decision record](segment-4-control-a-results.md) retains the
+protocol, stage losses, quality counts, usage, and limitations. C4 retains the
+primary model connection; phase routing and fingerprint changes remain C5 work.
 
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 

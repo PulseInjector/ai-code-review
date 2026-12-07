@@ -152,9 +152,9 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
       deps.progress?.({ batchId, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, event: "start", status: null })
       await journal.append({ kind: "observation-intent", batchId, observationId: slot.observationId, at: new Date().toISOString() })
       const started = Date.now(), runId = randomUUID()
+      const pairKey = `${slot.caseId}:${slot.repeat}`
       let body: z.infer<typeof observationBodySchema>
       try {
-        const pairKey = `${slot.caseId}:${slot.repeat}`
         const cached = paired.get(pairKey)
         if (cached) body = { ...cached, observationId: slot.observationId }
         else if (slot.arm === "full-a") {
@@ -170,7 +170,7 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null }), rechecks: [] }
         if (config.experiment === "control-a-paired") paired.set(pairKey, body)
         }
-        if (slot.arm === "paired-a") {
+        if (slot.arm === "paired-a" && body.evidence !== null && typeof body.evidence === "object" && "sessions" in body.evidence) {
           const selection = selectDisplayCandidates(body.candidates)
           const evidence = z.object({ sessions: z.array(z.object({ name: z.string(), status: z.string(), usage: z.object({ kind: z.string() }).passthrough(), durationMs: z.number().optional() })) }).parse(body.evidence)
           const discover = evidence.sessions.find(({ name }) => name === "discover")
@@ -181,6 +181,7 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
         }
       } catch (error) {
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: "failed", failureCode: "execution-failed", candidates: [], verifications: [], displayedIds: [], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([]), wallMs: Date.now() - started, sessionWorkMs: 0, stages: [], usage: { kind: "unknown", reason: "execution failed before settled evidence" }, physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" }, evidence: { failure: error instanceof Error ? error.message : "execution failed" }, rechecks: [] }
+        if (config.experiment === "control-a-paired") paired.set(pairKey, body)
       }
       body = observationBodySchema.parse(clean(body, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
       body.candidateDigest = hashJson(body.candidates)

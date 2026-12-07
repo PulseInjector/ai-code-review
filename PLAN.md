@@ -39,9 +39,10 @@ Action and workflow references.
 Segment 4 is in progress on `feat/segment-4`. C1 adds private local JSONL
 history and pruning, C2 adds eight Java families and 24 fixed review snapshots,
 and C3 adds frozen evaluation batches, DAG adjudication, and durable metrics.
-C4 implements the shared engine and eval-only Control A. Its deterministic
-checks and live development experiments are recorded in the
-[Segment 4 design](docs/segment-4-design.md). C5 through C8 remain outside this
+C4 implements the shared engine and eval-only Control A. C1 through C4 are
+implemented and verified. The [Segment 4 design](docs/segment-4-design.md) and
+[Control A results](docs/segment-4-control-a-results.md) record the checks and
+live development experiments. C5 through C8 remain outside this
 implementation pass. Control A retains the exact `segment-3-budget-v1`
 discovery deadline and supports no unsplit Arm A.
 

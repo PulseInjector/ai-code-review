@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { prepareContext } from "../context"
@@ -64,3 +64,22 @@ for (const family of catalog.families) {
     expect(new TextDecoder().decode(tracked.stdout).trim().split("\n").sort()).toEqual(family.files)
   }, 30_000)
 }
+
+test("the live-discovered proration overflow remains a proven novel root outside frozen truth", async () => {
+  const family = catalog.families.find(({ familyId }) => familyId === "dev-computed")
+  if (!family) throw new Error("missing proration family")
+  const directory = join(scratch, "proration-overflow-regression")
+  const commits = await createJavaEvalRepository({ directory, family })
+  const assertion = new URL("../../evals/assertions/regressions/proration-overflow/OverflowAssertions.java", import.meta.url)
+  for (const kind of ["defect", "normal", "fix"] as const) {
+    const classes = join(scratch, `overflow-classes-${kind}`)
+    await mkdir(classes)
+    const original = await runJavaEvalOracle({ directory, family, sha: commits[kind], classesDirectory: classes })
+    expect(original.exitCode).toBe(kind === "defect" ? 1 : 0)
+    const compiled = Bun.spawnSync(["javac", "-cp", classes, "-d", classes, assertion.pathname], { stdout: "pipe", stderr: "pipe" })
+    expect(compiled.exitCode).toBe(0)
+    const proof = Bun.spawnSync(["java", "-cp", classes, "example.OverflowAssertions"], { stdout: "pipe", stderr: "pipe" })
+    expect(proof.exitCode).toBe(kind === "fix" ? 1 : 0)
+    if (kind === "fix") expect(new TextDecoder().decode(proof.stderr)).toContain("integer product overflow: expected 100000000 but got -38547332")
+  }
+}, 15_000)

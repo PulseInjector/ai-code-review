@@ -6,6 +6,7 @@
     { "id": "sdk-and-request-policy", "command": "bun run verify --area runtime" },
     { "id": "pr-state-publication-and-feedback", "command": "bun run verify --area github" },
     { "id": "java-review-and-lifecycle", "command": "bun run verify --area java" },
-    { "id": "private-history-and-recovery", "command": "bun run verify --area history" }
+    { "id": "private-history-and-recovery", "command": "bun run verify --area history" },
+    { "id": "live-discovered-proration-overflow", "command": "bun run verify --area java", "basis": "External overflow oracle proves an additional root in the frozen dev-computed:fix snapshot. Retain the original catalog and commit ranges for completed batches; revise truth only in a new batch." }
   ]
 }

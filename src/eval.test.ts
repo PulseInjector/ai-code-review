@@ -45,6 +45,19 @@ test("durable adjudications are idempotent and reject wrong observation referenc
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
 
+test("a paired execution failure is one physical observation and never retries in the other arm", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-paired-failure-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "{{SECRET_pbcgkz3w}}" }
+    let calls = 0
+    const result = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-paired.json", out: join(scratch, "batch"), selection: { kind: "case", id: "dev-null:defect" } }, { env, review: async () => { calls++; throw new Error("failed before snapshot") } })
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(result.batchId, location)
+    expect(calls).toBe(3); expect(result.failed).toBe(6)
+    expect(new Set(data.observations.map(({ physicalRunId }) => physicalRunId)).size).toBe(3)
+    expect(data.observations.every(({ candidates }) => candidates.length === 0)).toBe(true)
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
 test("acceptance is stamped durably before model configuration fails", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-acceptance-"))
   try {
