@@ -904,7 +904,7 @@ Deterministic engineering checks and live model evidence are strictly separated.
 
 ## 11. Implementation checkpoint order
 
-Implementation status through C4 is recorded here. C1 is committed as
+Implementation status through C5 is recorded here. C1 is committed as
 `8cd5ea4`, with local fault tests, a live review surviving scratch deletion,
 and the Ubuntu 24.04 ext4 run
 [47786687556](https://github.com/PulseInjector/ai-code-review/actions/runs/47786687556).
@@ -916,8 +916,13 @@ and durable reconstruction after scratch deletion. C4 is committed as
 `6f98c40`, with 108 real development reviews, 144 complete observations,
 64 adjudicated claims, and scratch-deleted report reconstruction. The
 [Control A decision record](segment-4-control-a-results.md) retains the
-protocol, stage losses, quality counts, usage, and limitations. C4 retains the
-primary model connection; phase routing and fingerprint changes remain C5 work.
+protocol, stage losses, quality counts, usage, and limitations. C5 is committed as `bf4cfba`. Deterministic runtime, GitHub, evaluation,
+and contract checks passed. Both configured models passed live smoke checks,
+and a tiered dev-branch local review completed with one verified issue and exact
+per-model token attribution. The initial candidate transport error and a separate
+citation-invalid, batch-truncated review remain retained failure evidence.
+The current fingerprint is version 2, the handoff manifest is version 3, and
+frozen evaluation batches use schema version 2. C6 follows next.
 
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 
