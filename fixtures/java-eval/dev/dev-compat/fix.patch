@@ -1,0 +1,20 @@
+diff --git a/src/example/InvoiceSerializer.java b/src/example/InvoiceSerializer.java
+--- a/src/example/InvoiceSerializer.java
++++ b/src/example/InvoiceSerializer.java
+@@ -1,8 +1,8 @@
+-package example;
+-
+-import java.util.Map;
+-public final class InvoiceSerializer {
+-  public Map<String, Long> serialize(long cents) {
+-    return Map.of("amountCents", cents);
+-  }
+-}
++package example;
++
++import java.util.Map;
++public final class InvoiceSerializer {
++  public Map<String, Long> serialize(long cents) {
++    return Map.of("totalCents", cents);
++  }
++}

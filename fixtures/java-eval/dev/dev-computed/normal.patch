@@ -1,0 +1,18 @@
+diff --git a/src/example/ProrationCalculator.java b/src/example/ProrationCalculator.java
+--- a/src/example/ProrationCalculator.java
++++ b/src/example/ProrationCalculator.java
+@@ -1,7 +1,7 @@
+-package example;
+-
+-public final class ProrationCalculator {
+-  public long charge(int monthlyCents, int usedDays, int totalDays) {
+-    return monthlyCents * usedDays / totalDays;
+-  }
+-}
++package example;
++
++public final class ProrationCalculator {
++  public long charge(int monthlyCents, int usedDays, int totalDays) {
++    return (long) monthlyCents * usedDays / totalDays;
++  }
++}

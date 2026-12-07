@@ -1,5 +1,13 @@
 # Java Fixtures
 
+The Segment 4 quality suite adds eight families and 24 fixed review ranges.
+`bun run verify --area java` also rebuilds their fixed commits, runs external
+oracles on all 32 base, defect, normal, and fix commits, checks suite separation,
+and scans prepared material and prompts for label leakage. The assertions and
+labels remain outside generated repositories. `--area snapshot` includes the
+same material-isolation checks. These are engineering checks without model
+calls, separate from acceptance model evaluation.
+
 The Java fixture supplies a small executable behavior oracle so the review acceptance cases have known defect, fix, and guarded outcomes.
 
 ## Sub-features

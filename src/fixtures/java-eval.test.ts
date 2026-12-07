@@ -1,0 +1,66 @@
+import { afterAll, beforeAll, expect, test } from "bun:test"
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { prepareContext } from "../context"
+import { buildDiscoveryPrompts } from "../discovery"
+import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, runJavaEvalOracle } from "./java-eval"
+
+const catalog = await readCaseCatalog()
+let scratch: string
+beforeAll(async () => { scratch = await mkdtemp(join(await realpath(tmpdir()), "java-eval-suite-")) })
+afterAll(async () => { if (scratch) await rm(scratch, { recursive: true, force: true }) })
+
+test("the quality catalog has eight isolated families, four categories per split, and 24 real review ranges", () => {
+  expect(catalog.families).toHaveLength(8)
+  expect(catalog.families.flatMap(({ cases }) => cases)).toHaveLength(24)
+  for (const suite of ["dev", "acceptance"]) {
+    const families = catalog.families.filter((family) => family.suite === suite)
+    expect(families).toHaveLength(4)
+    expect(new Set(families.map(({ category }) => category)).size).toBe(4)
+  }
+  const crossing = structuredClone(catalog)
+  crossing.families.find(({ suite }) => suite === "acceptance")!.leakageGroup = crossing.families[0]!.leakageGroup
+  expect(caseCatalogSchema.safeParse(crossing).success).toBe(false)
+  const duplicate = structuredClone(catalog)
+  duplicate.families.push(duplicate.families[0]!)
+  expect(caseCatalogSchema.safeParse(duplicate).success).toBe(false)
+})
+
+for (const family of catalog.families) {
+  test(`${family.familyId}: fixed commits, source walkthrough, four external oracles and label-free snapshots`, async () => {
+    const directory = join(scratch, family.familyId)
+    const commits = await createJavaEvalRepository({ directory, family })
+    expect(commits).toEqual(family.commits)
+    expect(commits).toEqual(JSON.parse(await readFile(new URL(`../../fixtures/java-eval/${family.suite}/${family.familyId}/commits.json`, import.meta.url), "utf8")))
+    const truth = await readFamilyTruth(family)
+    expect(truth.adjudicator.kind).toBe("agent-maintainer")
+    expect(truth.cases.find(({ expected }) => expected === "defect")?.roots).toHaveLength(1)
+    for (const kind of ["base", "defect", "normal", "fix"] as const) {
+      const oracle = await runJavaEvalOracle({ directory, family, sha: commits[kind], classesDirectory: join(scratch, `${family.familyId}-classes-${kind}`) })
+      expect(oracle.exitCode).toBe(kind === "defect" ? 1 : 0)
+      if (kind !== "defect") expect(oracle.stdout).toContain("JAVA_EVAL_ORACLE_OK")
+      else expect(oracle.stderr).toMatch(/AssertionError|NullPointerException/u)
+    }
+    for (const entry of family.cases) {
+      expect(entry.baseSha).not.toBe(entry.headSha)
+      const out = join(scratch, `${entry.caseId.replace(":", "-")}-material`)
+      const context = await prepareContext({ repo: directory, base: entry.baseSha, head: entry.headSha, out })
+      expect(context.status).toBe("complete")
+      expect(context.changes.length).toBeGreaterThan(0)
+      expect(context.files.every(({ path }) => family.files.includes(path))).toBe(true)
+      const prompts = await buildDiscoveryPrompts(context, join(out, "material"))
+      const modelInput = `${JSON.stringify(context)}\n${JSON.stringify(prompts)}`
+      for (const sentinel of [truth.sentinel, "S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer"]) expect(modelInput).not.toContain(sentinel)
+      for (const file of await readdir(join(out, "material"), { recursive: true, withFileTypes: true })) {
+        if (!file.isFile()) continue
+        const text = await readFile(join(file.parentPath, file.name), "utf8")
+        expect(text).not.toContain(truth.sentinel)
+        expect(text).not.toContain("JAVA_EVAL_ORACLE_OK")
+        expect(text).not.toContain("EvalAssertions")
+      }
+    }
+    const tracked = Bun.spawnSync(["git", "-C", directory, "ls-tree", "-r", "--name-only", commits.defect], { stdout: "pipe" })
+    expect(new TextDecoder().decode(tracked.stdout).trim().split("\n").sort()).toEqual(family.files)
+  }, 30_000)
+}

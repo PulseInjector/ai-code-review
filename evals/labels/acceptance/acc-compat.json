@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "familyId": "acc-compat",
+  "suite": "acceptance",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-compat",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "acc-compat:defect",
+      "expected": "defect",
+      "rationale": "The formatter substitutes enum.name() for the lowercase wireName().",
+      "roots": [
+        {
+          "rootId": "acc-compat:root-1",
+          "impact": "high-functional",
+          "businessRule": "Partner webhooks use the lowercase settled wire status.",
+          "trigger": "A settled payment is formatted and sent to PartnerSink.",
+          "rootCause": "The formatter substitutes enum.name() for the lowercase wireName().",
+          "consequence": "The partner drops otherwise valid settled-payment events.",
+          "paths": [
+            "src/example/PartnerSink.java",
+            "src/example/PaymentStatus.java",
+            "src/example/WebhookEventFormatter.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "acc-compat:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "acc-compat:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}

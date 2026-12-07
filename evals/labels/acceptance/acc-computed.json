@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "familyId": "acc-computed",
+  "suite": "acceptance",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-computed",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "acc-computed:defect",
+      "expected": "defect",
+      "rationale": "Math.abs removes each refund's negative sign before summation.",
+      "roots": [
+        {
+          "rootId": "acc-computed:root-1",
+          "impact": "high-functional",
+          "businessRule": "Negative refund entries reduce settlement revenue.",
+          "trigger": "The ledger sums a 1000-cent sale and a negative 250-cent refund.",
+          "rootCause": "Math.abs removes each refund's negative sign before summation.",
+          "consequence": "Net settlement is inflated from 750 to 1250 cents.",
+          "paths": [
+            "src/example/Entry.java",
+            "src/example/FeeLedger.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "acc-computed:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "acc-computed:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}
