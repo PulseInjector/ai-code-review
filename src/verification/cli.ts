@@ -4,7 +4,7 @@ import { join } from "node:path"
 import pkg from "../../package.json"
 
 const root = join(import.meta.dir, "../..")
-const areas = ["cli", "snapshot", "runtime", "github", "java"] as const
+const areas = ["cli", "snapshot", "runtime", "github", "java", "history"] as const
 type Area = (typeof areas)[number]
 type Mode = { kind: "local"; area?: Area } | { kind: "live" } | { kind: "doctor"; live: boolean } | { kind: "help" }
 const usage = `Usage: bun run verify [--area ${areas.join("|")} | --live]\n       bun run verify doctor [--live]`
@@ -79,7 +79,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const scratch = join(evidence, "scratch")
   await mkdir(scratch)
   console.log(`Evidence: ${evidence}`)
-  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: live ? evidence : scratch }
+  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: live ? evidence : scratch, REVIEW_HISTORY_DIRECTORY: join(scratch, "history") }
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key]
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
   if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "" })
@@ -115,6 +115,10 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       await verifyGithubCli(drive)
     } }],
     java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts"))],
+    history: [command("history-tests", test("src/redact.test.ts", "src/local-store.test.ts")), { name: "history journey", run: async () => {
+      const { verifyHistoryCli } = await import("./history-cli")
+      await verifyHistoryCli({ drive, scratch, evidence })
+    } }],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.area ? local[mode.area] : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot")]

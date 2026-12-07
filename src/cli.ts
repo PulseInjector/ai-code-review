@@ -8,11 +8,20 @@ import { jobResultSchema, type JobResult } from "./pr-contracts"
 import type { PrReviewDependencies, ReviewCommandOutcome } from "./pr-review"
 import type { PublishDependencies } from "./publish"
 import { readProductCommit, readProductIdentity } from "./product-identity"
+import { randomUUID } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { join, resolve } from "node:path"
+import { z } from "zod"
+import type { HistoryQuery, PruneOptions } from "./local-store"
+import { redactFloor } from "./redact"
+import { hashJson } from "./canonical-json"
 
 export type Command =
   | { kind: "review-local"; input: ReviewInput }
   | { kind: "review-pr"; repository: string; pr: number; config: string; out: string }
   | { kind: "publish"; repository: string; pr: number; packageDirectory: string; reviewJobResult: JobResult }
+  | { kind: "history"; query: HistoryQuery; format: "json" | "text" }
+  | { kind: "history-prune"; options: PruneOptions }
 
 export function parseReviewInput(argv: string[]): ReviewInput {
   const args = argv[0] === "--" ? argv.slice(1) : argv
@@ -35,7 +44,9 @@ export function parseReviewInput(argv: string[]): ReviewInput {
 const LOCAL_HELP = "usage: bun run src/cli.ts --repo <path> --base <revision> --head <revision> --out <new-directory>"
 const HELP = [LOCAL_HELP,
   "       bun run src/cli.ts review --repository <owner/name> --pr <number> [--config <path>] --out <new-directory>",
-  "       bun run src/cli.ts publish --repository <owner/name> --pr <number> --package <directory> --review-job-result <result>"].join("\n")
+  "       bun run src/cli.ts publish --repository <owner/name> --pr <number> --package <directory> --review-job-result <result>",
+  "       bun run history -- [--limit <number> | --run <uuid> | --batches [--suite dev|acceptance]] [--format json|text]",
+  "       bun run history -- prune [--older-than 90d] [--max-size 200MB] [--keep-min 20] [--apply]"].join("\n")
 
 function normalizedArgs(argv: readonly string[]): string[] {
   return argv[0] === "--" ? [...argv.slice(1)] : [...argv]
@@ -44,7 +55,7 @@ function normalizedArgs(argv: readonly string[]): string[] {
 export function isHelpOnlyCommand(argv: readonly string[]): boolean {
   const args = normalizedArgs(argv)
   return args.length === 1 && (args[0] === "--help" || args[0] === "-h") ||
-    args.length === 2 && (args[0] === "review" || args[0] === "publish") && (args[1] === "--help" || args[1] === "-h")
+    args.length === 2 && ["review", "publish", "history"].includes(args[0]!) && (args[1] === "--help" || args[1] === "-h")
 }
 
 function parseFlagValues(args: readonly string[], allowed: readonly string[]): Map<string, string> {
@@ -84,6 +95,31 @@ export function parseCommand(argv: readonly string[]): Command {
   if (args.length === 0) throw new Error(HELP)
   if (args[0]!.startsWith("--")) return { kind: "review-local", input: parseReviewInput(args) }
   const [subcommand, ...flags] = args
+  if (subcommand === "history") {
+    const number = (text: string, label: string) => {
+      if (!/^(?:0|[1-9]\d*)$/u.test(text) || !Number.isSafeInteger(Number(text))) throw new Error(`invalid ${label}`)
+      return Number(text)
+    }
+    if (flags[0] === "prune") {
+      const apply = flags.includes("--apply")
+      if (flags.filter((value) => value === "--apply").length > 1) throw new Error("duplicate --apply")
+      const values = parseFlagValues(flags.slice(1).filter((value) => value !== "--apply"), ["--older-than", "--max-size", "--keep-min"])
+      const days = /^(\d+)d$/u.exec(values.get("--older-than") ?? "90d")
+      const size = /^(\d+)(B|KB|MB|GB)$/u.exec(values.get("--max-size") ?? "200MB")
+      if (!days || !size) throw new Error("invalid prune duration or size")
+      const units: Record<string, number> = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 }
+      return { kind: "history-prune", options: { apply, olderThanDays: number(days[1]!, "days"), maxSizeBytes: number(size[1]!, "size") * units[size[2]!]!, keepMin: number(values.get("--keep-min") ?? "20", "keep-min") } }
+    }
+    const batches = flags.includes("--batches")
+    if (flags.filter((value) => value === "--batches").length > 1) throw new Error("duplicate --batches")
+    const values = parseFlagValues(flags.filter((value) => value !== "--batches"), ["--limit", "--run", "--suite", "--format"])
+    const format = z.enum(["json", "text"]).parse(values.get("--format") ?? "json")
+    const limit = number(values.get("--limit") ?? (batches ? "10" : "20"), "limit")
+    if (limit === 0 || batches && values.has("--run") || !batches && values.has("--suite") || values.has("--run") && values.has("--limit")) throw new Error("incompatible history selection")
+    const query: HistoryQuery = batches ? { kind: "batches", limit, ...(values.has("--suite") ? { suite: z.enum(["dev", "acceptance"]).parse(values.get("--suite")) } : {}) }
+      : { kind: "runs", limit, ...(values.has("--run") ? { runId: z.uuidv4().parse(values.get("--run")) } : {}) }
+    return { kind: "history", query, format }
+  }
   if (subcommand === "review") {
     const values = parseFlagValues(flags, ["--repository", "--pr", "--config", "--out"])
     const repository = parseRepository(required(values, "--repository"))
@@ -108,12 +144,8 @@ export function parseCommand(argv: readonly string[]): Command {
 }
 
 function sanitizeCliError(error: unknown, env: NodeJS.ProcessEnv): string {
-  let message = error instanceof Error ? error.message : "the command failed"
-  for (const name of ["GITHUB_TOKEN", "REVIEW_MODEL_API_KEY"]) {
-    const secret = env[name]
-    if (secret !== undefined && secret !== "") message = message.replaceAll(secret, "[redacted]")
-  }
-  return message.replaceAll("::", ": :").replace(/[\r\n]+/gu, " ").slice(0, 2_000) || "the command failed"
+  return redactFloor(error instanceof Error ? error.message : "the command failed", [env.GITHUB_TOKEN ?? "", env.REVIEW_MODEL_API_KEY ?? ""])
+    .replaceAll("::", ": :").slice(0, 2_000) || "the command failed"
 }
 
 export function reviewPrSummaryLine(outcome: ReviewCommandOutcome): string {
@@ -174,9 +206,47 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
     switch (command.kind) {
       case "review-local": {
         const { runReview } = await import("./review")
-        const run = await runReview(command.input)
-        stdout(JSON.stringify({ runDirectory: run.runDirectory, result: run.artifacts.result }))
-        return run.artifacts.result.status === "failed" ? 1 : 0
+        const { openJournal, resolveStoreLocation } = await import("./local-store")
+        const { loadModelConfiguration } = await import("./runtime/worker-process")
+        const location = await resolveStoreLocation({ env, forbiddenCheckouts: [command.input.repo, import.meta.dir] })
+        const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + 600_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
+        const runId = randomUUID()
+        const repository = { path: resolve(command.input.repo) }
+        try {
+          await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
+          const run = await runReview(command.input, { runId, getModelConfiguration: () => loadModelConfiguration(env) })
+          let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
+          try {
+            const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))
+            const [configuration, timing, sessions] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
+            const appended = await journal.append({ kind: "run-finished", evidence: { runId, at: new Date().toISOString(), repository, result: run.artifacts.result, resultDigest: hashJson(run.artifacts.result),
+              candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions,
+              terminalFailure: ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "") ? "budget-truncated" : run.artifacts.result.status === "failed" ? "run-failed" : "none" } })
+            await journal.close()
+            history = { kind: "committed", runId, recordDigest: appended.digest }
+          } catch { await journal.close().catch(() => {}); history = { kind: "failed", runId, code: "history-persistence-failed" } }
+          stdout(JSON.stringify({ runDirectory: run.runDirectory, result: run.artifacts.result, history }))
+          return run.artifacts.result.status === "failed" || history.kind === "failed" ? 1 : 0
+        } catch (error) {
+          try {
+            await journal.append({ kind: "run-failed-before-snapshot", evidence: { runId, at: new Date().toISOString(), repository, code: "preparation-failed", message: sanitizeCliError(error, env) } })
+          } finally { await journal.close() }
+          throw error
+        }
+      }
+      case "history": {
+        const { readHistory, resolveStoreLocation } = await import("./local-store")
+        const location = await resolveStoreLocation({ env, forbiddenCheckouts: [import.meta.dir] })
+        const snapshot = await readHistory({ location, query: command.query })
+        stdout(command.format === "json" ? JSON.stringify(snapshot) : snapshot.records.map((event) => JSON.stringify(event)).join("\n"))
+        return snapshot.issues.some(({ code }) => code !== "incomplete-tail") ? 1 : 0
+      }
+      case "history-prune": {
+        const { pruneReviewHistory, resolveStoreLocation } = await import("./local-store")
+        const location = await resolveStoreLocation({ env, forbiddenCheckouts: [import.meta.dir] })
+        const result = await pruneReviewHistory({ location, options: command.options })
+        stdout(JSON.stringify(result))
+        return result.errors.length ? 1 : 0
       }
       case "review-pr": {
         const budget = createBudget(systemClock, 600_000)

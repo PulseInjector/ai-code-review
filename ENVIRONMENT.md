@@ -130,6 +130,31 @@ The 600-second budget covers preparation, worker initialization, old-finding rec
 
 The command writes one JSON summary to stdout. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
 
+## Local durable history
+
+Local reviews commit their result, candidates, verification decisions, version
+hashes, configuration, timing, and usage to private JSONL journals. The default
+root is `$XDG_DATA_HOME/ai-code-review/`, or
+`~/.local/share/ai-code-review/` when `XDG_DATA_HOME` is unset.
+`REVIEW_HISTORY_DIRECTORY` selects an absolute alternative. The root must be
+outside Git checkouts, contain no symlink components, and have private `0700`
+permissions if it already exists. The command creates missing managed
+directories with `0700` and journal files with `0600`. An existing public
+directory is rejected; the command never changes its permissions automatically.
+
+```sh
+bun run history -- --limit 20
+bun run history -- --run <run-uuid>
+bun run history -- prune
+bun run history -- prune --older-than 90d --max-size 200MB --keep-min 20 --apply
+```
+
+`history prune` previews deletions by default. It deletes eligible whole review
+shards only when `--apply` is present, preserving the newest `keep-min` sealed
+shards and recent active writers. Evaluation journals are pinned separately.
+History survives deletion of a review's output directory. A successful review
+whose history cannot be committed exits `1` and reports `history.kind: failed`.
+
 ## Pull request review
 
 Use the PR form to capture the current API snapshot and run the same local reviewer:

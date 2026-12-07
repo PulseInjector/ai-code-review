@@ -1,0 +1,176 @@
+import { afterEach, expect, test } from "bun:test"
+import { randomUUID } from "node:crypto"
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { openJournal, pruneReviewHistory, readHistory, resolveStoreLocation, type StoreEvent } from "./local-store"
+
+const scratch: string[] = []
+async function setup() {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), "history-test-"))
+  scratch.push(directory)
+  const location = await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: join(directory, "store") }, forbiddenCheckouts: [] })
+  return { directory, location }
+}
+afterEach(async () => { await Promise.all(scratch.splice(0).map((path) => rm(path, { recursive: true, force: true }))) })
+const event = (runId = randomUUID()): Extract<StoreEvent, { kind: "run-started" }> => ({ kind: "run-started", runId, at: "2026-12-07T00:00:00Z", repository: { path: "/synthetic" }, versions: {} })
+async function write(location: Awaited<ReturnType<typeof setup>>["location"], events = [event()]) {
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  for (const item of events) await writer.append(item)
+  await writer.close()
+  return writer
+}
+
+test("root admission rejects Git directories, worktree files, symlinks, forbidden trees and public roots before creating children", async () => {
+  const { directory } = await setup()
+  for (const kind of ["git-directory", "git-file", "symlink", "forbidden", "public"] as const) {
+    const parent = join(directory, kind)
+    await mkdir(parent, { mode: 0o700 })
+    let root = join(parent, "store")
+    if (kind === "git-directory") await mkdir(join(parent, ".git"))
+    if (kind === "git-file") await writeFile(join(parent, ".git"), "gitdir: /some/worktree")
+    if (kind === "symlink") { await symlink(parent, join(directory, "linked")); root = join(directory, "linked", "store") }
+    if (kind === "public") { root = parent; await chmod(parent, 0o755) }
+    await expect(resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: root }, forbiddenCheckouts: kind === "forbidden" ? [parent] : [] })).rejects.toThrow()
+    expect(await readdir(parent)).toEqual(kind.startsWith("git-") ? [".git"] : [])
+  }
+})
+
+test("durable private frames survive fresh reads, redact secrets and seal once", async () => {
+  const { location } = await setup()
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: ["ACTIVE-SENTINEL"], deadlineEpochMs: Date.now() + 30_000 })
+  await writer.append({ ...event(), versions: { secret: "ACTIVE-\x07SENTINEL", nested: ["ghp_abcdefghijklmnopqrstuvwxyz"] } })
+  await writer.close(); await writer.close()
+  await expect(writer.append(event())).rejects.toThrow()
+  const directory = join(location.root, "journals", "review")
+  const path = join(directory, (await readdir(directory))[0]!)
+  expect((await lstat(location.root)).mode & 0o777).toBe(0o700)
+  expect((await lstat(directory)).mode & 0o777).toBe(0o700)
+  expect((await lstat(path)).mode & 0o777).toBe(0o600)
+  const bytes = await readFile(path, "utf8")
+  expect(bytes).not.toContain("SENTINEL")
+  expect(bytes).not.toContain("ghp_")
+  const frames = bytes.trim().split("\n").map((line) => JSON.parse(line))
+  expect(frames[0].redacted).toBe(true)
+  expect(frames.at(-1).event.kind).toBe("shard-sealed")
+  const snapshot = await readHistory({ location, query: { kind: "runs" } })
+  expect(snapshot.issues).toEqual([])
+  expect(snapshot.records).toHaveLength(1)
+  expect(snapshot.redactions).toHaveLength(1)
+  expect(snapshot.redactions[0]?.originalDigest).toBe(frames[0].originalDigest)
+  expect((await readHistory({ location, query: { kind: "runs" } })).digest).toBe(snapshot.digest)
+})
+
+test("unsafe secret replacement and oversized frames fail before writing and permit later valid appends", async () => {
+  const { location } = await setup()
+  const secret = randomUUID()
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: [secret], deadlineEpochMs: Date.now() + 30_000 })
+  await expect(writer.append(event(secret))).rejects.toThrow("secret-rejected")
+  await expect(writer.append({ ...event(), versions: "x".repeat(4 * 1024 * 1024) })).rejects.toThrow("4 MiB")
+  await writer.append(event()); await writer.close()
+  expect((await readHistory({ location, query: { kind: "runs" } })).records).toHaveLength(1)
+})
+
+test("a damaged complete row quarantines only its suffix while an incomplete tail preserves the committed prefix", async () => {
+  const { location } = await setup()
+  await write(location, [event(), event(), event()])
+  const directory = join(location.root, "journals", "review")
+  const path = join(directory, (await readdir(directory))[0]!)
+  const lines = (await readFile(path, "utf8")).split("\n")
+  lines[1] = "damaged complete row"
+  await writeFile(path, lines.join("\n"), { mode: 0o600 })
+  await write(location, [event()])
+  let result = await readHistory({ location, query: { kind: "runs", limit: 20 } })
+  expect(result.records).toHaveLength(2)
+  expect(result.issues.some(({ code, line }) => code === "damaged-frame" && line === 2)).toBe(true)
+  await writeFile(path, `${lines[0]}\n{unfinished`, { mode: 0o600 })
+  result = await readHistory({ location, query: { kind: "runs", limit: 20 } })
+  expect(result.records).toHaveLength(2)
+  expect(result.issues.map(({ code }) => code)).toEqual(["incomplete-tail"])
+})
+
+test("review reads stop at the newest selected shard and eval journals remain separate", async () => {
+  const { location } = await setup()
+  await write(location)
+  const latest = event()
+  await write(location, [latest])
+  const batchId = randomUUID()
+  const writer = await openJournal({ location, scope: { kind: "eval", batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  await writer.append({ kind: "batch-started", batch: { batchId, suite: "dev" } }); await writer.close()
+  const reviews = await readHistory({ location, query: { kind: "runs", limit: 1 } })
+  expect(reviews.scannedShards).toBe(1)
+  expect(reviews.records).toHaveLength(1)
+  expect(reviews.records[0]).toEqual(latest)
+  const batch = await readHistory({ location, query: { kind: "batch", batchId } })
+  expect(batch.records).toEqual([{ kind: "batch-started", batch: { batchId, suite: "dev" } }])
+})
+
+test("unsupported versions and conflicting semantic IDs remain visible as errors", async () => {
+  const { location } = await setup()
+  const same = event()
+  await write(location, [same])
+  await write(location, [{ ...same, versions: { changed: true } }])
+  expect((await readHistory({ location, query: { kind: "runs" } })).issues.some(({ code }) => code === "conflict")).toBe(true)
+  const directory = join(location.root, "journals", "review")
+  const path = join(directory, (await readdir(directory))[0]!)
+  const lines = (await readFile(path, "utf8")).split("\n")
+  lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), version: 99 })
+  await writeFile(path, lines.join("\n"), { mode: 0o600 })
+  expect((await readHistory({ location, query: { kind: "runs" } })).issues.some(({ code }) => code === "unsupported-version")).toBe(true)
+})
+
+test("pruning defaults to dry-run, preserves keep-min and active shards, and never deletes eval", async () => {
+  const { location } = await setup()
+  for (let index = 0; index < 4; index++) await write(location)
+  const active = await openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  await active.append(event())
+  const batchId = randomUUID()
+  const pinned = await openJournal({ location, scope: { kind: "eval", batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  await pinned.append({ kind: "batch-started", batch: { batchId } }); await pinned.close()
+  const pinnedBefore = await readHistory({ location, query: { kind: "batch", batchId } })
+  const options = { olderThanDays: 0, maxSizeBytes: 0, keepMin: 2 }
+  const preview = await pruneReviewHistory({ location, options })
+  expect(preview.applied).toBe(false)
+  expect(preview.plan).toHaveLength(2)
+  expect(preview.summary.review.unsealedShards).toBe(1)
+  expect(preview.summary.eval.shards).toBe(1)
+  const applied = await pruneReviewHistory({ location, options: { ...options, apply: true } })
+  expect(applied.deleted).toHaveLength(2)
+  expect(applied.errors).toEqual([])
+  expect((await readdir(join(location.root, "journals", "review"))).length).toBe(3)
+  expect((await readHistory({ location, query: { kind: "batch", batchId } })).digest).toBe(pinnedBefore.digest)
+  expect((await pruneReviewHistory({ location, options: { ...options, apply: true } })).deleted).toEqual([])
+  await active.close()
+})
+
+test("old crash orphans can be pruned while symlink substitutions are rejected", async () => {
+  const { location, directory } = await setup()
+  await write(location)
+  const root = join(location.root, "journals", "review")
+  const path = join(root, (await readdir(root))[0]!)
+  const lines = (await readFile(path, "utf8")).split("\n")
+  await writeFile(path, `${lines[0]}\n{unfinished`, { mode: 0o600 })
+  await utimes(path, new Date(0), new Date(0))
+  expect((await pruneReviewHistory({ location, options: { keepMin: 0, olderThanDays: 0 } })).plan[0]?.reason).toBe("orphan-unsealed")
+  await rm(path)
+  await writeFile(join(directory, "outside"), "private", { mode: 0o600 })
+  await symlink(join(directory, "outside"), path)
+  await expect(pruneReviewHistory({ location, options: { apply: true } })).rejects.toThrow()
+  expect(await readFile(join(directory, "outside"), "utf8")).toBe("private")
+})
+
+test("eight subprocess writers preserve >8 KiB frames and SIGKILL leaves only an incomplete EOF tail", async () => {
+  const { location } = await setup()
+  const script = join(import.meta.dir, "verification", "history-writer.ts")
+  const killed = Bun.spawn([process.execPath, script, location.root, "crash"], { stdout: "pipe", stderr: "pipe" })
+  const reader = killed.stdout.getReader()
+  const ready = await reader.read()
+  expect(new TextDecoder().decode(ready.value)).toContain("ready")
+  const children = Array.from({ length: 7 }, () => Bun.spawn([process.execPath, script, location.root], { stdout: "pipe", stderr: "pipe" }))
+  killed.kill("SIGKILL")
+  await killed.exited
+  expect(await Promise.all(children.map((child) => child.exited))).toEqual(Array(7).fill(0))
+  const snapshot = await readHistory({ location, query: { kind: "runs", limit: 100 } })
+  expect(snapshot.records).toHaveLength(40)
+  expect(snapshot.issues.map(({ code }) => code)).toEqual(["incomplete-tail"])
+}, 30_000)

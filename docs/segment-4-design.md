@@ -801,13 +801,13 @@ Prototype gates P1–P3, P5, P8–P12 were executed in disposable scratch script
 | **P11** | Does a worst-case 24-candidate + 8-verification frame fit inside 4 MiB and commit inside the 30 s finish reserve? | **PASS** | Worst-case max-length frame serialized to **445,149 bytes (434.7 KiB, 10.61% of 4 MiB)** and committed (`fsync` + dir `fsync`) in **0.34 ms**. |
 | **P12** | Does root admission reject worktree `.git` files, symlinks, nested repos, product checkouts, and `0755` dirs before `mkdir`, and does control-byte-first redaction block spliced tokens? | **PASS** | All 6 unsafe paths rejected with zero directories created; control-byte-spliced `ghp_1234567890\x07...`, URL userinfo, and active keys completely scrubbed; `prepareContext` emitted zero label sentinels. |
 
-### 9.1 Remaining policy choice for human review before implementation
+### 9.1 Confirmed Control A time window
 
-All technical uncertainties and trigger/storage/routing policies are settled above. One evaluation-protocol detail remains open for confirmation before C4/C8:
-
-1. **Full-flow Control A time window (recommended: exact `segment-3-budget-v1` reservations):**
-   - *Recommended:* Keep the exact `segment-3-budget-v1` stage deadlines (`discoveryEpochMs` unchanged) for full-flow Arm A so Arm A and Arm B share identical discovery windows and directly isolate verification's budget/latency impact.
-   - *Alternative:* Also offer an optional labeled third arm (`arm-a-unsplit`) giving Arm A the full unsplit analysis window (`discoveryEpochMs = analysisStopEpochMs`).
+The operator confirmed the recommended policy before implementation on
+2026-12-07. Full-flow Arm A keeps the exact `segment-3-budget-v1` stage
+deadlines, with `discoveryEpochMs` unchanged. Arm A and Arm B therefore share
+identical discovery windows and isolate verification's budget and latency
+impact. No `arm-a-unsplit` arm is supported.
 
 ---
 
