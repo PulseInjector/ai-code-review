@@ -2,7 +2,7 @@ import { chmod, lstat, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
-import { gitShaSchema } from "../identity"
+import { gitShaSchema, digestSchema } from "../identity"
 
 const root = fileURLToPath(new URL("../../", import.meta.url))
 const nameSchema = z.string().regex(/^(?:dev|acc)-[a-z]+$/u)
@@ -15,7 +15,7 @@ export const familySchema = z.strictObject({
   commits: z.strictObject({ base: gitShaSchema, defect: gitShaSchema, normal: gitShaSchema, fix: gitShaSchema }),
   cases: z.array(z.strictObject({ caseId: z.string().regex(/^(?:dev|acc)-[a-z]+:(?:defect|normal|fix)$/u), kind: caseKindSchema, baseSha: gitShaSchema, headSha: gitShaSchema })).length(3),
 }).refine((family) => new Set(family.files).size === family.files.length && new Set(family.cases.map(({ kind }) => kind)).size === 3 && family.cases.every((entry) => entry.caseId === `${family.familyId}:${entry.kind}` && entry.baseSha === family.commits[entry.kind === "fix" ? "defect" : "base"] && entry.headSha === family.commits[entry.kind]) && family.familyId.startsWith(family.suite === "dev" ? "dev-" : "acc-"), "family snapshots must have canonical identities and ranges")
-export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(1), families: z.array(familySchema).min(1) }).refine(({ families }) => {
+export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(1), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), families: z.array(familySchema).min(1) }).refine(({ families }) => {
   const ids = families.map(({ familyId }) => familyId)
   if (new Set(ids).size !== ids.length) return false
   const groups = new Map<string, string>()

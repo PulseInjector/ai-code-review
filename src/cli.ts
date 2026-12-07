@@ -22,6 +22,7 @@ export type Command =
   | { kind: "publish"; repository: string; pr: number; packageDirectory: string; reviewJobResult: JobResult }
   | { kind: "history"; query: HistoryQuery; format: "json" | "text" }
   | { kind: "history-prune"; options: PruneOptions }
+  | { kind: "eval"; args: string[] }
 
 export function parseReviewInput(argv: string[]): ReviewInput {
   const args = argv[0] === "--" ? argv.slice(1) : argv
@@ -46,7 +47,9 @@ const HELP = [LOCAL_HELP,
   "       bun run src/cli.ts review --repository <owner/name> --pr <number> [--config <path>] --out <new-directory>",
   "       bun run src/cli.ts publish --repository <owner/name> --pr <number> --package <directory> --review-job-result <result>",
   "       bun run history -- [--limit <number> | --run <uuid> | --batches [--suite dev|acceptance]] [--format json|text]",
-  "       bun run history -- prune [--older-than 90d] [--max-size 200MB] [--keep-min 20] [--apply]"].join("\n")
+  "       bun run history -- prune [--older-than 90d] [--max-size 200MB] [--keep-min 20] [--apply]",
+  "       bun run eval -- --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
+  "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
 
 function normalizedArgs(argv: readonly string[]): string[] {
   return argv[0] === "--" ? [...argv.slice(1)] : [...argv]
@@ -55,7 +58,7 @@ function normalizedArgs(argv: readonly string[]): string[] {
 export function isHelpOnlyCommand(argv: readonly string[]): boolean {
   const args = normalizedArgs(argv)
   return args.length === 1 && (args[0] === "--help" || args[0] === "-h") ||
-    args.length === 2 && ["review", "publish", "history"].includes(args[0]!) && (args[1] === "--help" || args[1] === "-h")
+    args.length === 2 && ["review", "publish", "history", "eval"].includes(args[0]!) && (args[1] === "--help" || args[1] === "-h")
 }
 
 function parseFlagValues(args: readonly string[], allowed: readonly string[]): Map<string, string> {
@@ -95,6 +98,7 @@ export function parseCommand(argv: readonly string[]): Command {
   if (args.length === 0) throw new Error(HELP)
   if (args[0]!.startsWith("--")) return { kind: "review-local", input: parseReviewInput(args) }
   const [subcommand, ...flags] = args
+  if (subcommand === "eval") return { kind: "eval", args: flags }
   if (subcommand === "history") {
     const number = (text: string, label: string) => {
       if (!/^(?:0|[1-9]\d*)$/u.test(text) || !Number.isSafeInteger(Number(text))) throw new Error(`invalid ${label}`)
@@ -204,6 +208,11 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
   try {
     const command = parseCommand(argv)
     switch (command.kind) {
+      case "eval": {
+        const { executeEvalCommand } = await import("./eval")
+        const { exitCode, ...summary } = await executeEvalCommand(command.args, env)
+        stdout(JSON.stringify(summary)); return exitCode === 0 ? 0 : 1
+      }
       case "review-local": {
         const { runReview } = await import("./review")
         const { openJournal, resolveStoreLocation } = await import("./local-store")

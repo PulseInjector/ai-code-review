@@ -1,7 +1,8 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createJavaEvalRepository } from "../src/fixtures/java-eval"
+import { createJavaEvalRepository, familySchema, type EvalFamily } from "../src/fixtures/java-eval"
+import { hashJson } from "../src/canonical-json"
 
 type Scenario = { id: string; suite: "dev" | "acceptance"; category: string; sources: Record<string, string>; change: { file: string; before: string; defect: string; normal: string }; assertion: string; rule: string; trigger: string; cause: string; consequence: string }
 const java = (text: string) => `package example;\n\n${text.trim()}\n`
@@ -128,7 +129,7 @@ public final class FeeLedger {
 export async function generateJavaEvalFixtures() {
   const root = join(import.meta.dir, "..")
   const scratch = await mkdtemp(join(tmpdir(), "generate-java-eval-"))
-  const families = []
+  const families: EvalFamily[] = []
   try {
     for (const scenario of scenarios) {
       const directory = join(root, "fixtures/java-eval", scenario.suite, scenario.id)
@@ -166,12 +167,14 @@ export async function generateJavaEvalFixtures() {
       const commits = await createJavaEvalRepository({ directory: join(scratch, scenario.id), family: { familyId: scenario.id, suite: scenario.suite, files } })
       await writeFile(join(directory, "commits.json"), `${JSON.stringify(commits, null, 2)}\n`)
       const cases = (["defect", "normal", "fix"] as const).map((kind) => ({ caseId: `${scenario.id}:${kind}`, kind, baseSha: commits[kind === "fix" ? "defect" : "base"], headSha: commits[kind] }))
-      families.push({ familyId: scenario.id, suite: scenario.suite, leakageGroup: scenario.id, category: scenario.category, files, commits, cases })
+      families.push(familySchema.parse({ familyId: scenario.id, suite: scenario.suite, leakageGroup: scenario.id, category: scenario.category, files, commits, cases }))
       const labels = { schemaVersion: 1, familyId: scenario.id, suite: scenario.suite, sentinel: `S4_TRUTH_CONTROLLER_ONLY_${scenario.id}`, adjudicator: { name: "Codex, authorized maintainer", kind: "agent-maintainer", date: "2026-12-07", basis: "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed." }, cases: cases.map((entry) => ({ caseId: entry.caseId, expected: entry.kind === "fix" ? "fixed" : entry.kind, rationale: entry.kind === "defect" ? scenario.cause : entry.kind === "fix" ? "The fix restores the original business contract in a real defect-to-fix diff." : "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.", roots: entry.kind === "defect" ? [{ rootId: `${scenario.id}:root-1`, impact: "high-functional", businessRule: scenario.rule, trigger: scenario.trigger, rootCause: scenario.cause, consequence: scenario.consequence, paths: files }] : [] })) }
       const labelDirectory = join(root, "evals/labels", scenario.suite)
       await mkdir(labelDirectory, { recursive: true }); await writeFile(join(labelDirectory, `${scenario.id}.json`), `${JSON.stringify(labels, null, 2)}\n`)
     }
-    await writeFile(join(root, "evals/cases.json"), `${JSON.stringify({ schemaVersion: 1, families }, null, 2)}\n`)
+    const truths = async (suite: string) => Promise.all(families.filter((family) => family.suite === suite).map(async (family) => JSON.parse(await readFile(join(root, "evals/labels", suite, `${family.familyId}.json`), "utf8"))))
+    const truthDigests = { dev: hashJson(await truths("dev")), acceptance: hashJson(await truths("acceptance")) }
+    await writeFile(join(root, "evals/cases.json"), `${JSON.stringify({ schemaVersion: 1, truthDigests, families }, null, 2)}\n`)
   } finally { await rm(scratch, { recursive: true, force: true }) }
 }
 

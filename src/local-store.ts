@@ -36,7 +36,7 @@ export type RunEvidence = z.infer<typeof runEvidenceSchema>
 export type JournalScope = { kind: "review" } | { kind: "eval"; batchId: string }
 export type StoreLocation = { readonly root: string; readonly forbiddenCheckouts: readonly string[] }
 export type Journal = { append(event: StoreEvent): Promise<{ digest: string; durability: "confirmed" }>; close(): Promise<void> }
-export type HistoryQuery = { kind: "runs"; limit?: number; runId?: string } | { kind: "batch"; batchId: string } | { kind: "batches"; suite?: "dev" | "acceptance"; limit?: number }
+export type HistoryQuery = { kind: "runs"; limit?: number; runId?: string } | { kind: "batch"; batchId: string } | { kind: "batches"; suite?: "dev" | "acceptance"; limit?: number } | { kind: "acceptance" }
 export type HistoryIssue = { path: string; code: "incomplete-tail" | "damaged-frame" | "unsupported-version" | "conflict"; line: number }
 export type HistorySnapshot = { records: StoreEvent[]; issues: HistoryIssue[]; redactions: { eventDigest: string; originalDigest: string }[]; digest: string; scannedShards: number }
 export type PruneOptions = { olderThanDays?: number; maxSizeBytes?: number; keepMin?: number; apply?: boolean }
@@ -261,6 +261,7 @@ export async function readHistory(input: { location: StoreLocation; query: Histo
   }
   let selected = [...records.values()]
   if (query.kind === "batches") selected = selected.filter((event) => event.kind === "batch-started" && (query.suite === undefined || event.batch !== null && typeof event.batch === "object" && "suite" in event.batch && event.batch.suite === query.suite)).slice(0, query.limit ?? 10)
+  if (query.kind === "acceptance") selected = selected.filter((event) => event.kind === "acceptance-observed")
   const stable = [...selected].sort((a, b) => semanticKey(a).localeCompare(semanticKey(b)))
   const redactions = stable.flatMap((event) => { const original = originals.get(semanticKey(event))!; return original.redacted ? [{ eventDigest: hashJson(event), originalDigest: original.originalDigest }] : [] })
   return { records: selected, issues, redactions, digest: hashJson({ records: stable, redactions }), scannedShards }

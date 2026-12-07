@@ -1,5 +1,9 @@
 {
   "schemaVersion": 1,
+  "truthDigests": {
+    "dev": "b01bfdbf98c5f7b890e55024cd7c1aa21ec900b840d09274412ae7445df49612",
+    "acceptance": "09c83378b55a2c3bfb11f4196f81375eec3582f80266111598fb7bb4fb338a61"
+  },
   "families": [
     {
       "familyId": "dev-null",

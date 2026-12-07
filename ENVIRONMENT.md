@@ -155,6 +155,31 @@ shards and recent active writers. Evaluation journals are pinned separately.
 History survives deletion of a review's output directory. A successful review
 whose history cannot be committed exits `1` and reports `history.kind: failed`.
 
+## Fixed evaluations
+
+```sh
+bun run eval -- --suite dev --config evals/configs/baseline.json --out /tmp/eval-new
+bun run eval -- --suite dev --case dev-null:defect --config evals/configs/baseline.json --out /tmp/eval-null
+bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
+bun run eval -- report --batch <batch-uuid> --out /tmp/eval-report-new
+bun run eval -- compare --baseline <batch-uuid> --candidate <batch-uuid> --out /tmp/eval-compare-new
+```
+
+Batch directories must be new and outside Git checkouts. Configurations freeze
+the experiment, at least three repeats per case, and promotion rules. Before
+model work, the controller commits the schedule, truth digest, product and
+prompt digests, model identity, dirty-worktree flag, and dated prices. Failed,
+budget-truncated, and unfinished slots retain their known-defect denominators.
+Acceptance observation is recorded before its labels are opened.
+
+Decisions are an array of immutable judgements. Each includes `judgementId`,
+`batchId`, `observationId`, `observationDigest`, `candidateId`, `predecessors`,
+`decision` (`tp`, `fp`, or `undecidable`), `rootId`, `knownInFrozenTruth`,
+`actor`, `reason`, and `at`. Only `tp` binds a root. Concurrent unmerged tips
+produce `N/A` until a merge judgement names all tips. Reports and comparisons
+recompute from pinned journals after batch output deletion. Missing sourced
+prices produce unavailable cost.
+
 ## Pull request review
 
 Use the PR form to capture the current API snapshot and run the same local reviewer:

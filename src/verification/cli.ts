@@ -4,7 +4,7 @@ import { join } from "node:path"
 import pkg from "../../package.json"
 
 const root = join(import.meta.dir, "../..")
-const areas = ["cli", "snapshot", "runtime", "github", "java", "history"] as const
+const areas = ["cli", "snapshot", "runtime", "github", "java", "history", "eval"] as const
 type Area = (typeof areas)[number]
 type Mode = { kind: "local"; areas?: Area[] } | { kind: "live" } | { kind: "doctor"; live: boolean } | { kind: "help" }
 const usage = `Usage: bun run verify [--area ${areas.join("|")} | --live]\n       bun run verify doctor [--live]`
@@ -124,6 +124,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       const { verifyHistoryCli } = await import("./history-cli")
       await verifyHistoryCli({ drive, scratch, evidence })
     } }],
+    eval: [command("eval-tests", test("src/eval-metrics.test.ts", "src/eval.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.areas ? mode.areas.flatMap((area) => local[area]) : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), ...local.history]
