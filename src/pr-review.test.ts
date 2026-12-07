@@ -109,9 +109,9 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
     status: "complete",
     sessions: [
       { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
+      ...(candidates.length > 0 ? [{ name: "verify", status: "complete" as const, text: JSON.stringify({ verifications }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 }] : []),
     ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+    usage: { kind: "known", inputTokens: candidates.length > 0 ? 12 : 5, outputTokens: candidates.length > 0 ? 5 : 2 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
     checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
@@ -1070,7 +1070,7 @@ test("a session with the wrong phase name never contributes a checkpoint", async
 })
 
 test("fully verified empty work under a cleanup failure stays a red partial", async () => {
-  // Zero candidates with a validated verification is completed work, not absent work: the
+  // Validated empty discovery completes candidate verification without a verify session: the
   // checkpoint kind comes from parent validation, so the cleanup failure yields a partial.
   const runtime: RuntimeResult = {
     status: "failed",
@@ -1078,9 +1078,8 @@ test("fully verified empty work under a cleanup failure stays a red partial", as
     code: "cleanup-failed",
     sessions: [
       { name: "discover", status: "complete", text: JSON.stringify({ candidates: [] }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [] }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
     ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(),
+    usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
     checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
   }
@@ -1091,6 +1090,7 @@ test("fully verified empty work under a cleanup failure stays a red partial", as
   expect(outcome.outcome.result.issues).toEqual([])
   expect(outcome.outcome.result.coverage.unverifiedCandidateIds).toEqual([])
   expect(outcome.outcome.result.stageErrors.map((error) => error.code)).toContain("cleanup-failed")
+  expect(JSON.parse(await readFile(join(outcome.runDirectory, "sessions.json"), "utf8")).map(({ name }: { name: string }) => name)).toEqual(["discover"])
   expect(outcome.exitCode).toBe(1)
 })
 

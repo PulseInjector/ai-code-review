@@ -3,7 +3,8 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createJavaReviewRepository } from "../fixtures/java-review"
-import { reviewResultSchema, verificationOutputSchema } from "../contracts"
+import { discoveryOutputSchema, reviewResultSchema, verificationOutputSchema } from "../contracts"
+import { batchesOfFour } from "../rechecks"
 import { runtimeResultSchema } from "../runtime/contracts"
 import { z } from "zod"
 
@@ -38,8 +39,11 @@ async function review(name: string, base: string, head: string) {
   assert.equal(runtime.status, "complete")
   assert.equal(runtime.cleanup.hostClosed, true)
   assert.equal(runtime.cleanup.forced, false)
-  assert.equal(runtime.sessions.length, 2)
-  assert.notEqual(runtime.sessions[0]?.sessionID, runtime.sessions[1]?.sessionID)
+  const { candidates } = discoveryOutputSchema.parse({ candidates: JSON.parse(await readFile(join(out, "candidates.json"), "utf8")) })
+  const verificationPhases = batchesOfFour(candidates).map((_, index) => index === 0 ? "verify" : `verify-${index}`)
+  assert.deepEqual(runtime.sessions.map(({ name }) => name), ["discover", ...verificationPhases])
+  assert.ok(runtime.sessions.every(({ sessionID }) => sessionID), "every phase must have a real SDK session")
+  assert.equal(new Set(runtime.sessions.map(({ sessionID }) => sessionID)).size, runtime.sessions.length, "phases must use independent sessions")
   const processRecord = z.object({ pid: z.int().positive() }).parse(JSON.parse(await readFile(join(out, "runtime/process.json"), "utf8")))
   assert.throws(() => process.kill(-processRecord.pid, 0), { code: "ESRCH" }, "worker process group must have exited")
   for (const { candidate, verification } of result.result.issues) {

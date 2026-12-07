@@ -93,6 +93,17 @@ test("paired Control A shares candidate digests and physical cost without leakin
       const pair = batch.observations.filter((value) => ids.includes(value.observationId))
       expect(pair[0]?.candidateDigest).toBe(pair[1]?.candidateDigest)
       expect(pair[0]?.physicalRunId).toBe(pair[1]?.physicalRunId)
+      expect(pair[0]?.candidateDigest).toBe(hashJson([]))
+      expect(pair[0]?.wallMs).toBe(pair[1]?.wallMs)
+      expect(pair[0]?.sessionWorkMs).toBe(pair[1]?.sessionWorkMs)
+      expect(pair[0]?.usage).toEqual(pair[1]?.usage)
+      for (const observation of pair) {
+        expect(observation.status).toBe("complete")
+        expect(observation.usage).toEqual(observation.physicalUsage)
+        expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+        expect(observation.evidence).toMatchObject({ sessions: [{ name: "discover", status: "complete" }] })
+        expect(observation.sessionWorkMs).toBe(observation.stages[0]!.ms)
+      }
     }
     expect(requests.length).toBeGreaterThan(0)
     for (const raw of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer", "knownInFrozenTruth"]) expect(raw).not.toContain(sentinel)
@@ -104,8 +115,21 @@ test("paired Control A shares candidate digests and physical cost without leakin
     expect(new Set(fullData.observations.map(({ physicalRunId }) => physicalRunId)).size).toBe(6)
     for (const slot of fullData.batch.schedule) {
       const observation = fullData.observations.find(({ observationId }) => observationId === slot.observationId)!
-      expect(observation.stages.map(({ stage }) => stage)).toEqual(slot.arm === "full-a" ? ["discover"] : ["discover", "verify"])
+      expect(observation.status).toBe("complete")
+      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.usage).toEqual(observation.physicalUsage)
     }
+    const standard = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out: join(scratch, "standard"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
+    expect(standard.failed).toBe(0)
+    const standardData = await readEvaluation(standard.batchId, location)
+    expect(standardData.observations).toHaveLength(3)
+    for (const observation of standardData.observations) {
+      expect(observation.status).toBe("complete")
+      expect(observation.candidateDigest).toBe(hashJson([]))
+      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.usage).toEqual(observation.physicalUsage)
+    }
+    expect(requests.every((raw) => !raw.includes('"name":"review_submit_verification"'))).toBe(true)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 60_000)
 

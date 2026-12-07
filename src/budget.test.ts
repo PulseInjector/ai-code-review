@@ -8,7 +8,7 @@ import {
 } from "./budget"
 import { runReview } from "./review"
 import type { DiscoveryWorker } from "./discovery"
-import { emptyReadBudget, type PhaseDeadlines, type RuntimeResult } from "./runtime/contracts"
+import { emptyReadBudget, sumUsage, type PhaseDeadlines, type RuntimeResult } from "./runtime/contracts"
 import type { ProgressEvent } from "./progress"
 import type { Failure } from "./pr-contracts"
 import { canStartBatch } from "./budget-policy"
@@ -113,7 +113,7 @@ describe("the boundary matrix drives orchestration", () => {
     return {
       status: "complete",
       sessions,
-      usage: { kind: "known", inputTokens: 10, outputTokens: 4 },
+      usage: sumUsage(sessions),
       readBudget: emptyReadBudget(),
       cleanup: { hostClosed: true, forced: false },
       checkpointSequence: 1,
@@ -182,7 +182,7 @@ describe("the boundary matrix drives orchestration", () => {
     expect(events.at(-1)?.remainingMs).toBe(30_000)
   })
 
-  test("a completed run inside the window reports the clock's remaining time and full evidence", async () => {
+  test("empty discovery completes without verification inside the window with the same final boundary", async () => {
     const clock = manualClock()
     const budget = createBudget(clock, 600_000)
     const events: ProgressEvent[] = []
@@ -190,7 +190,6 @@ describe("the boundary matrix drives orchestration", () => {
       clock.advance(40_000)
       return runtimeWith([
         phase("discover", "complete", emptyDiscoveryText),
-        phase("verify", "complete", JSON.stringify({ verifications: [] })),
       ], { status: "complete" })
     }
     const run = await runReview(
@@ -199,6 +198,8 @@ describe("the boundary matrix drives orchestration", () => {
     )
     expect(run.artifacts.result.status).toBe("complete")
     expect(run.artifacts.result.issues).toEqual([])
+    expect(run.artifacts.result.usage).toEqual({ kind: "known", inputTokens: 5, outputTokens: 2 })
+    expect(run.discovery?.runtime.sessions.map(({ name }) => name)).toEqual(["discover"])
     expect(events.at(-1)?.event).toBe("end")
     expect(events.at(-1)?.remainingMs).toBe(560_000)
     expect(await readFile(join(run.runDirectory, "result.json"), "utf8")).toContain('"complete"')

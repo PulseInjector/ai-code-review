@@ -103,6 +103,46 @@ test("invalid CLI input writes a sanitized error and no JSON summary", async () 
   expect(result.stderr).not.toContain("cli-test-sentinel")
 })
 
+test("empty verified review persists discovery-only report, timing, usage and v1 history evidence", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-empty-verified-"))
+  try {
+    const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "empty-review-test-key" }
+    const stdout: string[] = [], stderr: string[] = []
+    const sessions = [{ name: "discover", status: "complete" as const, text: '{"candidates":[]}', usage: { kind: "known" as const, inputTokens: 11, outputTokens: 3 }, durationMs: 17 }]
+    const out = join(scratch, "run")
+    const exit = await dispatchCommand(["--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha, "--out", out], {
+      env, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+      localReview: (input, options) => runReview(input, { ...options, runWorker: async (worker) => {
+        expect(worker.prompts.map(({ name }) => name)).toEqual(["discover", "verify"])
+        return { status: "complete", sessions, usage: sessions[0]!.usage, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+          checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+      } }),
+    })
+    expect(exit).toBe(0)
+    expect(stderr).toEqual([])
+    const summary = JSON.parse(stdout[0]!)
+    expect(summary.history.kind).toBe("committed")
+    expect(summary.result).toMatchObject({ status: "complete", issues: [], usage: sessions[0]!.usage,
+      coverage: { omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [] })
+    const json = async (name: string) => JSON.parse(await readFile(join(out, name), "utf8"))
+    expect(await json("sessions.json")).toEqual(sessions)
+    expect((await json("timing.json")).phases).toEqual([{ name: "discover", durationMs: 17 }])
+    expect(await json("usage.json")).toEqual(sessions[0]!.usage)
+    expect(await json("coverage.json")).toEqual(summary.result.coverage)
+    expect(await json("versions.json")).toEqual(summary.result.versions)
+    expect(summary.result.versions.discoverPrompt).toMatch(/^[a-f0-9]{64}$/u)
+    expect(summary.result.versions.verifyPrompt).toMatch(/^[a-f0-9]{64}$/u)
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+    await rm(out, { recursive: true })
+    const history = await readHistory({ location, query: { kind: "runs", runId: summary.result.runId } })
+    expect(history.issues).toEqual([])
+    const finished = history.records.find(({ kind }) => kind === "run-finished")
+    expect(finished).toMatchObject({ kind: "run-finished", evidence: { result: summary.result, candidates: [], verifications: [],
+      sessions, timing: { phases: [{ name: "discover", durationMs: 17 }] }, terminalFailure: "none" } })
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
 test.each(["017", "00017", "+17", "17.0", " 17", "17 "])("noncanonical PR text %s rejects at both command boundaries", (pr) => {
   expect(() => parseCommand(["review", "--repository", "o/r", "--pr", pr, "--out", "/tmp/out"])).toThrow()
   expect(() => parseCommand(["publish", "--repository", "o/r", "--pr", pr, "--package", "/tmp/pkg", "--review-job-result", "success"])).toThrow()

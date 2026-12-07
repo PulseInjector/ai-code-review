@@ -6,7 +6,7 @@ import { createJavaReviewRepository, type JavaReviewCommits } from "./fixtures/j
 import { runReview } from "./review"
 import type { Candidate, Verification } from "./contracts"
 import type { Sha256 } from "./identity"
-import { emptyReadBudget, type RuntimeResult } from "./runtime/contracts"
+import { emptyReadBudget, sumUsage, type RuntimeResult } from "./runtime/contracts"
 
 let root: string
 let repo: string
@@ -29,13 +29,14 @@ const candidate: Candidate = {
 const keep: Verification = { candidateId: "C-1", decision: "keep", reason: "Caller has no guard", evidence: [reference] }
 
 function completed(candidates: Candidate[], verifications: Verification[]): RuntimeResult {
+  const sessions: RuntimeResult["sessions"] = [
+    { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
+    ...Array.from({ length: candidates.length === 0 ? 0 : Math.max(1, Math.ceil(verifications.length / 4)) }, (_, index) => ({ name: index === 0 ? "verify" : `verify-${index}`, status: "complete" as const, text: JSON.stringify({ verifications: verifications.slice(index * 4, index * 4 + 4) }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 })),
+  ]
   return {
     status: "complete",
-    sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      ...Array.from({ length: Math.max(1, Math.ceil(verifications.length / 4)) }, (_, index) => ({ name: index === 0 ? "verify" : `verify-${index}`, status: "complete" as const, text: JSON.stringify({ verifications: verifications.slice(index * 4, index * 4 + 4) }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 })),
-    ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+    sessions,
+    usage: sumUsage(sessions), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
     checkpointSequence: 1, submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 },
     requests: { records: [], capped: false }, phaseDeadlines: null,
   }

@@ -478,7 +478,6 @@ export async function runRuntime(
       if (prompt.name === "verify") {
         if (!discovered) break
         const batches = batchesOfFour(discovered)
-        if (batches.length === 0) batches.push([])
         for (const [index, candidates] of batches.entries()) {
           const result = await runPhase({ name: index === 0 ? "verify" : `verify-${index}`, text: resolvePhasePrompt(prompt.text, JSON.stringify({ candidates })) },
             { name: "verify", candidates }, input.phaseDeadlines.analysisStopEpochMs, true)
@@ -497,7 +496,8 @@ export async function runRuntime(
     const failures = sessions.filter((session): session is Exclude<PhaseResult, { status: "complete" }> => session.status !== "complete")
     const failed = failures.find(({ code }) => !recoverableFailureCodes.has(code)) ?? failures[0]
     if (failed) outcome = { status: failed.status, error: failed.error, code: failed.code, sessions, usage: sumUsage(sessions), readBudget: budget, cleanup, checkpointSequence: ++checkpointSequence, submission, requests: ledger, phaseDeadlines: echoedDeadlines }
-    else if (unstarted || input.prompts.some((prompt) => !sessions.some((session) => session.name === prompt.name))) {
+    else if (unstarted || input.prompts.some((prompt) =>
+      !(prompt.name === "verify" && discovered?.length === 0) && !sessions.some((session) => session.name === prompt.name))) {
       // The loop stopped before a phase could start. A time-based stop is the stage timeout of
       // the phase that never ran; an abort carries the stop reason the tool budget recorded.
       const timedOut = !controller.signal.aborted

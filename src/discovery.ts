@@ -191,11 +191,14 @@ export async function runDiscoveryAndVerification(options: {
         candidates = await validateDiscoveryText(first.text, preparedPrompts.phaseValidation, options.materialDirectory)
         checkpoint = phaseCheckpointSchema.parse({ kind: "discovered", output: { candidates } })
         stage = "verification"
+        if (candidates.length === 0) {
+          if (verifySessions.length > 0) throw new Error("unexpected verification batch for empty discovery")
+          checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates: [] }, verification: { verifications: [] } })
+        }
       } else if (options.discover === false) {
         checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates: [] }, verification: { verifications: [] } })
       }
       const candidateBatches = batchesOfFour(candidates)
-      if (candidateBatches.length === 0) candidateBatches.push([])
       for (const session of verifySessions) {
         const index = session.name === "verify" ? 0 : Number(session.name.slice("verify-".length))
         const batch = candidateBatches[index]

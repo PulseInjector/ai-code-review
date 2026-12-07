@@ -299,7 +299,11 @@ test("primary ignores a provider retry hint on HTTP 401", async () => {
 test("a discovery signal delivered during verification does not interrupt it", async () => {
   const root = await mkdtemp(join(tmpdir(), "review-stale-discovery-"))
   const material = join(root, "material")
-  await mkdir(material)
+  await mkdir(join(material, "head"), { recursive: true })
+  await writeFile(join(material, "head/change.txt"), "change\n")
+  const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } as const
+  const discovery = JSON.stringify({ candidates: [{ id: "C-1", changeLocation: reference, trigger: "trigger", consequence: "consequence", rootCause: "cause", citations: [reference] }] })
+  const verification = JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "trigger is guarded", evidence: [reference] }] })
   const verificationStarted = Promise.withResolvers<void>()
   const verificationResponse = Promise.withResolvers<Response>()
   const submitted = new Set<string>()
@@ -312,12 +316,13 @@ test("a discovery signal delivered during verification does not interrupt it", a
       verificationStarted.resolve()
       return verificationResponse.promise
     }
-    return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+    return resultToolResponse("review_submit_discovery", discovery)
   } })
   const pending = runIsolatedWorker({
     runDirectory: root, materialDirectory: material,
     model: { providerID: "scripted", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "scripted-model" },
     apiKey: "scripted-provider-key", timeoutMs: 12_000, cleanupGraceMs: 1_000,
+    phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
     prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
   })
   try {
@@ -326,12 +331,12 @@ test("a discovery signal delivered during verification does not interrupt it", a
     const { pid } = JSON.parse(await readFile(join(root, "runtime/process.json"), "utf8"))
     process.kill(pid, "SIGUSR2")
     await Bun.sleep(50)
-    verificationResponse.resolve(resultToolResponse("review_submit_verification", '{"verifications":[]}'))
+    verificationResponse.resolve(resultToolResponse("review_submit_verification", verification))
     const result = await pending
     expect(result.status).toBe("complete")
     expect(result.sessions.map(({ name, status }) => [name, status])).toEqual([["discover", "complete"], ["verify", "complete"]])
   } finally {
-    verificationResponse.resolve(resultToolResponse("review_submit_verification", '{"verifications":[]}'))
+    verificationResponse.resolve(resultToolResponse("review_submit_verification", verification))
     await server.stop(true)
     await pending.catch(() => undefined)
     await rm(root, { recursive: true, force: true })

@@ -447,7 +447,7 @@ export type EngineOutcome =
 
 export async function executeReview(request: EngineRequest): Promise<EngineOutcome> {
   // TODO Shared preparation, lazy model load, absolute budget, discovery, parent citation validation, cleanup.
-  // TODO purpose === "verified-review": always runs independent verification and returns { kind: "verified", ... }.
+  // TODO purpose === "verified-review": independently verifies every candidate and returns { kind: "verified", ... }.
   // TODO purpose === "eval-discovery-observation": stops after validated discovery under the exact same
   //      segment-3-budget-v1 stage reservations (never constructs ReviewResult, VerifiedIssue, keep, or handoff).
   throw new Error("not implemented")
@@ -471,6 +471,17 @@ export async function runReview(input: ReviewInput, options: ReviewOptions = {})
 ```
 
 ### 4.4 Concurrent runtime ownership (`src/runtime/contracts.ts`, `request-policy.ts`, `opencode-v227.ts`)
+
+Standalone Pre-C5 optimization: a completed, validated discovery with zero
+candidates starts no verification session or request. The worker records only
+genuine sessions and their usage. The parent independently validates discovery,
+rejects unexpected `verify` / `verify-*` sessions for empty discovery, and
+constructs the empty verified checkpoint. Missing, failed, malformed, or timed-out
+discovery cannot take this path. Nonempty verification batches, old rechecks,
+deadlines, request/read budgets, and cleanup rules remain unchanged. Cleanup
+failure retains the validated checkpoint and yields a red partial PR review.
+Deterministic worker, parent, budget, report/history, PR, and eval tests establish
+the contract; this change claims no live latency or usage improvement.
 
 - **Closed worker wire contract (`src/runtime/contracts.ts`):** `workerInputSchema` is a discriminated union on `purpose: "verified-review" | "eval-discovery-observation"`, carrying `routing: modelRoutingSchema` and `discovery` job specs whose role enums and session key regex derive programmatically from `SPECIALISTS` (zero hand-coded role lists).
 - **Per-session registration (`src/runtime/request-policy.ts`):** Remove the mutable `phase: () => PhaseState` closure. Expose `register(input: { sessionId: string; phase: PhaseState }): void` and reject any model request from an unregistered session before transmission. Registration is immutable and retained through late responses.

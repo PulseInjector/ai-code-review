@@ -132,7 +132,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
   }, 15_000)
 }
 
-test("review phases consume schema tool arguments instead of malformed assistant prose", async () => {
+test("validated empty discovery skips all verify sessions and requests, using schema arguments instead of malformed prose", async () => {
   const root = await mkdtemp(join(tmpdir(), "review-structured-output-"))
   const material = join(root, "material")
   const calls = { discover: 0, verify: 0 }
@@ -167,15 +167,80 @@ test("review phases consume schema tool arguments instead of malformed assistant
     })
     expect(result).toMatchObject({ status: "complete", cleanup: { hostClosed: true, forced: false }, sessions: [
       { name: "discover", status: "complete", text: '{"candidates":[]}' },
-      { name: "verify", status: "complete", text: '{"verifications":[]}' },
     ] })
-    expect(toolNames).toHaveLength(2)
+    expect(result.sessions.map(({ name }) => name)).toEqual(["discover"])
+    expect(calls).toEqual({ discover: 2, verify: 0 })
+    expect(toolNames).toEqual(["review_submit_discovery"])
+    expect(result.usage).toEqual(result.sessions[0]!.usage)
+    expect(result.requests.records).toHaveLength(calls.discover)
+    expect(result.requests.records.every((request) => request.phase === "discovery" && request.sessionId === result.sessions[0]!.sessionID)).toBe(true)
     expect(result.requests.records.every((request) => request.kind === "primary")).toBe(true)
   } finally {
     await server.stop(true)
     await rm(root, { recursive: true, force: true })
   }
 }, 20_000)
+
+test("nonempty discovery still verifies every candidate in ordinary four-item batches", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-nonempty-batches-"))
+  const material = join(root, "material")
+  const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } satisfies CodeReference
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ id: `C-${index + 1}`, changeLocation: reference,
+    trigger: "trigger", consequence: "consequence", rootCause: `cause ${index}`, citations: [reference] }))
+  const submitted = new Set<string>()
+  const requests: string[] = []
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const raw = await request.text()
+    const phase = raw.includes("Verification phase") ? raw.includes('C-5') ? "verify-1" : "verify" : "discover"
+    requests.push(phase)
+    if (submitted.has(phase)) return modelResponse("Done")
+    submitted.add(phase)
+    const batch = phase === "verify-1" ? candidates.slice(4) : candidates.slice(0, 4)
+    return phase === "discover" ? resultToolResponse("review_submit_discovery", JSON.stringify({ candidates }))
+      : resultToolResponse("review_submit_verification", JSON.stringify({ verifications: batch.map(({ id }) => ({ candidateId: id,
+        decision: "reject", reason: "source rules out the trigger", evidence: [reference] })) }))
+  } })
+  try {
+    await mkdir(join(material, "head"), { recursive: true })
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    const result = await runIsolatedWorker({
+      runDirectory: root, materialDirectory: material, apiKey: "nonempty-batch-key",
+      model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
+    })
+    expect(result.status).toBe("complete")
+    expect(result.sessions.map(({ name, status }) => [name, status])).toEqual([["discover", "complete"], ["verify", "complete"], ["verify-1", "complete"]])
+    expect(requests).toEqual(["discover", "discover", "verify", "verify", "verify-1", "verify-1"])
+    expect(result.requests.records.filter(({ phase }) => phase === "verification")).toHaveLength(4)
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 20_000)
+
+for (const scenario of ["failed", "malformed"] as const) {
+  test(`${scenario} discovery never short-circuits to complete or starts verification`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "review-empty-invalid-"))
+    const material = join(root, "material")
+    const requests: string[] = []
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const raw = await request.text()
+      requests.push(raw.includes("Verification phase") ? "verify" : "discover")
+      if (scenario === "failed") return Response.json({ error: { message: "invalid key", type: "authentication_error" } }, { status: 401 })
+      return requests.length === 1 ? resultToolResponse("review_submit_discovery", '{"candidates":{}}') : modelResponse("Done")
+    } })
+    try {
+      await mkdir(material)
+      const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "invalid-discovery-key",
+        model: { providerID: "test", modelID: "test-model", baseURL: `http://127.0.0.1:${server.port}/v1` },
+        phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+        prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
+      })
+      expect(result.status).toBe("failed")
+      expect(result.sessions.map(({ name, status }) => [name, status])).toEqual([["discover", "failed"]])
+      expect(requests.length).toBeGreaterThan(0)
+      expect(requests.every((phase) => phase === "discover")).toBe(true)
+    } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+  }, 15_000)
+}
 
 test("a stalled model worker exits within the parent deadline and retains unknown usage", async () => {
   const root = await mkdtemp(join(tmpdir(), "review-timeout-"))
