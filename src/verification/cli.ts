@@ -92,7 +92,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
   const drive: Drive = async (name, argv, overrides) => {
     const started = Date.now()
-    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 180_000 : 120_000)
+    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 300_000 : 120_000)
       .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: String(error) }))
     const stdout = `${name}.stdout.txt`
     const stderr = `${name}.stderr.txt`
@@ -124,7 +124,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       const { verifyHistoryCli } = await import("./history-cli")
       await verifyHistoryCli({ drive, scratch, evidence })
     } }],
-    eval: [command("eval-tests", test("src/eval-metrics.test.ts", "src/eval.test.ts"))],
+    eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.areas ? mode.areas.flatMap((area) => local[area]) : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), ...local.history]

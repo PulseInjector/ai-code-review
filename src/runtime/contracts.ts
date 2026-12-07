@@ -90,7 +90,7 @@ export const phaseValidationSchema = z.strictObject({
   retainedFindingIds: z.array(z.string()).optional(),
   matchInputComplete: z.boolean().optional(),
 })
-export const workerInputSchema = z.strictObject({
+export const workerInputBaseSchema = z.strictObject({
   model: modelSchema,
   materialDirectory: absolutePath,
   configDirectory: absolutePath,
@@ -100,6 +100,10 @@ export const workerInputSchema = z.strictObject({
   recheck: z.strictObject({ snapshot: snapshotSchema, due: z.array(findingSchema), prompt: z.string().min(1).max(256 * 1024) }).optional(),
   phaseValidation: phaseValidationSchema.optional(),
 })
+export const workerInputSchema = z.discriminatedUnion("purpose", [
+  workerInputBaseSchema.extend({ purpose: z.literal("verified-review") }),
+  workerInputBaseSchema.extend({ purpose: z.literal("eval-discovery-observation"), prompts: z.tuple([promptSchema.extend({ name: z.literal("discover") })]), recheck: z.never().optional() }),
+])
 export const usageSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("known"), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
   z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1) }),

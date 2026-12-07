@@ -307,6 +307,7 @@ test("an initialization that reaches the preparation deadline is cut off with ru
   process.env.OPENAI_API_KEY = "init-deadline-key"
   try {
     const input = workerInputSchema.parse({
+      purpose: "verified-review",
       model: { providerID: "scripted", baseURL: "http://127.0.0.1:9/v1", modelID: "scripted-model" },
       materialDirectory,
       configDirectory,

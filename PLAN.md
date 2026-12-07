@@ -27,18 +27,23 @@ the provider, but published only failure notes. Issue #14 tracks the remaining
 live acceptance. Neither the merged implementation nor a published failure
 note proves that a live review succeeded.
 
-Segment 3, incremental review and finding follow-up, is in progress on
-`feat/segment-3`. Checkpoints 1 through 4 are committed (`779ce21`, `d63f9a1`,
-`66c0197`, `cc95829`), implementing the comment state format
-(`schemaVersion: 2`), confirmed checkpoint publication, incremental scope
-selection with deterministic fingerprints, the shared 600-second budget policy
-and due-finding recheck scheduler, and authorized PR feedback with
-retained-finding matching. Checkpoint 5 capacity limits, damaged-state recovery,
-and the Java lifecycle fixture are implemented. Deterministic verification and
-both live acceptance layers passed on 2026-12-05 against candidate `8cc0997`.
-Segment 3 awaits integration review and merge. The
+Segment 3, incremental review and finding follow-up, merged through pull
+request #19 on 2026-12-06. It includes comment state `schemaVersion: 2`,
+confirmed checkpoints, incremental scope fingerprints, the shared 600-second
+budget, due-finding rechecks, authorized feedback, capacity limits, damaged-state
+recovery, and the Java lifecycle fixture. Deterministic verification and both
+live acceptance layers passed on 2026-12-05 against candidate `8cc0997`. The
 [acceptance record](docs/segment-3-design.md#accepted-candidate) fixes the tested
 Action and workflow references.
+
+Segment 4 is in progress on `feat/segment-4`. C1 adds private local JSONL
+history and pruning, C2 adds eight Java families and 24 fixed review snapshots,
+and C3 adds frozen evaluation batches, DAG adjudication, and durable metrics.
+C4 implements the shared engine and eval-only Control A. Its deterministic
+checks and live development experiments are recorded in the
+[Segment 4 design](docs/segment-4-design.md). C5 through C8 remain outside this
+implementation pass. Control A retains the exact `segment-3-budget-v1`
+discovery deadline and supports no unsplit Arm A.
 
 ## Goal and scope
 

@@ -140,7 +140,7 @@ describe("the boundary matrix drives orchestration", () => {
     try {
       await runReview(
         { repo, base: baseSha, head: headSha, out: join(root, "boundary-preparation-cap") },
-        { budget, configuration, runWorker },
+        { timing: { kind: "shared", budget }, model: () => configuration, runWorker },
       )
     } catch (error) {
       rejected = error
@@ -163,7 +163,7 @@ describe("the boundary matrix drives orchestration", () => {
     }
     const run = await runReview(
       { repo, base: baseSha, head: headSha, out: join(root, "boundary-analysis-stop") },
-      { budget, configuration, runWorker, progress: (event) => events.push(event) },
+      { timing: { kind: "shared", budget }, model: () => configuration, runWorker, progress: (event) => events.push(event) },
     )
     // The worker received the same absolute phase plan the parent's timers use: the analysis stop
     // keeps the ten-second cleanup reserve and the kill epoch keeps the two-second write reserve
@@ -195,7 +195,7 @@ describe("the boundary matrix drives orchestration", () => {
     }
     const run = await runReview(
       { repo, base: baseSha, head: headSha, out: join(root, "boundary-complete") },
-      { budget, configuration, runWorker, progress: (event) => events.push(event) },
+      { timing: { kind: "shared", budget }, model: () => configuration, runWorker, progress: (event) => events.push(event) },
     )
     expect(run.artifacts.result.status).toBe("complete")
     expect(run.artifacts.result.issues).toEqual([])

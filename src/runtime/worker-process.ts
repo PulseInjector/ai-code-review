@@ -5,7 +5,7 @@ import { recoverableFailureCodes } from "../pr-contracts"
 import { assertCleanSystemConfig, assertSeparateDirectories, validateMaterialDirectory } from "./isolation"
 import {
   defaultReadLimits, modelSchema, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
-  workerInputSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
+  workerInputSchema, workerInputBaseSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
 import { scaledRequestLimits, stageOffsets } from "../budget-policy"
@@ -13,12 +13,13 @@ export { assertCleanSystemConfig } from "./isolation"
 
 export const RUNTIME_TIMEOUT_MS = 600_000
 const PROGRESS_POLL_MS = 250
-const workerOptionsSchema = workerInputSchema.omit({ configDirectory: true, phaseDeadlines: true }).extend({
+const workerOptionsSchema = workerInputBaseSchema.omit({ configDirectory: true, phaseDeadlines: true }).extend({
+  purpose: z.enum(["verified-review", "eval-discovery-observation"]).default("verified-review"),
   runDirectory: z.string().min(1), apiKey: z.string().trim().min(1),
   timeoutMs: z.int().min(500).max(RUNTIME_TIMEOUT_MS).default(RUNTIME_TIMEOUT_MS),
   cleanupGraceMs: z.int().min(100).max(10_000).default(10_000),
   phaseDeadlines: phaseDeadlinesSchema.optional(),
-  readLimits: workerInputSchema.shape.readLimits.default(defaultReadLimits),
+  readLimits: workerInputBaseSchema.shape.readLimits.default(defaultReadLimits),
 }).refine((input) => input.cleanupGraceMs < input.timeoutMs, "cleanup grace must fit inside the run budget")
 export type WorkerOptions = z.input<typeof workerOptionsSchema>
 
@@ -37,7 +38,7 @@ export function loadModelConfiguration(env: NodeJS.ProcessEnv = process.env) {
 
 export function serializeWorkerInput(options: WorkerOptions, phaseDeadlines: PhaseDeadlines): string {
   const { runDirectory, timeoutMs: _timeoutMs, cleanupGraceMs: _cleanupGraceMs, apiKey: _apiKey, phaseDeadlines: _supplied, ...rest } = options
-  return JSON.stringify(workerInputSchema.parse({ ...rest, configDirectory: join(runDirectory, "config"), phaseDeadlines }))
+  return JSON.stringify(workerInputSchema.parse({ ...rest, purpose: options.purpose ?? "verified-review", configDirectory: join(runDirectory, "config"), phaseDeadlines }))
 }
 
 // A caller without a shared budget still gets an ordered plan: the analysis stop keeps the cleanup

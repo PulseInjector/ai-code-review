@@ -229,7 +229,7 @@ test("an export error disposes the repository once and keeps the primary failure
 })
 
 test("a PR review reproduces the local review over the same fixed objects", async () => {
-  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "local-run") }, { configuration, runWorker: worker })
+  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "local-run") }, { model: () => configuration, runWorker: worker })
   const execution = await localExecution()
   const events: ProgressEvent[] = []
   const gitInvocations: GitObservation[] = []
@@ -1172,7 +1172,7 @@ test.each(["rejected", "blank", "hanging"] as const)("%s fixed-repository dispos
 test("an exhausted read allowance with no pending pages stays partial locally and on a PR", async () => {
   const runtime = completed([candidate], [keep])
   runtime.readBudget.exhausted = true
-  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "exhausted-local") }, { configuration, runWorker: async () => runtime })
+  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "exhausted-local") }, { model: () => configuration, runWorker: async () => runtime })
   const api = apiFetch({ pull: { response: pullFixture(commits.baseSha, commits.defectSha) } })
   const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out: join(root, "exhausted-pr") }, {
     github: createGitHubReader({ GITHUB_TOKEN: "test" }, { fetch: api.fetchImpl, gitRemoteUrl: () => origin }),

@@ -828,6 +828,17 @@ Deterministic engineering checks and live model evidence are strictly separated.
 
 ## 11. Implementation checkpoint order
 
+Implementation status through C4 is recorded here. C1 is committed as
+`8cd5ea4`, with local fault tests, a live review surviving scratch deletion,
+and the Ubuntu 24.04 ext4 run
+[47786687556](https://github.com/PulseInjector/ai-code-review/actions/runs/47786687556).
+C2 is committed as `0e73363`, with all 32 external Java oracle outcomes and
+24 fixed review snapshots verified. Its maintainer attribution names the
+operator-authorized agent and makes no independent-human claim. C3 is
+committed as `7d11070`, with hand-computed metrics, DAG conflicts and merges,
+and durable reconstruction after scratch deletion. C4 retains the primary
+model connection; phase routing and fingerprint changes remain C5 work.
+
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 
 | Checkpoint | Scope & files | Executable deterministic evidence | Separate live evidence |

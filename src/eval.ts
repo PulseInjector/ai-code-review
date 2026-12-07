@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson, hashText } from "./canonical-json"
@@ -7,8 +7,11 @@ import { createJavaEvalRepository, readCaseCatalog, readFamilyTruth } from "./fi
 import { openJournal, readHistory, resolveStoreLocation, type StoreLocation } from "./local-store"
 import { runReview } from "./review"
 import { loadModelConfiguration } from "./runtime/worker-process"
-import { hashProductSources } from "./product-identity"
+import { usageSchema } from "./runtime/contracts"
+import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import { redactFloor } from "./redact"
+import { selectDisplayCandidates } from "./contracts"
+import { executeReview } from "./review-engine"
 import { compareMetrics, computeMetrics, evalConfigSchema, frozenBatchSchema, judgementSchema, observationBodySchema, observationSchema, pricesSchema, renderMetricSummary, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
 
 const root = join(import.meta.dir, "..")
@@ -68,7 +71,7 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
   if (sub === "report") return { ...await reportEvaluation({ batchId: required("--batch"), out: required("--out"), location }), exitCode: 0 }
   if (sub === "compare") return { ...await compareEvaluations({ baseline: required("--baseline"), candidate: required("--candidate"), out: required("--out"), location }), exitCode: 0 }
   if (values.has("--family") && values.has("--case")) throw new Error("select a family or a case")
-  return runEvaluation({ suite: z.enum(["dev", "acceptance"]).parse(required("--suite")), configPath: required("--config"), out: required("--out"), ...(values.has("--family") ? { selection: { kind: "family", id: required("--family") } } : values.has("--case") ? { selection: { kind: "case", id: required("--case") } } : {}) }, { env })
+  return runEvaluation({ suite: z.enum(["dev", "acceptance"]).parse(required("--suite")), configPath: required("--config"), out: required("--out"), ...(values.has("--family") ? { selection: { kind: "family", id: required("--family") } } : values.has("--case") ? { selection: { kind: "case", id: required("--case") } } : {}) }, { env, progress: (event) => console.error(JSON.stringify(event)) })
 }
 function validateJudgements(input: { batch: FrozenBatch; observations: Observation[]; judgements: Judgement[] }) {
   for (const judgement of input.judgements) {
@@ -79,11 +82,14 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
   }
   computeMetrics(input.batch, input.observations, input.judgements)
 }
-export async function reportEvaluation(input: { batchId: string; out: string; location?: StoreLocation }) {
-  const data = await readEvaluation(input.batchId, input.location)
+function evaluationViews(data: Awaited<ReturnType<typeof readEvaluation>>) {
   const metrics = computeMetrics(data.batch, data.observations, data.judgements)
   const byArm = Object.fromEntries([...new Set(data.batch.schedule.map(({ arm }) => arm))].map((arm) => [arm, computeMetrics(data.batch, data.observations, data.judgements, arm)]))
-  await exportViews(input.out, { "batch.json": data.batch, "cases.jsonl": data.observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + "\n", "metrics.json": { ...metrics, byArm }, "summary.md": renderMetricSummary(metrics) + Object.entries(byArm).map(([arm, report]) => `\n## ${arm}\n\n${renderMetricSummary(report).replace("# Evaluation report\n", "")}`).join("") }, true)
+  return { metrics, files: { "batch.json": data.batch, "cases.jsonl": data.observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + "\n", "metrics.json": { ...metrics, byArm }, "summary.md": renderMetricSummary(metrics) + Object.entries(byArm).map(([arm, report]) => `\n## ${arm}\n\n${renderMetricSummary(report).replace("# Evaluation report\n", "")}`).join("") } }
+}
+export async function reportEvaluation(input: { batchId: string; out: string; location?: StoreLocation }) {
+  const { metrics, files } = evaluationViews(await readEvaluation(input.batchId, input.location))
+  await exportViews(input.out, files, true)
   return { batchId: input.batchId, inputsDigest: metrics.inputsDigest, metricsPath: join(resolve(input.out), "metrics.json"), summaryPath: join(resolve(input.out), "summary.md"), pendingAdjudications: metrics.pendingAdjudications }
 }
 export async function adjudicateEvaluation(input: { batchId: string; decisions: unknown; location?: StoreLocation }) {
@@ -101,6 +107,11 @@ export async function adjudicateEvaluation(input: { batchId: string; decisions: 
   const journal = await openJournal({ location, scope: { kind: "eval", batchId: input.batchId }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
   try { for (const judgement of additions) await journal.append({ kind: "judgement", judgement: json(judgement) }) } finally { await journal.close() }
   const current = await readEvaluation(input.batchId, location)
+  const exists = await lstat(current.batch.viewsDirectory).then(() => true, (error: unknown) => { if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return false; throw error })
+  if (exists) {
+    await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: current.batch.viewsDirectory }, forbiddenCheckouts: [root] })
+    await exportViews(current.batch.viewsDirectory, evaluationViews(current).files, false)
+  }
   return { batchId: input.batchId, accepted: additions.length, duplicate, pendingAdjudications: computeMetrics(current.batch, current.observations, current.judgements).pendingAdjudications }
 }
 export async function compareEvaluations(input: { baseline: string; candidate: string; out: string; location?: StoreLocation }) {
@@ -110,17 +121,16 @@ export async function compareEvaluations(input: { baseline: string; candidate: s
   return { ...result, out: resolve(input.out) }
 }
 
-export async function runEvaluation(input: { suite: "dev" | "acceptance"; configPath: string; out: string; selection?: { kind: "family" | "case"; id: string } }, deps: { env?: NodeJS.ProcessEnv; review?: typeof runReview } = {}) {
+export async function runEvaluation(input: { suite: "dev" | "acceptance"; configPath: string; out: string; selection?: { kind: "family" | "case"; id: string } }, deps: { env?: NodeJS.ProcessEnv; review?: typeof runReview; progress?: (event: { batchId: string; caseId: string; repeat: number; arm: string; event: "start" | "end"; status: string | null }) => void } = {}) {
   const env = deps.env ?? process.env
   const config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
-  if (config.experiment !== "standard") throw new Error("Control A execution is available at checkpoint C4")
   const catalog = await readCaseCatalog(), location = await locationFor(env)
-  const families = catalog.families.filter((family) => family.suite === input.suite && (input.selection === undefined || input.selection.kind === "family" ? input.selection === undefined || family.familyId === input.selection.id : family.cases.some(({ caseId }) => caseId === input.selection!.id)))
+  const selection = input.selection
+  const families = catalog.families.filter((family) => family.suite === input.suite && (selection === undefined || (selection.kind === "family" ? family.familyId === selection.id : family.cases.some(({ caseId }) => caseId === selection.id))))
   if (!families.length) throw new Error("evaluation selection matched no cases")
   const batchId = randomUUID(), at = new Date().toISOString()
   await exportViews(input.out, {}, true)
   const journal = await openJournal({ location, scope: { kind: "eval", batchId }, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""], deadlineEpochMs: Date.now() + 24 * 60 * 60 * 1000 })
-  let batch: FrozenBatch | undefined
   const observations: Observation[] = []
   try {
     const observed = input.suite === "acceptance" ? await readHistory({ location, query: { kind: "acceptance" } }) : undefined
@@ -128,25 +138,47 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
     if (input.suite === "acceptance") await journal.append({ kind: "acceptance-observed", batchId, at, truthDigest: catalog.truthDigests.acceptance })
     const truths = await Promise.all(catalog.families.filter((family) => family.suite === input.suite).map(readFamilyTruth))
     if (hashJson(truths) !== catalog.truthDigests[input.suite]) throw new Error("truth changed since the catalog was frozen")
-    const schedule = families.flatMap((family) => family.cases.filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id).flatMap((entry) => Array.from({ length: config.repeats }, (_, index) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm: "standard" }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm: "standard", normal: entry.kind !== "defect", roots: truths.find((truth) => truth.familyId === family.familyId)!.cases.find(({ caseId }) => caseId === entry.caseId)!.roots, baseSha: entry.baseSha, headSha: entry.headSha }))))
+    const arms = config.experiment === "standard" ? ["standard"] : config.experiment === "control-a-paired" ? ["paired-a", "paired-b"] : ["full-a", "full-b"]
+    const schedule = families.flatMap((family) => family.cases.filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id).flatMap((entry) => Array.from({ length: config.repeats }, (_, index) => (index % 2 ? [...arms].reverse() : arms).map((arm) => ({ observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }), caseId: entry.caseId, familyId: family.familyId, repeat: index + 1, arm, normal: entry.kind !== "defect", roots: truths.find((truth) => truth.familyId === family.familyId)!.cases.find(({ caseId }) => caseId === entry.caseId)!.roots, baseSha: entry.baseSha, headSha: entry.headSha }))))).flat()
     const connection = loadModelConfiguration(env)
-    batch = frozenBatchSchema.parse({ schemaVersion: 1, batchId, at, suite: input.suite, truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
-      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: { discovery: hashText(await readFile(join(root, "prompts/discover.md"))), verification: hashText(await readFile(join(root, "prompts/verify.md"))) }, model: { providerId: connection.model.providerID, modelId: connection.model.modelID, endpoint: connection.model.baseURL.replace(/\/+$/u, "") }, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
+    const batch = frozenBatchSchema.parse({ schemaVersion: 1, batchId, at, suite: input.suite, viewsDirectory: resolve(input.out), truthDigest: catalog.truthDigests[input.suite], config, configDigest: hashJson(config), prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))), schedule,
+      provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest: await hashProductSources(), promptDigests: await hashPromptTemplates().then((value) => ({ discovery: value.discoverPrompt, verification: value.verifyPrompt })), model: { providerId: connection.model.providerID, modelId: connection.model.modelID, endpoint: connection.model.baseURL.replace(/\/+$/u, "") }, budgetPolicy: "segment-3-budget-v1", acceptance: input.suite === "dev" ? "not-applicable" : observed!.records.length ? "previously-observed" : "first-observation" } })
     await journal.append({ kind: "batch-started", batch: json(batch) })
     await exportViews(input.out, { "batch.json": batch }, false)
     const repositories = new Map<string, string>()
     for (const family of families) { const directory = join(resolve(input.out), `fixture-${family.familyId}`); const commits = await createJavaEvalRepository({ directory, family }); if (hashJson(commits) !== hashJson(family.commits)) throw new Error("fixed fixture SHA mismatch"); repositories.set(family.familyId, directory) }
+    const paired = new Map<string, z.infer<typeof observationBodySchema>>()
     for (const slot of batch.schedule) {
+      deps.progress?.({ batchId, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, event: "start", status: null })
       await journal.append({ kind: "observation-intent", batchId, observationId: slot.observationId, at: new Date().toISOString() })
       const started = Date.now(), runId = randomUUID()
       let body: z.infer<typeof observationBodySchema>
       try {
-        const run = await (deps.review ?? runReview)({ repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, { runId, getModelConfiguration: () => connection })
+        const pairKey = `${slot.caseId}:${slot.repeat}`
+        const cached = paired.get(pairKey)
+        if (cached) body = { ...cached, observationId: slot.observationId }
+        else if (slot.arm === "full-a") {
+          const outcome = await executeReview({ purpose: "eval-discovery-observation", input: { repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, options: { runId, model: () => connection }, experiment: { batchId, observationId: slot.observationId } })
+          const evidence = outcome.evidence, selection = selectDisplayCandidates(evidence.candidates)
+          body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: outcome.terminal === "complete" && selection.cappedIds.length ? "partial" : outcome.terminal, failureCode: outcome.failureCode, candidates: evidence.candidates, verifications: [], displayedIds: outcome.terminal === "failed" ? [] : selection.displayed.map(({ id }) => id), duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds, candidateCap: [], candidateDigest: evidence.discoveryDigest, wallMs: evidence.durationMs, sessionWorkMs: evidence.runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: evidence.runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: evidence.usage, physicalUsage: evidence.usage, evidence: json(evidence), rechecks: [] }
+        } else {
+        const run = await (deps.review ?? runReview)({ repo: repositories.get(slot.familyId)!, base: slot.baseSha, head: slot.headSha, out: join(resolve(input.out), slot.observationId) }, { runId, model: () => connection })
         const candidates = run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications = run.discovery?.verifications ?? run.failure?.verifications ?? []
         const runtime = run.discovery?.runtime ?? run.failure?.runtime
         const truncated = ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "")
         const replay = Object.fromEntries(await Promise.all(["configuration.json", "timing.json", "coverage.json", "versions.json"].map(async (name) => [name, JSON.parse(await readFile(join(run.runDirectory, name), "utf8"))])))
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: truncated ? "budget-truncated" : run.artifacts.result.status, failureCode: run.failure?.failure.code ?? null, candidates, verifications, displayedIds: run.artifacts.result.issues.map(({ candidate }) => candidate.id), duplicateIds: [], cappedIds: run.discovery?.unreportedCandidateIds ?? [], candidateCap: [], candidateDigest: hashJson(candidates), wallMs: Date.now() - started, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, stages: runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [], usage: run.artifacts.result.usage, physicalUsage: run.artifacts.result.usage, evidence: json({ ...replay, snapshot: run.context.snapshot, resultDigest: hashJson(run.artifacts.result), sessions: runtime?.sessions ?? [], readBudget: runtime?.readBudget ?? null }), rechecks: [] }
+        if (config.experiment === "control-a-paired") paired.set(pairKey, body)
+        }
+        if (slot.arm === "paired-a") {
+          const selection = selectDisplayCandidates(body.candidates)
+          const evidence = z.object({ sessions: z.array(z.object({ name: z.string(), status: z.string(), usage: z.object({ kind: z.string() }).passthrough(), durationMs: z.number().optional() })) }).parse(body.evidence)
+          const discover = evidence.sessions.find(({ name }) => name === "discover")
+          const coverage = z.object({ "coverage.json": z.object({ omittedPaths: z.array(z.string()) }), readBudget: z.object({ exhausted: z.boolean(), records: z.array(z.object({ pending: z.boolean() })) }).nullable() }).parse(body.evidence)
+          const partial = coverage["coverage.json"].omittedPaths.length > 0 || coverage.readBudget?.exhausted || coverage.readBudget?.records.some(({ pending }) => pending) || selection.cappedIds.length > 0
+          body = { ...body, status: discover?.status === "complete" ? partial ? "partial" : "complete" : body.status, failureCode: discover?.status === "complete" ? null : body.failureCode, verifications: [], displayedIds: selection.displayed.map(({ id }) => id), duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds,
+            wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? usageSchema.parse(discover.usage) : body.usage }
+        }
       } catch (error) {
         body = { batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status: "failed", failureCode: "execution-failed", candidates: [], verifications: [], displayedIds: [], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([]), wallMs: Date.now() - started, sessionWorkMs: 0, stages: [], usage: { kind: "unknown", reason: "execution failed before settled evidence" }, physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" }, evidence: { failure: error instanceof Error ? error.message : "execution failed" }, rechecks: [] }
       }
@@ -154,13 +186,16 @@ export async function runEvaluation(input: { suite: "dev" | "acceptance"; config
       body.candidateDigest = hashJson(body.candidates)
       const observation = observationSchema.parse({ ...body, digest: hashJson(body) })
       await journal.append({ kind: "observation-finished", observation: json(observation) }); observations.push(observation)
+      deps.progress?.({ batchId, caseId: slot.caseId, repeat: slot.repeat, arm: slot.arm, event: "end", status: observation.status })
     }
     for (const directory of repositories.values()) await rm(directory, { recursive: true })
     const failed = observations.filter(({ status }) => status === "failed").length
-    await journal.append({ kind: "batch-finished", batchId, at: new Date().toISOString(), status: failed ? "failed" : "complete" })
+    const status = failed ? "failed" : observations.some(({ status }) => status === "partial" || status === "budget-truncated") ? "partial" : "complete"
+    await journal.append({ kind: "batch-finished", batchId, at: new Date().toISOString(), status })
     await journal.close()
     const metrics = computeMetrics(batch, observations, [])
-    await exportViews(input.out, { "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": "", "metrics.json": metrics, "summary.md": renderMetricSummary(metrics) }, false)
-    return { batchId, status: failed ? "failed" : "complete", scheduled: batch.schedule.length, completed: observations.length, failed, unfinished: 0, pendingAdjudications: metrics.pendingAdjudications, out: resolve(input.out), history: { kind: "committed" }, exitCode: failed ? 1 : 0 }
+    const byArm = Object.fromEntries([...new Set(batch.schedule.map(({ arm }) => arm))].map((arm) => [arm, computeMetrics(batch, observations, [], arm)]))
+    await exportViews(input.out, { "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n", "judgements.jsonl": "", "metrics.json": { ...metrics, byArm }, "summary.md": renderMetricSummary(metrics) }, false)
+    return { batchId, status, scheduled: batch.schedule.length, completed: observations.length, failed, unfinished: 0, pendingAdjudications: metrics.pendingAdjudications, out: resolve(input.out), history: { kind: "committed" }, exitCode: failed ? 1 : 0 }
   } catch (error) { await journal.close().catch(() => {}); throw error }
 }

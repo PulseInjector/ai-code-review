@@ -223,7 +223,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         const repository = { path: resolve(command.input.repo) }
         try {
           await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
-          const run = await runReview(command.input, { runId, getModelConfiguration: () => loadModelConfiguration(env) })
+          const run = await runReview(command.input, { runId, model: () => loadModelConfiguration(env) })
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))

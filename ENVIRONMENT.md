@@ -160,6 +160,8 @@ whose history cannot be committed exits `1` and reports `history.kind: failed`.
 ```sh
 bun run eval -- --suite dev --config evals/configs/baseline.json --out /tmp/eval-new
 bun run eval -- --suite dev --case dev-null:defect --config evals/configs/baseline.json --out /tmp/eval-null
+bun run eval -- --suite dev --config evals/configs/control-a-paired.json --out /tmp/eval-paired-new
+bun run eval -- --suite dev --config evals/configs/control-a-full-flow.json --out /tmp/eval-full-new
 bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
 bun run eval -- report --batch <batch-uuid> --out /tmp/eval-report-new
 bun run eval -- compare --baseline <batch-uuid> --candidate <batch-uuid> --out /tmp/eval-compare-new
@@ -179,6 +181,16 @@ Decisions are an array of immutable judgements. Each includes `judgementId`,
 produce `N/A` until a merge judgement names all tips. Reports and comparisons
 recompute from pinned journals after batch output deletion. Missing sourced
 prices produce unavailable cost.
+
+Paired Control A executes one verified run for each case and repeat. Arm A
+projects its validated discovery candidates through the same deduplication and
+five-issue cap; Arm B uses independent verification. Candidate digests and
+physical run IDs are equal within each pair. The report bills shared physical
+usage once and gives each arm its logical usage separately. Full-flow Control A
+executes both arms independently, alternating their order on successive
+repeats. Arm A stops after discovery under the unchanged
+`segment-3-budget-v1` discovery deadline. It creates an observation, never a
+production review result or handoff. `arm-a-unsplit` is unsupported.
 
 ## Pull request review
 

@@ -14,6 +14,7 @@ const rootSchema = z.strictObject({ rootId: z.string(), impact: z.literal("high-
 export const slotSchema = z.strictObject({ observationId: digestSchema, caseId: z.string(), familyId: z.string(), repeat: z.int().positive(), arm: armSchema, normal: z.boolean(), roots: z.array(rootSchema), baseSha: z.string(), headSha: z.string() })
 export const frozenBatchSchema = z.strictObject({
   schemaVersion: z.literal(1), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
+  viewsDirectory: z.string().startsWith("/"),
   truthDigest: digestSchema, config: evalConfigSchema, configDigest: digestSchema, prices: pricesSchema,
   schedule: z.array(slotSchema).min(1),
   provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), model: z.strictObject({ providerId: z.string(), modelId: z.string(), endpoint: z.string() }), budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
@@ -99,7 +100,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       if (recheck.predicted === "unknown-model") unknownModel++
       if (recheck.predicted === "unknown-not-run") unknownNotRun++
     }
-    const displayedRoots = new Set<string>(), discoveredRoots = new Set<string>()
+    const displayedRoots = new Set<string>(), discoveredRoots = new Set<string>(), rejectedRoots = new Set<string>(), unknownRoots = new Set<string>()
     let unresolved = 0, wrong = false
     for (const candidate of observation.candidates) {
       const revisions = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
@@ -114,8 +115,8 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
         const verification = observation.verifications.find(({ candidateId }) => candidateId === candidate.id)
         if (observation.duplicateIds.includes(candidate.id)) losses.displayDedup++
         else if (observation.cappedIds.includes(candidate.id)) losses.publishCap++
-        else if (verification?.decision === "reject") { falseKills++; losses.verificationReject++ }
-        else if (verification?.decision === "unknown" || !verification) losses.verificationUnknown++
+        else if (verification?.decision === "reject") rejectedRoots.add(root)
+        else if (verification?.decision === "unknown" || !verification) unknownRoots.add(root)
       }
       if (displayed) {
         if (displayedRoots.has(root)) repeated++
@@ -123,6 +124,9 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
       }
     }
     discoveredTrue += discoveredRoots.size
+    const killedRoots = [...rejectedRoots].filter((root) => !displayedRoots.has(root))
+    falseKills += killedRoots.length; losses.verificationReject += killedRoots.length
+    losses.verificationUnknown += [...unknownRoots].filter((root) => !displayedRoots.has(root) && !rejectedRoots.has(root)).length
     unresolvedClaims += unresolved
     for (const root of slot.roots) {
       if (displayedRoots.has(root.rootId)) knownFound++
@@ -138,10 +142,16 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
     if (slot.normal) { if (wrong) normalAlerts++; if (unresolved) normalPending++ }
   }
   let input = 0, output = 0, unknownRuns = 0, amount = 0, missingPrice = false
+  let logicalInput = 0, logicalOutput = 0, logicalUnknown = 0
+  for (const slot of schedule) {
+    const observation = byId.get(slot.observationId)
+    if (!observation || observation.usage.kind === "unknown") logicalUnknown++
+    else { logicalInput += observation.usage.inputTokens; logicalOutput += observation.usage.outputTokens }
+  }
   const priceDates = new Set<string>(), byModel: Record<string, { input: number; output: number }> = {}
   for (const observation of physical.values()) {
-    if (observation.physicalUsage.kind === "unknown") { unknownRuns++; continue }
-    const usage = observation.physicalUsage
+    const usage = arm === undefined ? observation.physicalUsage : observation.usage
+    if (usage.kind === "unknown") { unknownRuns++; continue }
     input += usage.inputTokens; output += usage.outputTokens
     const model = batch.provenance.model
     const key = `${model.providerId}/${model.modelId}`
@@ -154,7 +164,7 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
   const inputsDigest = hashJson({ batch, observations: [...observations].sort((a, b) => a.observationId.localeCompare(b.observationId)), judgements: [...judgements].sort((a, b) => a.judgementId.localeCompare(b.judgementId)), arm: arm ?? null })
   return { version: "metrics-v1", inputsDigest, counts, precision: ratio(tp, tp + fp, pending, conflicts), recall: ratio(knownFound, knownTotal, pendingRoots, conflicts), normalFalseAlertRate: ratio(normalAlerts, normalTotal, normalPending, conflicts), truePositives: tp, falsePositives: fp, falseNegatives: fn, pendingKnownRoots: pendingRoots, novelConfirmedRoots: novel, undecidableClaims: undecidable, repeatedFeedback: repeated, falseKills: ratio(falseKills, discoveredTrue, unresolvedClaims, conflicts), pendingAdjudications: unresolvedClaims, losses, highMisses,
     recheck: { persists: ratio(persistsCorrect, persistsTotal), addressed: ratio(addressedCorrect, addressedTotal), unknownShare: ratio(unknownModel + unknownNotRun, persistsTotal + addressedTotal), unknownModel, unknownNotRun },
-    duration: { wallMs: distribution(walls), sessionWorkMs: distribution(works), stages: [...stages].map(([stage, values]) => ({ stage, distribution: distribution(values) })) }, tokens: { settledInput: input, settledOutput: output, unknownRuns, byModel, spread: distribution(spread) }, cost }
+    duration: { wallMs: distribution(walls), sessionWorkMs: distribution(works), stages: [...stages].map(([stage, values]) => ({ stage, distribution: distribution(values) })) }, tokens: { settledInput: input, settledOutput: output, unknownRuns, logicalInput, logicalOutput, logicalUnknown, accounting: arm === undefined ? "physical-runs" : "logical-arm", byModel, spread: distribution(spread) }, cost }
 }
 export type MetricReport = ReturnType<typeof computeMetrics>
 export function compareMetrics(baseline: { batch: FrozenBatch; metrics: MetricReport }, candidate: { batch: FrozenBatch; metrics: MetricReport }) {

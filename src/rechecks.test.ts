@@ -75,8 +75,8 @@ test("production worker independently rechecks five IDs in two batches before di
   } })
   try {
     const run = await runReview({ repo: repository, base: commits.baseSha, head: commits.defectSha, out: join(root, "run") }, {
-      findings: prior, budget: createBudget(systemClock, 600_000),
-      configuration: { apiKey: "local-scripted-key", model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` } },
+      findings: prior, timing: { kind: "shared", budget: createBudget(systemClock, 600_000) },
+      model: () => ({ apiKey: "local-scripted-key", model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` } }),
     })
     expect(run.discovery?.rechecks.map(({ code }) => code.kind)).toEqual(Array(5).fill("persists"))
     expect(calls).toEqual(["recheck-4", "recheck-1", "discover", "verify"])

@@ -491,7 +491,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
     run = await runReview(
       { repo: fixed.directory, base: captured.baseSha, head: captured.headSha, out: replayDirectory },
       {
-        budget: deps.budget,
+        timing: { kind: "shared", budget: deps.budget },
         runId: deps.execution.reviewRunId,
         limits: fixed.config,
         findings: workingState?.findings ?? [],
@@ -499,7 +499,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           rebuildReceiptPresent: backup.stateInput.prior === null ? backup.stateInput.receipt.kind === "captured" : backup.stateInput.prior.rebuildReceipt !== null,
           requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
         progress: reviewProgress,
-        getModelConfiguration: deps.model,
+        model: deps.model,
         gitEnvironment: credentialFreeGitEnvironment(),
         afterExport: async () => {
           disposeFailure = await disposeFixedRepository(fixed)

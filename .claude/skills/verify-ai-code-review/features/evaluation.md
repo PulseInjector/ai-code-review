@@ -10,3 +10,10 @@ durable batch IDs and need no surviving fixture or model session. Failed and
 unfinished slots remain in the frozen known-defect denominator. Empty price
 tables produce unavailable money cost. Candidate claims need adjudication
 before ratios or comparisons can justify promotion.
+
+The eval area also checks the build import boundary, discovery-only worker
+wire contract, production handoff rejection, and Control A against a loopback
+provider. Both paired and full-flow journeys run three repeats. Every HTTP
+request is checked for label and oracle sentinels. Paired observations share
+candidate digests and physical run IDs; full-flow Arm A has only a discovery
+session, and Arm B has discovery and verification sessions.

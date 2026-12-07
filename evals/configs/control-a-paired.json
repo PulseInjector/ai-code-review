@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "experiment": "control-a-paired",
+  "repeats": 3,
+  "rules": { "minPrecisionGain": 0, "maxRecallDrop": 0, "maxWallRatio": 1, "maxTokenRatio": 1 }
+}
