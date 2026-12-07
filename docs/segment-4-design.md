@@ -906,7 +906,7 @@ Deterministic engineering checks and live model evidence are strictly separated.
 
 ## 11. Implementation checkpoint order
 
-Implementation status through C5 is recorded here. C1 is committed as
+Implementation status through C6 is recorded here. C1 is committed as
 `8cd5ea4`, with local fault tests, a live review surviving scratch deletion,
 and the Ubuntu 24.04 ext4 run
 [47786687556](https://github.com/PulseInjector/ai-code-review/actions/runs/47786687556).
@@ -929,8 +929,15 @@ concurrent session ownership, parent-side merge validation, and Control B.
 Its current batch schema is v3, config schema is v2, and metrics version is v3.
 Deterministic checks cover three real concurrent SDK sessions, isolated signals,
 shared read and request caps, and a bounded interleaved request-policy model.
-The [Control B protocol](segment-4-control-b-results.md) freezes five repeats
-per development case before live evaluation. Monolithic remains the default.
+The [Control B results](segment-4-control-b-results.md) retain the preregistered
+five-repeat protocol, 180 live development reviews, and all 128 immutable
+maintainer adjudications. Batch `a8d160b3-0819-41ef-806d-d7a97bbd10d8` used
+clean product `5d1a116`. It produced 177 complete observations, two partial observations, and one
+budget-truncated observation. Each arm retained 20/20 known defects. All claims
+are adjudicated, including two explicit undecidable claims; pending is zero.
+Unknown usage and incomplete execution make both promotion comparisons
+inconclusive. Monolithic remains the default. Scratch-deleted report
+reconstruction and independent metric reduction passed.
 
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 

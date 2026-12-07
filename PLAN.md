@@ -42,10 +42,15 @@ and C3 adds frozen evaluation batches, DAG adjudication, and durable metrics.
 C4 implements the shared engine and eval-only Control A. C1 through C4 are
 implemented and verified. The [Segment 4 design](docs/segment-4-design.md) and
 [Control A results](docs/segment-4-control-a-results.md) record the checks and
-live development experiments. C5 adds explicit phase model routing, fingerprint v2, and handoff manifest v3;
-its deterministic and live checks passed. C6 implements concurrent specialist
-discovery and Control B; its live development experiment is pending. C7 and C8 remain outside
-the current C5-to-C6 implementation pass. Control A retains the exact `segment-3-budget-v1`
+live development experiments. C5 adds explicit phase model routing, fingerprint
+v2, and handoff manifest v3; its deterministic and live checks passed. C6
+implements concurrent specialist
+discovery and Control B. C5 and C6 are implemented and verified. The
+[Control B results](docs/segment-4-control-b-results.md) retain 180 live
+development reviews and 128 maintainer adjudications. Incomplete execution and
+usage make promotion inconclusive; monolithic remains the default. C7 and C8
+remain outside the current C5-to-C6 implementation pass. Control A retains
+the exact `segment-3-budget-v1`
 discovery deadline and supports no unsplit Arm A.
 
 ## Goal and scope
