@@ -96,6 +96,10 @@ Unset or empty uses the primary model for every phase. Separate provider, endpoi
 and credential overrides are rejected. Both configured IDs must be enabled in the
 isolated host. `sessions.json` and `usage.json` retain each phase's model and usage.
 
+Settled input usage includes uncached input plus cache reads and writes.
+Settled output usage includes visible output plus reasoning. Model comparison
+uses these totals; missing dated prices still mean tokens-only reporting.
+
 `.env.local` is ignored by Git. To make a live model request, run:
 
 ```sh

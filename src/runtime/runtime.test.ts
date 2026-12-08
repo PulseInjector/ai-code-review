@@ -320,7 +320,10 @@ test("pins the OpenAI-compatible package on the provider and both configured mod
   }
 })
 
-test("a colliding catalog model uses OpenAI chat completions instead of Anthropic messages", async () => {
+test.each([
+  { input: 7, output: 11, reasoning: 19, cache: { read: 13, write: 17 }, expectedInput: 37, expectedOutput: 30 },
+  { input: 0, output: 0, reasoning: 19, cache: { read: 13, write: 17 }, expectedInput: 30, expectedOutput: 19 },
+])("a colliding catalog model uses chat completions and counts cached input and reasoning output ($input uncached)", async (tokens) => {
   const { mkdtemp, mkdir, rm } = await import("node:fs/promises")
   const { tmpdir } = await import("node:os")
   const { join } = await import("node:path")
@@ -352,11 +355,19 @@ test("a colliding catalog model uses OpenAI chat completions instead of Anthropi
     const input = workerInputSchema.parse(JSON.parse(serializeWorkerInput({
       ...config, routing, materialDirectory, runDirectory: root, prompts: [{ name: "smoke", text: "Reply with OK. Do not use tools." }],
     }, workerPhaseDeadlines(createBudget(systemClock, 60_000)))))
-    const result = await runRuntime(input, AbortSignal.timeout(20_000), () => {})
+    const result = await runRuntime(input, AbortSignal.timeout(20_000), () => {}, undefined, async (options) => {
+      const host = await OpenCode.create(options)
+      return { ...host, sessions: { ...host.sessions, get: async (request) => ({
+        ...await host.sessions.get(request),
+        tokens: { input: tokens.input, output: tokens.output, reasoning: tokens.reasoning, cache: tokens.cache },
+      }) } }
+    })
     expect(paths).toEqual(["/inference/go/openai/v1/chat/completions"])
     expect(paths.filter((path) => path.endsWith("/messages"))).toHaveLength(0)
     expect(result.status).toBe("complete")
     expect(result.sessions[0]).toMatchObject({ status: "complete", text: "OK" })
+    expect(result.sessions[0]?.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
+    expect(result.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
     expect(result.cleanup.hostClosed).toBe(true)
   } finally {
     if (previousKey === undefined) delete process.env.OPENAI_API_KEY

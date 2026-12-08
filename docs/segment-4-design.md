@@ -904,6 +904,13 @@ impact. No `arm-a-unsplit` arm is supported.
 
 ---
 
+### 9.2 Frozen C8 protocol
+
+The [C8 evaluation protocol](segment-4-c8-protocol.md) fixes the targeted
+five-repeat prompt comparison, rotating five-repeat three-route development
+comparison, and three-repeat independent acceptance before live C8 batches.
+It keeps current schemas, monolithic discovery, and the existing budget policy.
+
 ## 10. Verification matrix for Segment 4 acceptance rows
 
 Deterministic engineering checks and live model evidence are strictly separated. Live calls never substitute for deterministic contract checks.

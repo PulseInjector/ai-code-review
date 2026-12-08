@@ -260,7 +260,8 @@ async function runSession(options: {
         const { idle, last } = completed
         if (idle.outcome === "interrupted") return interruptedResult()
         const stats = await host.sessions.get({ sessionID })
-        usage = { kind: "known", inputTokens: stats.tokens.input, outputTokens: stats.tokens.output }
+        usage = { kind: "known", inputTokens: stats.tokens.input + stats.tokens.cache.read + stats.tokens.cache.write,
+          outputTokens: stats.tokens.output + stats.tokens.reasoning }
         const terminalError = idle.error ?? last?.error
         const output = options.reviewPhase ? collectReviewOutput(options.reviewPhase.name, completed.assistants) : undefined
         const outputSubmissions = output?.trace

@@ -50,3 +50,10 @@ The parent independently validates specialist outputs and recomputes candidate
 IDs, deduplication, and admission order before validating verification output.
 Replay retains per-session `submissions`, model IDs, read bytes by phase,
 wall time, and summed session work.
+
+## Total settled usage
+
+The runtime regression supplies both uncached input and cache read/write
+counters, plus visible output and reasoning. It checks phase and aggregate
+usage, including sessions with zero uncached input and zero visible output.
+Live model comparisons use these totals and remain separate from this proof.
