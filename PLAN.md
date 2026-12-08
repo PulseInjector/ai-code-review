@@ -49,8 +49,9 @@ discovery and Control B. C5 and C6 are implemented and verified. The
 [Control B results](docs/segment-4-control-b-results.md) retain 180 live
 development reviews and 128 maintainer adjudications. Incomplete execution and
 usage make promotion inconclusive; monolithic remains the default. C7 implements Mode 1 triggers, authorized active comments, and CommentState v3
-churn admission. Deterministic checks pass; hosted acceptance is in progress.
-C8 remains pending until C7 acceptance completes. Control A retains
+churn admission. C7 deterministic and hosted acceptance pass. The
+[C7 acceptance record](docs/segment-4-c7-results.md) retains six real workflow
+runs, zero-write pauses, manual bypass, and convergence reset. C8 is in progress. Control A retains
 the exact `segment-3-budget-v1`
 discovery deadline and supports no unsplit Arm A.
 

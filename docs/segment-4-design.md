@@ -921,7 +921,7 @@ Deterministic engineering checks and live model evidence are strictly separated.
 
 ## 11. Implementation checkpoint order
 
-Implementation status through C6 is recorded here. C1 is committed as
+Implementation status through C7 is recorded here. C1 is committed as
 `8cd5ea4`, with local fault tests, a live review surviving scratch deletion,
 and the Ubuntu 24.04 ext4 run
 [47786687556](https://github.com/PulseInjector/ai-code-review/actions/runs/47786687556).
@@ -953,6 +953,12 @@ are adjudicated, including two explicit undecidable claims; pending is zero.
 Unknown usage and incomplete execution make both promotion comparisons
 inconclusive. Monolithic remains the default. Scratch-deleted report
 reconstruction and independent metric reduction passed.
+
+C7 is implemented in `12597ef`, with the hosted workflow pinned at `9397ac5`.
+Its [acceptance record](segment-4-c7-results.md) records six successful hosted
+runs, two zero-write pauses, active and manual recovery, stable finding and
+comment identities, and convergence reset. CommentState is v3, review-result
+is v3, and run-manifest is v4. Admission consumes the original review budget.
 
 Pre-implementation prototype gates (`P1`–`P3`, `P5`, `P8`–`P12`) remain valid and are recorded in Section 9 (with `P4`, `P6` legacy compat, and `P7` explicitly superseded by the updated design). Implementation proceeds sequentially on a new `feat/segment-4` integration branch (after `feat/segment-3` merges or branches cleanly per user direction), verifying each checkpoint before starting the next.
 
