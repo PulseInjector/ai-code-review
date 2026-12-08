@@ -1,8 +1,5 @@
 import { z } from "zod"
 
-// The single current persisted storage schema, decoupled from live in-memory
-// domain types. Do not add defaults, coercions, trims, or value transforms
-// before hash verification.
 const gitShaSchema = z.string().regex(/^[0-9a-f]{40}$/).brand<"GitSha">()
 const digestSchema = z.string().regex(/^[0-9a-f]{64}$/).brand<"Sha256">()
 const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()

@@ -16,7 +16,7 @@ export async function openSessionEventBus(host: Pick<RuntimeHost, "events">) {
         if (event.type === "server.connected") ready.resolve()
         else wake(event.data.sessionID)
       }
-    } catch { /* Durable message polling remains available when the event stream closes. */ }
+    } catch {}
     finally {
       ready.resolve()
       for (const id of waiters.keys()) wake(id)

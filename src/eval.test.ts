@@ -319,7 +319,6 @@ test("paired Arm A never displays candidates without a complete discovery sessio
         return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }], usage: { kind: "known", inputTokens: 20, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
       } })
       if (!run.discovery) throw new Error("missing scripted discovery")
-      // Exercise the projection boundary with retained candidates and a non-complete session.
       run.discovery.runtime.sessions = [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "interrupted discovery", usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }]
       return run
     } })

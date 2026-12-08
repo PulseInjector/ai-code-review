@@ -27,8 +27,6 @@ export type ReviewRun = {
   due: Finding[]
   artifacts: RunArtifacts
   discovery?: DiscoveryVerificationResult
-  // A terminal runtime failure keeps its typed classification and every validated stage output so
-  // the caller can rebuild a checkpoint from finished work instead of an empty failed result.
   failure?: {
     failure: Failure
     runtime: RuntimeResult | undefined
@@ -76,8 +74,6 @@ export function executeReview(request: Extract<EngineRequest, { purpose: "eval-d
 export async function executeReview(request: EngineRequest): Promise<VerifiedOutcome | CandidateObservation> {
   const { input } = request
   const options = { ...request.options, ...(request.purpose === "verified-review" ? request.hooks : {}) }
-  // A local call still generates its own budget; a PR call receives the budget the caller started
-  // before the first GitHub request.
   const budget = options.timing?.kind === "shared" ? options.timing.budget : createBudget(systemClock, z.int().min(500).max(RUNTIME_TIMEOUT_MS).parse(options.timing?.timeoutMs ?? RUNTIME_TIMEOUT_MS))
   const started = Date.now()
   const runDirectory = resolve(input.out)
@@ -91,15 +87,11 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
     options.progress({ runId, sequence: sequence++, at: new Date().toISOString(), remainingMs: remainingMs(), ...event })
   }
   const includedChanges = (context: ContextManifest) => context.changes.filter(({ included }) => included).length
-  // Program evidence is staged before any model work, so the final write reserve never has to
-  // carry hashing or package reads alongside the artifact writes.
   const prepared = await withinDeadline((signal) => Promise.all([readFile(packagePath, { encoding: "utf8", signal }), hashProductSources(signal)]), phaseDeadlines.prepareInitEpochMs)
   if (prepared.kind === "timed-out") throw new BudgetExhaustedError("review exceeded the run deadline during preparation", "prepare-init")
   const [pkg, programVersion] = prepared.value
   const pkgJson = z.object({ dependencies: z.object({ "@opencode/sdk": z.string() }) }).parse(JSON.parse(pkg))
   emit({ phase: "preparation", event: "start", changedFilesIncluded: null, changedFilesTotal: null, candidatesDiscovered: null, candidatesVerified: null, runUrl: null })
-  // Export Git children run against the preparation cap, not the total deadline: capture-side
-  // work shares the prepare-init stage with SDK initialization.
   const exported = await withinDeadline((signal) => prepareContext(
     { ...input, out: runDirectory },
     options.limits,
@@ -126,8 +118,6 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   let error: { stage: "preparation" | "discovery" | "verification"; message: string } | undefined
   const analysisStarted = Date.now()
   emit({ phase: "discovery", event: "start", changedFilesIncluded: includedChanges(context), changedFilesTotal: context.changes.length, candidatesDiscovered: null, candidatesVerified: null, runUrl: null })
-  // Preparation, initialization, and every capture-side step before this point share the
-  // prepare-init cap; a preparation that already spent it never starts a model session.
   if (!budget.canStartRequest("prepare-init", 1)) {
     error = { stage: "preparation", message: "the prepare-init stage exceeded its deadline before model work could start" }
   } else {
@@ -140,8 +130,6 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       if (!await writeFilesBefore([[join(runDirectory, "prompts.json"), `${JSON.stringify({ discover: prompts.discover, verify: prompts.verify, discovery: prompts.discovery }, null, 2)}\n`]], phaseDeadlines.prepareInitEpochMs)) {
         throw new BudgetExhaustedError("prompt preparation exceeded its deadline", "prepare-init")
       }
-      // The PR path supplies the lazy getter so a no-change or all-omitted review preserves the
-      // zero-request behavior without requiring model credentials.
       if (context.changes.some(({ included }) => included) || due.length > 0) {
         configuration ??= options.model !== undefined ? options.model() : loadModelConfiguration()
       }
@@ -238,8 +226,6 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   }
   const written = await writeRunArtifacts(runDirectory, result, {
       discovery, runtime, candidates,
-      // A terminal failure retains its validated verification evidence, so the replay surface and
-      // the PR envelope preserve the same completed work.
       ...(failureData?.verifications.length ? { verifications: failureData.verifications } : {}),
       timing: {
         startedAt: new Date(started).toISOString(),

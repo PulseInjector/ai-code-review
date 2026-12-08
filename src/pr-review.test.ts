@@ -1065,8 +1065,6 @@ test("a session with the wrong phase name never contributes a checkpoint", async
 })
 
 test("fully verified empty work under a cleanup failure stays a red partial", async () => {
-  // Validated empty discovery completes candidate verification without a verify session: the
-  // checkpoint kind comes from parent validation, so the cleanup failure yields a partial.
   const runtime: RuntimeResult = {
     status: "failed",
     error: "SDK host cleanup failed",

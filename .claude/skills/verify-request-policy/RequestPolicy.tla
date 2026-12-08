@@ -64,8 +64,6 @@ Init ==
            sessionDeadline |-> InitialRemaining, requestDeadline |-> 0, backoffUntil |-> 0,
            admissionSafe |-> TRUE, approvalSafe |-> TRUE, delaySafe |-> TRUE]
 
-\* request-policy.ts: modelHook and phaseFor. Registration captures the stage before the first hook.
-\* Each synchronous hook is indivisible. An approved retry keeps both deadlines.
 ModelRequest ==
   /\ s.phase = "modelCall"
   /\ s' = [s EXCEPT !.phase = "prepared",

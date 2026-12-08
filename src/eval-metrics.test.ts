@@ -134,7 +134,6 @@ test("quality improvements and same-quality efficiency gains both promote within
 
 test("normal alert improvement can promote with tied precision and recall", () => {
   const a = comparedVector(["tp", "tp", "fp", "none", "none"]), b = comparedVector(["tp", "tp", "none", "none", "fp"])
-  // Move the same false alert from the normal slot to a defect slot.
   expect(compare(b, a)).toBe("promote")
   expect(compare(a, b)).toBe("keep-baseline")
 })

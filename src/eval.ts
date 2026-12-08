@@ -43,7 +43,6 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   const out = await availableOutput(input.out)
   const config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
   const families = selectFamilies(await readCaseCatalog(), input)
-  // Only the catalog is needed here. In particular, acceptance labels stay unopened.
   let connection: ReturnType<typeof loadModelConfiguration>
   try { connection = loadModelConfiguration(env) } catch { throw new Error("model environment configuration is invalid; check the four REVIEW_MODEL_* settings") }
   const prices = pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8")))
