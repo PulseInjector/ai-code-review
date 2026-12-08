@@ -372,7 +372,7 @@ export async function runRuntime(
           permissions: readOnlyPermissions(), agents: { build: { steps: 12 }, "review-trivial": { steps: 6 } },
           experimental: { background_compaction: false },
           plugins: ["-opencode.config.instruction"], snapshots: false, share: "disabled", lsp: false, formatter: false,
-          providers: { [input.routing.discovery.providerId]: { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: input.routing.discovery.endpoint, apiKey: "{env:OPENAI_API_KEY}" }, models: Object.fromEntries([...new Set([input.routing.discovery.id, input.routing.verification.id])].map((id) => [id, {}])) } },
+          providers: { [input.routing.discovery.providerId]: { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: input.routing.discovery.endpoint, apiKey: "{env:OPENAI_API_KEY}" }, models: Object.fromEntries([...new Set([input.routing.discovery.id, input.routing.verification.id])].map((id) => [id, { package: "aisdk:@ai-sdk/openai-compatible" }])) } },
         }),
       },
       models: { fetch: false }, fs: { filewatcher: false },
