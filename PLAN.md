@@ -51,9 +51,13 @@ development reviews and 128 maintainer adjudications. Incomplete execution and
 usage make promotion inconclusive; monolithic remains the default. C7 implements Mode 1 triggers, authorized active comments, and CommentState v3
 churn admission. C7 deterministic and hosted acceptance pass. The
 [C7 acceptance record](docs/segment-4-c7-results.md) retains six real workflow
-runs, zero-write pauses, manual bypass, and convergence reset. C8 is in progress. Control A retains
-the exact `segment-3-budget-v1`
-discovery deadline and supports no unsplit Arm A.
+runs, zero-write pauses, manual bypass, and convergence reset. C8 is complete:
+the token-accounting fix passed, the prompt treatment was rejected and reverted,
+inconclusive model comparisons retained primary, and the 36-observation
+independent acceptance passed. See the [C8 results](docs/segment-4-c8-results.md)
+for the adjudications, limitations, and reconstruction evidence. Control A
+retains the exact `segment-3-budget-v1` discovery deadline and supports no
+unsplit Arm A.
 
 ## Goal and scope
 
