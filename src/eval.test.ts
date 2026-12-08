@@ -27,7 +27,10 @@ test("frozen failed slots survive scratch deletion and reports recompute identic
     const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
     expect(restored.recall.denominator).toBe(3); expect(restored.recall.numerator).toBe(0)
     const compared = await compareEvaluations({ baseline: batch.batchId, candidate: batch.batchId, out: join(scratch, "comparison"), location })
-    expect(compared.decision).toBe("inconclusive")
+    const frozen = await readEvaluation(batch.batchId, location)
+    expect(compared.decision).toBe(frozen.batch.provenance.dirtyWorktree ? "not-comparable" : "inconclusive")
+    expect(compared.changedFactors).toEqual([])
+    expect(await readFile(join(compared.out, "summary.md"), "utf8")).toContain("Changed factors: none.")
   } finally { await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
 

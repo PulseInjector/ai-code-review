@@ -9,6 +9,7 @@ import { deadlineClock } from "../budget"
 import { runtimeFailure, workerProgressSchema, type RuntimeResult } from "./contracts"
 import type { CodeReference } from "../contracts"
 import { resultToolResponse } from "./test-provider"
+import { SPECIALISTS, specialistSessionName } from "../orchestration"
 
 function modelResponse(text: string) {
   const chunk = (delta: { content?: string }, finishReason: string | null) => `data: ${JSON.stringify({
@@ -294,6 +295,61 @@ function runningRecord(result: RuntimeResult) {
   const { status: _status, code: _code, error: _error, ...record } = result
   return { kind: "running", record }
 }
+
+test.each(["specialists", "verify-session", "verify-submission"] as const)("settled discovery via %s retains a verification timeout without a terminal record", async (settledBy) => {
+  const root = await mkdtemp(join(tmpdir(), "review-settled-discovery-"))
+  const started = Date.now()
+  let now = started
+  const timers = new Map<() => void, number>()
+  const clock = { now: () => now, schedule(ms: number, callback: () => void) {
+    timers.set(callback, now + ms)
+    return () => { timers.delete(callback) }
+  } }
+  const advanceTo = (offset: number) => {
+    now = started + offset
+    for (const [callback, deadline] of [...timers].sort((a, b) => a[1] - b[1])) {
+      if (deadline <= now && timers.delete(callback)) callback()
+    }
+  }
+  const material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
+  const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: started + 150_000, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
+  const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
+    sessions: (settledBy === "specialists" ? SPECIALISTS.map(({ id }) => specialistSessionName(id)) : settledBy === "verify-session" ? ["verify-0"] : []).map((name) => ({ name, status: "complete", text: "{}", usage: { kind: "known", inputTokens: 1, outputTokens: 1 } })),
+    submissions: settledBy === "verify-submission" ? [{ name: "verify", sessionId: "verify-session", submission: { kind: "not-submitted" } }] : [],
+  }
+  let pending: ReturnType<typeof runIsolatedWorker> | undefined
+  try {
+    await mkdir(material)
+    await writeFile(script, `
+import { writeFileSync } from "node:fs"
+process.on("SIGINT", () => {})
+process.on("SIGUSR2", () => {})
+writeFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))})
+writeFileSync(${JSON.stringify(ready)}, "ready")
+setInterval(() => {}, 1_000)
+`)
+    pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "settled-discovery-test-key", phaseDeadlines,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "hung" } }),
+      discovery: { plan: { kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 12, reasons: ["test"] },
+        snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) },
+        jobs: SPECIALISTS.map(({ id }) => ({ role: id, text: "Discover" })) },
+      prompts: [{ name: "discover", text: "Discover" }, { name: "verify", text: "Verify" }],
+    }, { workerPath: script, clock })
+    for (let attempt = 0; attempt < 80 && !await Bun.file(ready).exists(); attempt++) await Bun.sleep(25)
+    expect(await Bun.file(ready).exists()).toBe(true)
+    advanceTo(30_000)
+    for (let attempt = 0; attempt < 80 && ![...timers.values()].includes(now + 250); attempt++) await Bun.sleep(25)
+    expect([...timers.values()]).toContain(now + 250)
+    expect([...timers.values()]).not.toContain(phaseDeadlines.discoveryEpochMs)
+    advanceTo(570_000)
+    advanceTo(590_000)
+    expect(await pending).toMatchObject({ status: "timeout", code: "verification-timeout", cleanup: { forced: true }, sessions: progress.sessions })
+  } finally {
+    advanceTo(590_000)
+    await pending?.catch(() => undefined)
+    await rm(root, { recursive: true, force: true })
+  }
+}, 10_000)
 
 for (const conflictingFinal of [false, true]) {
   test(`forced cleanup preserves a recorded verification failure ${conflictingFinal ? "over a newer timeout result" : "without a final result"}`, async () => {

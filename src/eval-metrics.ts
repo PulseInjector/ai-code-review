@@ -196,11 +196,22 @@ export function compareControlB(batch: FrozenBatch, observations: readonly Obser
   })
   return (["forced-specialists", "tiered-specialists"] as const).map((arm) => ({ arm, ...compareMetrics(project("monolithic"), project(arm)) }))
 }
+type ComparisonFactor = "code" | "discovery-prompt" | "verification-prompt" | "routing" | "discovery-policy"
 export function compareMetrics(baseline: { batch: FrozenBatch; metrics: MetricReport }, candidate: { batch: FrozenBatch; metrics: MetricReport }) {
   const a = baseline.metrics, b = candidate.metrics
-  const decision = (kind: "promote" | "keep-baseline" | "inconclusive" | "not-comparable", reasons: string[]) => ({ decision: kind, baselineBatchId: baseline.batch.batchId, candidateBatchId: candidate.batch.batchId, changedCases: [...new Set([...a.highMisses, ...b.highMisses].filter((key) => a.highMisses.includes(key) !== b.highMisses.includes(key)))], reasons })
+  const left = baseline.batch.provenance, right = candidate.batch.provenance
+  const changedFactors: ComparisonFactor[] = []
+  if (left.programDigest !== right.programDigest) changedFactors.push("code")
+  if (left.promptDigests.discovery !== right.promptDigests.discovery || left.registryDigest !== right.registryDigest) changedFactors.push("discovery-prompt")
+  if (left.promptDigests.verification !== right.promptDigests.verification) changedFactors.push("verification-prompt")
+  if (hashJson(left.routing) !== hashJson(right.routing)) changedFactors.push("routing")
+  if (hashJson(baseline.batch.config.discovery) !== hashJson(candidate.batch.config.discovery)) changedFactors.push("discovery-policy")
+  const decision = (kind: "promote" | "keep-baseline" | "inconclusive" | "not-comparable", reasons: string[]) => ({ decision: kind, baselineBatchId: baseline.batch.batchId, candidateBatchId: candidate.batch.batchId, changedFactors, changedCases: [...new Set([...a.highMisses, ...b.highMisses].filter((key) => a.highMisses.includes(key) !== b.highMisses.includes(key)))], reasons })
   const shape = (batch: FrozenBatch) => batch.schedule.map(({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots }) => ({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots })).sort((x, y) => hashJson(x).localeCompare(hashJson(y)))
   if (baseline.batch.suite !== candidate.batch.suite || baseline.batch.truthDigest !== candidate.batch.truthDigest || hashJson(shape(baseline.batch)) !== hashJson(shape(candidate.batch)) || hashJson(baseline.batch.config.rules) !== hashJson(candidate.batch.config.rules)) return decision("not-comparable", ["Suites, frozen truth, full evaluation inputs, and preregistered rules must match."])
+  if (left.dirtyWorktree || right.dirtyWorktree) return decision("not-comparable", ["Dirty worktree batches cannot establish a promotable comparison."])
+  if (baseline.batch.config.experiment !== candidate.batch.config.experiment || left.budgetPolicy !== right.budgetPolicy) return decision("not-comparable", ["Experiments and frozen budget policies must match."])
+  if (changedFactors.length > 1) return decision("not-comparable", [`Mixed factors cannot establish single-factor attribution: ${changedFactors.join(", ")}.`])
   if ([a, b].some((value) => value.counts.unfinished > 0 || value.counts.failed > 0 || value.counts.budgetTruncated > 0 || value.counts.partial > 0 || value.counts.skipped > 0 || value.tokens.logicalUnknown > 0 || value.tokens.unknownRuns > 0)) return decision("inconclusive", ["Execution or logical/physical usage is incomplete; settled tokens are only a subtotal."])
   if ([a, b].some((value) => value.normalFalseAlertRate.kind === "na" && value.normalFalseAlertRate.reason !== "zero-denominator")) return decision("inconclusive", ["Normal-case evaluation is incomplete, pending, conflicting, or undecidable."])
   if ([a.precision, b.precision, a.recall, b.recall].some((value) => value.kind === "na") || a.pendingAdjudications || b.pendingAdjudications) return decision("inconclusive", ["Quality ratios have pending, conflicting, undecidable adjudications, or empty denominators."])

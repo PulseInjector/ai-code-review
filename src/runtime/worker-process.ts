@@ -1,4 +1,4 @@
-import { specialistSessionNameSchema } from "../orchestration"
+import { specialistSessionName, specialistSessionNameSchema } from "../orchestration"
 import { resolveModelRouting } from "../model-routing"
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -94,6 +94,14 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
   const clock = testing?.clock ?? deadlineClock
   const started = clock.now()
   const options = workerOptionsSchema.parse(rawOptions)
+  const discoverySettled = (record: WorkerProgress["record"] | undefined): boolean => {
+    if (!record) return false
+    if ([...record.sessions, ...record.submissions].some(({ name }) => name === "verify" || name.startsWith("verify-"))) return true
+    if (options.discovery?.plan.kind === "specialists") {
+      return options.discovery.plan.roles.map(specialistSessionName).every((name) => record.sessions.some((session) => session.name === name))
+    }
+    return record.sessions.some(({ name }) => name === "discover")
+  }
   const supplied = options.phaseDeadlines ?? defaultPhaseDeadlines(started, options.timeoutMs, options.cleanupGraceMs)
   const deadlines = { requestLimits: scaledRequestLimits(supplied.finalEpochMs - started), ...supplied }
   const at = (deadline: number, fn: () => void) => clock.schedule(Math.max(0, deadline - clock.now()), fn)
@@ -163,7 +171,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
         if (stopped.aborted) return
         if (observed !== undefined) retain(observed)
         const discovery = observed?.record.phaseDeadlines?.discoveryEpochMs
-        if (!discoveryArmed && observed?.kind === "running" && discovery != null && discovery < deadlines.analysisStopEpochMs && !observed.record.sessions.some(({ name }) => name === "discover")) {
+        if (!discoveryArmed && observed?.kind === "running" && discovery != null && discovery < deadlines.analysisStopEpochMs && !discoverySettled(observed.record)) {
           discoveryArmed = true
           timers.push(at(discovery, () => stopGroup(worker.pid, "SIGUSR2")))
         }
@@ -181,7 +189,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
     const settled = terminal
     if (settled) result = settled
     else if (forced || analysisElapsed) {
-      const discoveryPending = best?.phaseDeadlines?.discoveryEpochMs != null && !best.sessions.some(({ name }) => name === "discover")
+      const discoveryPending = best?.phaseDeadlines?.discoveryEpochMs != null && !discoverySettled(best)
       const code = discoveryPending ? "discovery-timeout" : "verification-timeout"
       const error = "worker exceeded the analysis deadline"
       result = { ...runtimeFailure(error, "timeout", forced, code), ...best, status: "timeout", error, code }

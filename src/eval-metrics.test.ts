@@ -79,6 +79,54 @@ function comparedVector(decisions: ("tp" | "fp" | "none")[] = ["tp", "tp", "tp",
 }
 const compare = (a: ReturnType<typeof comparedVector>, b = a) => compareMetrics(a, b).decision
 
+test.each(["baseline", "candidate"] as const)("a dirty %s batch cannot establish a promotable comparison", (side) => {
+  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
+  const selected = side === "baseline" ? baseline : candidate
+  selected.batch.provenance.dirtyWorktree = true
+  const result = compareMetrics(baseline, candidate)
+  expect(result.decision).toBe("not-comparable")
+  expect(result.reasons.join(" ")).toContain("Dirty worktree")
+  expect(result.changedFactors).toEqual([])
+})
+
+test("different experiment kinds are not comparable", () => {
+  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
+  candidate.batch.config.experiment = "control-a-paired"
+  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "not-comparable", changedFactors: [] })
+})
+
+const changeFactor = {
+  code: (batch: FrozenBatch) => { batch.provenance.programDigest = hashJson("new code") },
+  "discovery-prompt": (batch: FrozenBatch) => { batch.provenance.promptDigests.discovery = hashJson("new discovery"); batch.provenance.registryDigest = hashJson("new registry") },
+  "verification-prompt": (batch: FrozenBatch) => { batch.provenance.promptDigests.verification = hashJson("new verification") },
+  routing: (batch: FrozenBatch) => { batch.provenance.routing = resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "another-model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }) },
+  "discovery-policy": (batch: FrozenBatch) => { batch.config.discovery = { kind: "forced-specialists" } },
+}
+
+test.each(["code", "discovery-prompt", "verification-prompt", "routing", "discovery-policy"] as const)("a single %s change preserves comparison", (factor) => {
+  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
+  changeFactor[factor](candidate.batch)
+  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "promote", changedFactors: [factor] })
+})
+
+test.each(["template", "registry"] as const)("discovery %s alone counts as a discovery-prompt change", (part) => {
+  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
+  if (part === "template") candidate.batch.provenance.promptDigests.discovery = hashJson("new discovery")
+  else candidate.batch.provenance.registryDigest = hashJson("new registry")
+  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "promote", changedFactors: ["discovery-prompt"] })
+})
+
+test.each(["discovery-prompt", "verification-prompt", "code"] as const)("%s plus routing cannot establish single-factor attribution", (factor) => {
+  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
+  changeFactor.routing(candidate.batch)
+  changeFactor[factor](candidate.batch)
+  const result = compareMetrics(baseline, candidate)
+  expect(result.decision).toBe("not-comparable")
+  expect(result.changedFactors).toEqual([factor, "routing"])
+  expect(result.reasons.join(" ")).toContain("single-factor attribution")
+  for (const changed of result.changedFactors) expect(result.reasons.join(" ")).toContain(changed)
+})
+
 test.each(["unfinished", "failed", "budget-truncated", "skipped", "partial"] as const)("%s normal execution cannot confirm a zero-alert pass or promote", (status) => {
   const a = comparedVector(), b = comparedVector(undefined, 50, 5)
   b.observations = status === "unfinished" ? b.observations.slice(0, 4) : b.observations.map((observation, index) => index === 4 ? { ...observation, status } : observation)
@@ -204,6 +252,7 @@ test("Control B compares matching cases across arms and retains the baseline wit
   const items = batch.schedule.map((_slot, index) => observation(index))
   const comparisons = compareControlB(batch, items, items.map((item) => judge(item)))
   expect(comparisons.map(({ arm, decision }) => ({ arm, decision }))).toEqual([{ arm: "forced-specialists", decision: "keep-baseline" }, { arm: "tiered-specialists", decision: "keep-baseline" }])
+  expect(comparisons.map(({ changedFactors }) => changedFactors)).toEqual([[], []])
 })
 
 test("a true candidate lost at admission is distinct from discovery misses and verification false kills", () => {

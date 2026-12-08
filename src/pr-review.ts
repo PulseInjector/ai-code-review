@@ -332,9 +332,39 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
   // non-secret model settings. An Actions execution always carries it, so resolution failure
   // fails the run; the credential itself loads only after export proves included changes exist.
   const secrets: string[] = [process.env.GITHUB_TOKEN ?? ""]
-  const proseFields = new Set(["trigger", "consequence", "rootCause", "reason", "message", "note"])
-  const scrubOutcome = (outcome: PrOutcome) => prOutcomeSchema.parse(JSON.parse(JSON.stringify(outcome, (key, value) =>
-    typeof value === "string" && proseFields.has(key) ? redactFloor(value, secrets) : value)))
+  const scrubText = (value: string): string => {
+    const scrubbed = redactFloor(value, secrets)
+    return value.trim() !== "" && scrubbed.trim() === "" ? "[redacted]" : scrubbed
+  }
+  const scrubFeedback = (feedback: PrReviewResult["followUp"]["feedback"]) => ({
+    events: feedback.events.map((event) => ({ ...event, reason: scrubText(event.reason) })),
+    rejections: feedback.rejections.map((rejection) => ({ ...rejection, reason: scrubText(rejection.reason) })),
+  })
+  const scrubOutcome = (outcome: PrOutcome): PrOutcome => {
+    const scrubbed = structuredClone(outcome)
+    if (scrubbed.kind === "failed") scrubbed.failure.message = scrubText(scrubbed.failure.message)
+    if (scrubbed.kind === "reviewed") {
+      const result = scrubbed.result
+      result.coverage.notes = result.coverage.notes.map(scrubText)
+      for (const error of result.stageErrors) error.message = scrubText(error.message)
+      if (result.usage.kind === "unknown") result.usage.reason = scrubText(result.usage.reason)
+      for (const { candidate, verification } of [...result.issues, ...result.followUp.verifiedCandidates]) {
+        candidate.trigger = scrubText(candidate.trigger)
+        candidate.consequence = scrubText(candidate.consequence)
+        candidate.rootCause = scrubText(candidate.rootCause)
+        verification.reason = scrubText(verification.reason)
+        if (verification.match) verification.match.reason = scrubText(verification.match.reason)
+      }
+      for (const { code } of result.followUp.rechecks) {
+        if (code.kind === "unknown") {
+          code.reason = scrubText(code.reason)
+          if (code.lastConclusive) code.lastConclusive.summary = scrubText(code.lastConclusive.summary)
+        } else code.evidence.summary = scrubText(code.evidence.summary)
+      }
+      result.followUp.feedback = scrubFeedback(result.followUp.feedback)
+    }
+    return prOutcomeSchema.parse(scrubbed)
+  }
   let modelRecord: ModelRouting | null = null
   let fingerprintInput: ReviewFingerprintInput | null = null
   let captured: PullRequestCapture | null = null
@@ -347,7 +377,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       identity: captured?.identity ?? null,
       execution: deps.execution,
       captured: captured === null ? null : { baseSha: captured.baseSha, headSha: captured.headSha, mergeBaseSha: null, observedAt: captured.observedAt },
-      outcome,
+      outcome: scrubOutcome(outcome),
       backup: backup.receipt,
       backupBody: backup.body,
       configSource,
@@ -525,7 +555,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
             fingerprintInput, due: due.map(({ id, trackingRevision }) => ({ id, trackingRevision })),
             pendingCandidates: outcome.kind === "reviewed" ? outcome.result.issues.map(({ candidate }) => candidate.id) : [],
             skippedClosedIds: backup.stateInput?.prior?.findings.filter(({ tracking }) => tracking.state === "closed").map(({ id }) => id) ?? [],
-            feedbackDigest: backup.stateInput?.feedbackDigest, feedback,
+            feedbackDigest: backup.stateInput?.feedbackDigest, feedback: scrubFeedback(feedback),
           }, null, 2)}\n`, { mode: 0o600, signal })
           const rechecks = completeRechecks(due, preparedRun.discovery?.rechecks ?? preparedRun.failure?.rechecks ?? [], preparedRun.context.snapshot)
           const unknown = rechecks.filter(({ code }) => code.kind === "unknown")

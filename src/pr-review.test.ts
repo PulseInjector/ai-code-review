@@ -1389,6 +1389,7 @@ function scopeExecution(id: string) {
 }
 
 test("the PR flow rechecks the same head and closes a code-fixed finding without changing its ID", async () => {
+  const unsafeReason = `${configuration.apiKey} ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`
   let currentExecution = scopeExecution("2000")
   let head = commits.defectSha
   let comments: ProductComment[] = []
@@ -1425,13 +1426,27 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
         observations.push({ profile: options.phaseDeadlines?.profile, due: options.recheck.due.map(({ id }) => id) })
         const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
           text: JSON.stringify({ results: options.recheck.due.map((finding) => ({ findingId: finding.id, trackingRevision: finding.trackingRevision,
-            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: "checked current code",
+            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: unsafeReason,
             evidence: unknown ? [] : [{ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt }] })) }) }]
         if (options.prompts.length) sessions.push(...completed([], []).sessions)
         return { ...completed([], []), sessions }
       },
     })
     expect(outcome.outcome.kind).toBe("reviewed")
+    const handoff = await readHandoff(out)
+    expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
+    expect(JSON.stringify(handoff)).not.toContain("ghp_")
+    if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+    expect(JSON.parse(await readFile(join(out, "replay/result.json"), "utf8"))).toEqual(handoff.result.outcome.result)
+    for (const { code } of handoff.result.outcome.result.followUp.rechecks) {
+      if (code.kind === "unknown") {
+        expect(code.reason).toBe("[redacted] [redacted]")
+        expect(code.lastConclusive?.summary).not.toContain("ghp_")
+      } else {
+        expect(code.evidence.summary).toBe("[redacted] [redacted]")
+        expect(code.evidence.reference).toEqual({ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt })
+      }
+    }
     const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
       github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
     })
@@ -1698,12 +1713,17 @@ test("the public dispatcher initializes, rebuilds, rejects unsafe state and surv
 
 test("finding prose is scrubbed before the proposal and handoff receive identical results", async () => {
   const tracked = trackDefectRepository()
-  const secret = "ghp_abcdefgh\u0007ijklmnop"
+  const secret = `ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`
+  const prose = `${secret} ${configuration.apiKey}`
   const out = join(root, "scrub-prose")
   const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
     github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
     modelIdentity: testModelIdentity, budget: freshBudget(),
-    runWorker: async () => completed([{ ...candidate, trigger: `${secret} ${configuration.apiKey}` }], [{ ...keep, reason: `${secret} ${configuration.apiKey}` }]),
+    runWorker: async () => ({
+      ...completed([{ ...candidate, trigger: prose, consequence: prose, rootCause: prose }], [{ ...keep, reason: prose, match: { kind: "new", reason: prose } }]),
+      usage: { kind: "unknown", reason: prose },
+      readBudget: { ...emptyReadBudget(), records: [{ sessionID: "session", callID: "call", tool: "read", path: prose, limit: 100, status: "completed", returnedBytes: 10, truncated: false, pending: true }] },
+    }),
   })
   expect(result.outcome.kind).toBe("reviewed")
   const handoff = await readHandoff(out)
@@ -1713,4 +1733,61 @@ test("finding prose is scrubbed before the proposal and handoff receive identica
   const replay = JSON.parse(await readFile(join(out, "replay/result.json"), "utf8"))
   if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
   expect(replay).toEqual(handoff.result.outcome.result)
+  expect(handoff.result.outcome.result.coverage.notes).toContain("Uncovered tool request: read [redacted] [redacted].")
+  expect(handoff.result.outcome.result.issues[0]?.candidate.changeLocation).toEqual(reference)
+  expect(handoff.result.outcome.result.issues[0]?.verification.evidence).toEqual([reference])
+  expect(handoff.result.outcome.result.issues[0]?.verification).toMatchObject({ reason: "[redacted] [redacted]", match: { reason: "[redacted] [redacted]" } })
+  expect(handoff.result.proposal?.draft.findings[0]?.rootCause).toBe("[redacted] [redacted]")
+})
+
+test("control-only nonempty prose remains valid after scrubbing", async () => {
+  const tracked = trackDefectRepository(), out = join(root, "scrub-controls")
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => completed([{ ...candidate, trigger: "\x07" }], [{ ...keep, reason: "\x07" }]),
+  })
+  expect(result.outcome.kind).toBe("reviewed")
+  const handoff = await readHandoff(out)
+  if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+  expect(handoff.result.outcome.result.issues[0]?.candidate.trigger).toBe("[redacted]")
+  expect(handoff.result.outcome.result.issues[0]?.verification.reason).toBe("[redacted]")
+})
+
+test("early preparation failures scrub active GitHub tokens and URL userinfo before handoff", async () => {
+  const tracked = trackDefectRepository(), out = join(root, "scrub-early-failure")
+  const previousToken = process.env.GITHUB_TOKEN
+  const token = "active-github-test-token"
+  process.env.GITHUB_TOKEN = token
+  try {
+    const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github: { ...tracked.github, prepareFixedRepository: async () => { throw new GitHubError(`${token} ghp_${"a".repeat(12)}\x07${"b".repeat(12)} https://user:fixture-pass@example.invalid`, "snapshot-fetch") } },
+      execution: await localExecution(), progress: () => {}, model: failingModel, modelIdentity: testModelIdentity, budget: freshBudget(),
+    })
+    expect(result.outcome).toMatchObject({ kind: "failed", failure: { message: "[redacted] [redacted] https://[redacted]@example.invalid" } })
+    const handoff = await readHandoff(out)
+    expect(handoff.result.outcome).toEqual(result.outcome)
+    expect(JSON.stringify(handoff)).not.toContain(token)
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN
+    else process.env.GITHUB_TOKEN = previousToken
+  }
+})
+
+test("handoff assembly failures scrub the already loaded model key", async () => {
+  const tracked = trackDefectRepository()
+  const out = join(root, `scrub-loaded-failure-${configuration.apiKey}-ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`)
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => {
+      await mkdir(join(out, "replay/work-plan.json"))
+      return completed([candidate], [keep])
+    },
+  })
+  expect(result.outcome.kind).toBe("failed")
+  const handoff = await readHandoff(out)
+  expect(handoff.result.outcome).toEqual(result.outcome)
+  expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
+  expect(JSON.stringify(handoff)).not.toContain("ghp_")
 })

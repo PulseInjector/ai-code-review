@@ -175,7 +175,7 @@ export async function adjudicateEvaluation(input: { batchId: string; decisions: 
 export async function compareEvaluations(input: { baseline: string; candidate: string; out: string; location?: StoreLocation }) {
   const [a, b] = await Promise.all([readEvaluation(input.baseline, input.location), readEvaluation(input.candidate, input.location)])
   const result = compareMetrics({ batch: a.batch, metrics: computeMetrics(a.batch, a.observations, a.judgements) }, { batch: b.batch, metrics: computeMetrics(b.batch, b.observations, b.judgements) })
-  await exportViews(input.out, { "comparison.json": result, "summary.md": `# Evaluation comparison\n\nDecision: ${result.decision}.\n\n${result.reasons.join("\n\n")}\n` }, true)
+  await exportViews(input.out, { "comparison.json": result, "summary.md": `# Evaluation comparison\n\nDecision: ${result.decision}.\n\nChanged factors: ${result.changedFactors.length ? result.changedFactors.join(", ") : "none"}.\n\n${result.reasons.join("\n\n")}\n` }, true)
   return { ...result, out: resolve(input.out) }
 }
 
