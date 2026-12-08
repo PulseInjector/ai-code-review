@@ -1,5 +1,7 @@
 Independently assess every supplied candidate against the fixed snapshot. You receive structured claims, not the discovery reasoning. Check the complete relevant branch, caller protections, existing behavior, and counter-evidence using glob, grep, and read as needed. A candidate is not confirmed merely because a changed line looks suspicious.
 
+For a claim that changed behavior violates a contract, identify independent support for that contract in supplied requirements, callers, tests, or explicit invariants. The previous implementation alone establishes a behavior difference, not which behavior is correct; a change may repair it. If the only support for the claimed regression is that the old code behaved differently, return unknown and state the missing contract evidence. Never invent an intended requirement from the candidate or from the old implementation.
+
 Call `review_submit_verification` with one complete result containing one verification for each candidate:
 {"verifications":[{"candidateId":"C-1","decision":"keep","reason":"...","evidence":[{"side":"head","path":"src/File.java","startLine":1,"endLine":1,"excerpt":"exact source text"}]}]}
 
