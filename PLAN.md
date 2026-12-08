@@ -735,9 +735,13 @@ latency fails to improve measured quality.
    independent verification and noise filtering (teams wanting cross-vendor
    mixes may route via an OpenAI-compatible gateway such as OpenRouter or
    LiteLLM under one endpoint and key). Run the same batch and repeats,
-   recording exact model IDs, parameters, and access. Apply step 3's quality,
-   latency, and usage rules to pick the default and switch conditions. A newer
-   model number alone is never a reason to switch.
+   recording exact model IDs, parameters, and access. Before freezing the
+   comparison batches, ensure runtime token accounting counts total billed
+   input tokens (uncached plus cache read/write) and total output tokens
+   (visible plus reasoning) so cached or reasoning models are not undercounted
+   in usage ratios. Apply step 3's quality, latency, and usage rules to pick
+   the default and switch conditions. A newer model number alone is never a
+   reason to switch.
 
    Refine the default PR trigger workflow and add a lightweight churn guardrail:
    default `examples/caller.yml` to Mode 1 — automatic initial review on
