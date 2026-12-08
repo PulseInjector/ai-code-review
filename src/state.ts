@@ -118,7 +118,8 @@ export const stateCoreSchema = stateCoreObjectSchema.superRefine(validateStateCo
 export type StateCore = z.infer<typeof stateCoreSchema>
 
 export const commentStateObjectSchema = z.strictObject({
-  schemaVersion: z.literal(2), identity: identitySchema, ...stateFields,
+  schemaVersion: z.literal(3), identity: identitySchema, ...stateFields,
+  consecutiveUnconvergedAutoRuns: z.int().min(0).max(Number.MAX_SAFE_INTEGER),
   lastReport: reportSummarySchema.nullable(), lastAttempt: lastAttemptSchema,
   duplicateCommentIds: z.array(commentIdSchema).max(20), additionalDuplicateCount: z.int().nonnegative(),
 })

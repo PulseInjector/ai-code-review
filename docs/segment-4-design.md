@@ -341,7 +341,10 @@ export const reviewFingerprintInputSchema = z.strictObject({
 
 *Unconstructable states:* A routing object cannot contain an API key, a credential-bearing URL, a verification/recheck route pointing to a different provider or endpoint in Segment 4, or a recheck model diverging from verification. A fingerprint cannot omit routing or orchestration policy, and cannot vary on API keys or realized change tier.
 
-C5 implements these phase routes, fingerprint v2, and manifest v3 directly.
+C5 implemented phase routes, fingerprint v2, and manifest v3. C7 advances
+`review-result.json` to schema v3 and `run-manifest.json` to schema v4 because
+the persisted trigger union now includes authorized comments and rejects
+`edited`. Only the current schemas are accepted.
 Frozen evaluation batches use schema version 3 with `provenance.routing` and
 the specialist registry digest. Evaluation configs use version 2; reports use
 `metrics-v3`.
@@ -700,6 +703,14 @@ is required for this hardening checkpoint.
 
 ### 4.7 PR triggers, `/ai-review` authorization, and `CommentState` v3 churn guardrail (`src/pr-contracts.ts`, `src/feedback.ts`, `src/state.ts`, `src/churn-guard.ts`)
 
+Action admission and the review child share the original command start. The
+controller stamps `REVIEW_ACTION_STARTED_AT`; the child can only subtract its
+elapsed time from the fixed 600-second budget. Admission consumes the same
+60-second preparation reservation. Neither model deadlines nor request limits
+are extended. Failed comment admission defaults to `ignore`; failed automatic
+admission defaults to `pause`, so a preflight failure cannot invoke the writer.
+
+
 Because the product is unreleased, contracts evolve directly with strict fail-closed validation on mismatched `schemaVersion` values rather than keeping workarounds around `schemaVersion: 2`:
 
 ```ts
@@ -715,7 +726,7 @@ export const triggerSchema = z.discriminatedUnion("kind", [
 // Exact trimmed grammar: "/ai-review" or "/ai-review run".
 // collectFeedback skips matching comments so active trigger comments never emit false feedback rejections.
 export function isReviewTriggerCommand(body: string): boolean {
-  return /^\/ai-review(?:\s+run)?$/u.test(body.trim())
+  return /^\/ai-review(?:[ \t]+run)?$/u.test(body.trim())
 }
 ```
 
@@ -750,27 +761,30 @@ export function decideAutomaticAdmission(input: {
   // TODO 2. Same-run rerun (attempt > 1) -> admit ("same-run-rerun").
   // TODO 3. If previousComment.kind !== "valid" (absent or damaged) -> admit ("no-prior-limit", fail-open so initial/recovery runs proceed).
   // TODO 4. used = previousComment.state.consecutiveUnconvergedAutoRuns, totalAllowed = followUpLimit + 1.
-  // TODO 5. If used >= totalAllowed -> pause ("quota-reached"): zero Git fetch, zero model calls, zero comment writes.
-  // TODO 6. Otherwise -> admit ("allowance").
+  // TODO 5. Only synchronize pauses. Initial opened/reopened/ready events admit.
+  // TODO 6. If used >= totalAllowed -> pause ("quota-reached"): zero Git fetch, zero model calls, zero comment writes.
+  // TODO 7. Otherwise -> admit ("allowance").
   throw new Error("not implemented")
 }
 
 export function nextUnconvergedAutoRuns(input: {
   priorCount: number
   trigger: Trigger
-  resultStatus: "complete" | "partial" | "failed"
+  resultStatus: "complete" | "partial" | "failed" | "skipped"
   openFindingCount: number
+  sameRun: boolean
 }): number {
   // TODO 1. Converged complete report (resultStatus === "complete" && openFindingCount === 0) -> 0.
-  // TODO 2. Non-converged automatic pull-request run -> priorCount + 1 (computed from prior CommentState so retries stay idempotent).
-  // TODO 3. Non-converged active trigger (comment / manual) -> priorCount unchanged (never silently re-enables push churn).
+  // TODO 2. Skipped runs and same-workflow reruns retain priorCount.
+  // TODO 3. Other non-converged automatic pull-request runs increment priorCount.
+  // TODO 4. Non-converged active trigger (comment / manual) -> priorCount unchanged (never silently re-enables push churn).
   throw new Error("not implemented")
 }
 ```
 
 **Why this removes Segment 3/4 friction while keeping zero-write pauses:**
 1. Mode 1 default `examples/caller.yml` (`opened`, `reopened`, `ready_for_review` + `/ai-review` + `workflow_dispatch`) never suffers push churn by default; repositories that opt into `synchronize` get exact consecutive unconverged push counting directly from `CommentState` (`schemaVersion: 3`), eliminating GitHub Actions workflow-history API polling and pagination.
-2. When an opt-in `synchronize` run reaches `consecutiveUnconvergedAutoRuns >= 1 + followUpLimit` upon publishing, the published comment itself includes a concise note stating that automatic follow-ups are paused until convergence or an active `/ai-review` / `workflow_dispatch` trigger. Subsequent paused pushes read that existing comment during `review`, emit `admission = "pause"`, write only an Actions job summary notice, skip `publish`, and perform **zero** comment mutations.
+2. Every nonzero published counter includes its value and explains the caller-configured automatic allowance and the active `/ai-review` / `workflow_dispatch` recovery commands. The comment does not persist a second copy of the caller limit. Subsequent paused pushes read that existing comment during `review`, emit `admission = "pause"`, write only an Actions job summary notice, skip `publish`, and perform **zero** comment mutations.
 3. For `issue_comment` triggers, `src/github.ts` + `src/action-entry.ts` validate `issue.pull_request != null`, `user.type !== "Bot"`, exact `isReviewTriggerCommand(body)`, and `readEffectivePermission` (`write` | `admin`) in the controller before Git fetch or model calls, mapping non-matching or unauthorized events cleanly to `admission = "ignore"` with zero comment writes. `skipReasonSchema` stays untouched (`["draft", "closed", "fork", "no-changes"]`).
 
 ---

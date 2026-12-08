@@ -30,7 +30,7 @@ function finding(number = 1) {
   return createFinding({ id: findingIdSchema.parse(`${core.generation}-${number}`), generation: core.generation, issue: issue(), snapshot })
 }
 function state(core: StateCore = baseCore()): CommentState {
-  return commentStateSchema.parse({ schemaVersion: 2, identity, ...core, lastReport: null,
+  return commentStateSchema.parse({ schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, ...core, lastReport: null,
     lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" },
       failure: { code: "model-auth", stage: "initialization", message: "No usable result" } },
     duplicateCommentIds: [], additionalDuplicateCount: 0 })

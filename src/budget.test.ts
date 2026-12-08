@@ -26,6 +26,20 @@ function manualClock(): ManualClock {
 }
 
 describe("segment 3 shared budget", () => {
+  test("Action admission consumes the original preparation and total budget across the child boundary", () => {
+    const clock = manualClock()
+    const budget = createBudget(clock, 600_000, 20_000)
+    expect(budget.timeoutMs).toBe(600_000)
+    expect(budget.startedAt).toBe("2026-11-20T23:59:40.000Z")
+    expect(budget.remainingMs()).toBe(580_000)
+    expect(budget.stageRemainingMs("prepare-init")).toBe(40_000)
+    expect(budget.stageRemainingMs("discovery")).toBe(280_000)
+    expect(workerPhaseDeadlines(budget).requestLimits).toEqual(workerPhaseDeadlines(createBudget(clock, 600_000)).requestLimits)
+    clock.advance(40_000)
+    expect(() => budget.assertRemaining("prepare-init")).toThrow(BudgetExhaustedError)
+    expect(createBudget(clock, 600_000, 600_000).remainingMs()).toBe(0)
+    for (const elapsed of [-1, 0.5, 600_001, NaN]) expect(() => createBudget(clock, 600_000, elapsed)).toThrow()
+  })
   test("a batch starts with 30 seconds remaining and refuses 29", () => {
     expect(canStartBatch(1_000, 30_000)).toBe(false)
     expect(canStartBatch(1_000, 31_000)).toBe(true)

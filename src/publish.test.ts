@@ -76,6 +76,28 @@ test("review and publication entry times may differ without changing workflow pr
   expect(decidePublish(input).kind).toBe("write")
 })
 
+test("publication counts automatic attempts once, retains manual allowance, and resets only on convergence", () => {
+  const automatic = (id: string, attempt = 1) => ({ ...execution(id, attempt), trigger: { kind: "pull-request", action: "synchronize" } as const })
+  const first = stateFor(runFor(automatic("1234"), reviewed(automatic("1234"), "partial")))
+  expect(first.consecutiveUnconvergedAutoRuns).toBe(1)
+  expect(comment(first).body).toContain("Comment `/ai-review`")
+  const reduce = (ex: ActionsExecution, status: "complete" | "partial", previous: CommentState) => {
+    const input = pureInput(runFor(ex, reviewed(ex, status)))
+    input.previous = observation(previous)
+    const decision = decidePublish(input)
+    if (decision.kind !== "write") throw new Error(`expected publication: ${canonicalJson(decision)}`)
+    return decision.state
+  }
+  const retry = reduce(automatic("1234", 2), "partial", first)
+  expect(retry.consecutiveUnconvergedAutoRuns).toBe(1)
+  const followup = reduce(automatic("1235"), "partial", retry)
+  expect(followup.consecutiveUnconvergedAutoRuns).toBe(2)
+  const manual = reduce(execution("1236"), "partial", followup)
+  expect(manual.consecutiveUnconvergedAutoRuns).toBe(2)
+  const active = reduce({ ...execution("1237"), trigger: { kind: "comment", commentId: commentIdSchema.parse("600") } }, "complete", manual)
+  expect(active.consecutiveUnconvergedAutoRuns).toBe(0)
+})
+
 test("rejected packages and wrong identity take precedence over damaged comment state", () => {
   const input = pureInput()
   input.previous = { kind: "invalid", canonical: comment(stateFor()), reason: "damaged", duplicateIds: [], feedbackDigest: hashJson([]), humanMarkerIds: [] }

@@ -5,6 +5,9 @@ import { relativePathSchema } from "./contracts"
 import { attemptSchema, canonicalPrInputSchema, repositoryNameSchema, runIdSchema } from "./identity"
 import { failureSchema, jobResultSchema } from "./pr-contracts"
 import { readProductIdentity } from "./product-identity"
+import { readReviewAdmission, type GitHubReaderDeps } from "./github"
+import { createBudget, systemClock } from "./budget"
+import { admissionNotice, automaticFollowUpLimitSchema } from "./churn-guard"
 
 export type ActionCommand = { argv: string[]; cwd: string; env: NodeJS.ProcessEnv }
 type CommandResult = { exitCode: number; stdout: string }
@@ -12,6 +15,7 @@ export type ActionDependencies = {
   execute?: (command: ActionCommand) => Promise<CommandResult>
   stdout?: (text: string) => void
   stderr?: (text: string) => void
+  github?: GitHubReaderDeps
 }
 
 const absolutePath = z.string().min(1).refine((value) => isAbsolute(value) && !/[\r\n\0]/u.test(value), "an absolute single-line path is required")
@@ -56,6 +60,7 @@ async function execute({ argv, cwd, env }: ActionCommand): Promise<CommandResult
 }
 
 export async function runAction(env: NodeJS.ProcessEnv = process.env, deps: ActionDependencies = {}): Promise<0 | 1> {
+  const startedAt = Date.now()
   const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text))
   const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text))
   const mode = env.REVIEW_ACTION_MODE
@@ -81,15 +86,40 @@ export async function runAction(env: NodeJS.ProcessEnv = process.env, deps: Acti
       "handoff-artifact": mode === "review" ? `ai-code-review-handoff-${runId}-${attempt}` : "",
       "replay-artifact": mode === "review" ? `ai-code-review-replay-${runId}-${attempt}` : "",
       "comment-id": "",
+      admission: mode === "review" && env.GITHUB_EVENT_NAME === "issue_comment" ? "ignore"
+        : mode === "review" && env.GITHUB_EVENT_NAME === "pull_request" ? "pause" : "admit",
+      "guard-reason": "",
+      "guard-used": "0",
+      "guard-limit": "",
     }
     await appendFile(outputFile, Object.entries(outputs).map(([name, value]) => `${name}=${value}\n`).join(""))
     await readProductIdentity(env)
+    if (mode === "review") {
+      const followUpLimit = parseInput("REVIEW_AUTOMATIC_FOLLOW_UP_LIMIT", automaticFollowUpLimitSchema, env.REVIEW_AUTOMATIC_FOLLOW_UP_LIMIT ?? "2")
+      const decision = await readReviewAdmission({ env, pr, followUpLimit, budget: createBudget(systemClock, 600_000, Date.now() - startedAt), deps: deps.github })
+      outputs.admission = decision.kind
+      outputs["guard-reason"] = decision.kind === "admit" ? decision.basis : decision.reason
+      outputs["guard-used"] = String(decision.used)
+      outputs["guard-limit"] = String(decision.totalAllowed)
+      if (decision.kind !== "admit") {
+        outputs.status = decision.kind
+        for (const field of ["run-directory", "handoff-directory", "handoff-artifact", "replay-artifact"] as const) outputs[field] = ""
+        const notice = admissionNotice(decision)
+        if (env.GITHUB_STEP_SUMMARY) await appendFile(parseInput("GITHUB_STEP_SUMMARY", absolutePath, env.GITHUB_STEP_SUMMARY), notice)
+        stdout(JSON.stringify({ admission: decision.kind, reason: decision.reason, used: decision.used, totalAllowed: decision.totalAllowed }) + "\n")
+        await appendFile(outputFile, Object.entries(outputs).map(([name, value]) => `${name}=${value}\n`).join(""))
+        return 0
+      }
+      await appendFile(outputFile, `admission=admit\nguard-reason=${outputs["guard-reason"]}\nguard-used=${outputs["guard-used"]}\nguard-limit=${outputs["guard-limit"]}\n`)
+    }
     const childEnv: NodeJS.ProcessEnv = {}
     for (const name of Object.keys(env)) {
       if (name === "OPENAI_API_KEY" || name.startsWith("INPUT_MODEL_") || name === "INPUT_MODEL-API-KEY" || name === "INPUT_VERIFICATION_MODEL_ID" || name === "INPUT_VERIFICATION-MODEL-ID" ||
         mode === "publish" && (name.startsWith("REVIEW_MODEL_") || name.startsWith("REVIEW_VERIFICATION_") || name.startsWith("REVIEW_RECHECK_"))) continue
       childEnv[name] = env[name]
     }
+    if (mode === "review") childEnv.REVIEW_ACTION_STARTED_AT = String(startedAt)
+    else delete childEnv.REVIEW_ACTION_STARTED_AT
     const argv = [process.execPath, "--no-env-file", "run", join(directory, "src/cli.ts")]
     if (mode === "review") argv.push("review", "--repository", repository, "--pr", String(pr), "--config", config, "--out", out)
     else {

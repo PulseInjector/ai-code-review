@@ -20,6 +20,9 @@ on:
       verification-model-id:
         type: string
         default: ''
+      automatic-follow-up-limit:
+        type: string
+        default: '2'
     secrets:
       model-api-key:
         required: true
@@ -35,6 +38,8 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
+    outputs:
+      admission: ${{ steps.review.outputs.admission }}
     steps:
       - name: Review current PR
         id: review
@@ -44,6 +49,7 @@ jobs:
           config: ${{ inputs.config }}
           pr: ${{ inputs.pr }}
           verification-model-id: ${{ inputs.verification-model-id }}
+          automatic-follow-up-limit: ${{ inputs.automatic-follow-up-limit }}
           model-api-key: ${{ secrets.model-api-key }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -51,7 +57,7 @@ jobs:
           REVIEW_MODEL_BASE_URL: ${{ inputs.model-base-url }}
           REVIEW_MODEL_ID: ${{ inputs.model-id }}
       - name: Upload publication handoff
-        if: ${{ always() && !cancelled() }}
+        if: ${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}
         id: handoff
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -60,7 +66,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Upload replay evidence
-        if: ${{ always() && !cancelled() }}
+        if: ${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ai-code-review-replay-${{ github.run_id }}-${{ github.run_attempt }}
@@ -69,7 +75,7 @@ jobs:
           retention-days: 7
   publish:
     needs: review
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.review.outputs.admission != 'pause' && needs.review.outputs.admission != 'ignore' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     permissions:

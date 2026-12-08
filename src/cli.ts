@@ -261,7 +261,9 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         return result.errors.length ? 1 : 0
       }
       case "review-pr": {
-        const budget = createBudget(systemClock, 600_000)
+        const startedAt = env.REVIEW_ACTION_STARTED_AT === undefined ? Date.now()
+          : z.string().regex(/^[1-9][0-9]{12}$/u).transform(Number).parse(env.REVIEW_ACTION_STARTED_AT)
+        const budget = createBudget(systemClock, 600_000, Date.now() - startedAt)
         const prDeps = await (deps.prDependencies === undefined
           ? productionPrDependencies(command, budget, env, stderr)
           : deps.prDependencies(command, budget))

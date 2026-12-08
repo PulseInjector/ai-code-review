@@ -38,3 +38,12 @@ Preconditions:
 - **Capacity journey.** Tests cover both exact whole-body limits, 30-day compaction, retained duplicate links and reopening, and report or checkpoint overflow without a second comment. Publication evidence names the failing stage.
 - Publishing is single-writer by context: the workflow must be the current `in_progress` attempt before every report write.
 - An evidence file over 1 MiB throws; no `publish-result.json` or stdout JSON is produced for that case.
+
+## Segment 4 admission and churn
+
+`bun run verify --area github` also drives exact active-comment authorization,
+non-PR/bot/permission rejection, the Mode 1 caller, and allowance admission before
+command execution. It checks CommentState v3 counter transitions, retries, and
+convergence. Paused and ignored events export no handoff and skip publication.
+The deterministic adapter accepts GET requests only on these paths; no Git fetch,
+model command, or comment write is permitted. Hosted evidence remains separate.

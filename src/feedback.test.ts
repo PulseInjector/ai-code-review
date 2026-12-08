@@ -1,10 +1,19 @@
 import { expect, test } from "bun:test"
-import { collectFeedback, parseFeedback, type FeedbackComment } from "./feedback"
+import { collectFeedback, isReviewTriggerCommand, parseFeedback, type FeedbackComment } from "./feedback"
 import { applyFeedback, createFinding, findingIdSchema, generationIdSchema } from "./state"
 import { commentIdSchema } from "./identity"
 import { hashText } from "./canonical-json"
 
 const generation = generationIdSchema.parse(`G${"a".repeat(64)}`)
+
+test("active trigger grammar is single-line and never generates feedback rejection or permission reads", async () => {
+  for (const body of ["/ai-review", "/ai-review run", "  /ai-review\t run  "]) {
+    expect(isReviewTriggerCommand(body)).toBe(true)
+    const result = await collectFeedback({ comments: [{ id: commentIdSchema.parse("500"), updatedAt: "2026-12-08T00:00:00Z", authorId: "7", authorLogin: "maintainer", body }], findings: [], appliedAt: "2026-12-08T00:00:00Z", readPermission: async () => { throw new Error("active trigger reached disposition authorization") } })
+    expect(result).toEqual({ events: [], rejections: [] })
+  }
+  for (const body of ["/ai-review\nrun", "/ai-review run extra", "/ai-reviewing", "prefix /ai-review", "/ai-review\n/ai-review"]) expect(isReviewTriggerCommand(body)).toBe(false)
+})
 const id = findingIdSchema.parse(`${generation}-1`)
 const targetId = findingIdSchema.parse(`${generation}-2`)
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }

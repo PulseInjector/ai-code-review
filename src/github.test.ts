@@ -9,7 +9,7 @@ import { dirname, join } from "node:path"
 import { BudgetExhaustedError, createBudget, type Clock, type ExecutionBudget } from "./budget"
 import { commentStateSchema, parseStateBlock, renderCommentBody, runUrl } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema } from "./context"
-import { digestSchema, gitShaSchema } from "./identity"
+import { commentIdSchema, digestSchema, gitShaSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema, type ActionsExecution, type Failure, type PullRequestIdentity } from "./pr-contracts"
 import {
   canonicalRepositoryUrl, createGitHubReader, createGitHubPublisher, dispatchEventSchema, GitHubError, pullRequestEventSchema,
@@ -1037,6 +1037,22 @@ test("manual dispatch events contribute a canonical decimal PR input", async () 
   )
 })
 
+test("active comment execution binds its ID and the current permission identity without accepting event SHAs", async () => {
+  const eventPath = await writeEvent({ action: "created", issue: { number: 17, pull_request: {} },
+    comment: { id: 600, body: "/ai-review run", user: { login: "maintainer", id: 7, type: "User" } }, head: { sha: "0".repeat(40) } })
+  const env = actionsEnv(eventPath, { GITHUB_EVENT_NAME: "issue_comment" })
+  let permissionId = 7
+  const fetch: FetchLike = async (url) => String(url).endsWith("/collaborators/maintainer/permission")
+    ? jsonResponse({ permission: "write", user: { id: permissionId } })
+    : jsonResponse({ ...workflowResponse, event: "issue_comment" })
+  const resolved = await readExecutionContext(env, budget(), { fetch }, { pr: 17 })
+  expect(resolved.execution.trigger).toEqual({ kind: "comment", commentId: commentIdSchema.parse("600") })
+  expect(JSON.stringify(resolved)).not.toContain("0".repeat(40))
+  permissionId = 8
+  await expectGitHubError(readExecutionContext(env, budget(), { fetch }, { pr: 17 }), "input-invalid")
+  await expectGitHubError(readExecutionContext(env, budget(), { fetch }, { pr: 18 }), "input-invalid")
+})
+
 test("event schemas strip every field beyond the action and PR number", () => {
   const parsed = pullRequestEventSchema.parse({
     action: "synchronize",
@@ -1086,7 +1102,7 @@ test("fixed citation reads fetch once and charge repeated references only once",
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 2, identity, lastReport: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
     lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
       freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },

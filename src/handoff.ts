@@ -66,7 +66,7 @@ export const capturedSnapshotSchema = z.strictObject({
 })
 
 export const reviewResultFileSchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -83,7 +83,7 @@ export const resultReceiptSchema = z.strictObject({
 })
 
 export const runManifestFileSchema = z.strictObject({
-  schemaVersion: z.literal(3),
+  schemaVersion: z.literal(4),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -291,7 +291,7 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
     reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result,
   }) : null
   return reviewResultFileSchema.parse({
-    schemaVersion: 2, identity: input.identity, execution: input.execution, captured: input.captured,
+    schemaVersion: 3, identity: input.identity, execution: input.execution, captured: input.captured,
     outcome, backup: input.backup, proposal, completedAt: input.completedAt,
   })
 }
@@ -579,7 +579,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       const programHash = await hashProductSources()
       assertActive()
       const manifest = runManifestFileSchema.parse({
-        schemaVersion: 3,
+        schemaVersion: 4,
         identity: input.identity,
         execution: input.execution,
         captured: input.captured,
@@ -803,7 +803,7 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
   } catch (error) {
     return classifyAdmissionError(error)
   }
-  const expectedEvent = expected.execution.trigger.kind === "pull-request" ? "pull_request" : "workflow_dispatch"
+  const expectedEvent = expected.execution.trigger.kind === "comment" ? "issue_comment" : expected.execution.trigger.kind === "pull-request" ? "pull_request" : "workflow_dispatch"
   if (observation.repositoryId !== expected.identity.repositoryId || observation.runId !== expected.execution.workflowRunId || observation.event !== expectedEvent) {
     return admissionForFailure("identity-mismatch", "the current Actions run does not match the expected repository and trigger")
   }

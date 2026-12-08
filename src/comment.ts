@@ -69,7 +69,7 @@ export function canRebuildOwnedComment(body: string, identity: PullRequestIdenti
   if (encoded.length > ENCODED_STATE_BYTE_LIMIT || Math.floor(encoded.length * 3 / 4) > STATE_BYTE_LIMIT) return false
   try {
     const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(encoded, "base64url")))
-    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 2 || !("identity" in value)) return false
+    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 3 || !("identity" in value)) return false
     return canonicalJson(value.identity) === canonicalJson(identity)
   } catch { return true }
 }
@@ -113,6 +113,7 @@ function visibleBody(state: CommentState): string {
   if (freshness.kind === "not-reviewed") lines.push("", "This run did not review the current PR.")
   if (published.snapshot !== null) lines.push("", `Covered base: ${published.snapshot.baseSha}. Covered head: ${published.snapshot.headSha}.`)
   lines.push("", `[Run ${published.execution.workflowRunId}, attempt ${published.execution.attempt}](${runUrl(state.identity, published.execution)})`)
+  if (state.consecutiveUnconvergedAutoRuns > 0) lines.push("", `Consecutive unconverged automatic runs: ${state.consecutiveUnconvergedAutoRuns}. Opt-in synchronize reviews pause when the configured automatic-follow-up allowance is reached. Comment \`/ai-review\` or use \`workflow_dispatch\` for active follow-up. A complete review with no open findings resets the allowance.`)
   if (state.duplicateCommentIds.length > 0 || state.additionalDuplicateCount > 0) lines.push("", `Warning: duplicate bot comments ${state.duplicateCommentIds.join(", ")}${state.additionalDuplicateCount > 0 ? ` and ${state.additionalDuplicateCount} more` : ""}.`)
   const report = state.lastReport
   if (report !== null) {

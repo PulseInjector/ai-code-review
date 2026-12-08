@@ -58,7 +58,7 @@ const reviewedResult = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 const rawResultFile = (outcome: Record<string, unknown> = { kind: "reviewed", result: reviewedResult() }) => ({
-  schemaVersion: 2,
+  schemaVersion: 3,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -74,7 +74,7 @@ function reviewedOutcome(outcome: unknown) {
   return parsed.result
 }
 const rawManifest = {
-  schemaVersion: 3,
+  schemaVersion: 4,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -116,7 +116,7 @@ test("the canonical serialization round trips byte for byte", () => {
 
 test("a canonical multibyte result file serializes to pinned exact bytes", () => {
   const file = reviewResultFileSchema.parse({
-    schemaVersion: 2,
+    schemaVersion: 3,
     identity,
     execution: rawActionsExecution,
     captured: null,
@@ -131,7 +131,7 @@ test("a canonical multibyte result file serializes to pinned exact bytes", () =>
   })
   const bytes = serializeHandoffFile(file)
   expect(bytes).toBe(`{
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "identity": {
     "repositoryId": "123456789",
     "repository": "PulseInjector/java-review",
@@ -280,6 +280,8 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
 
 test("the wire schemas reject unknown versions, extra fields, and oversized receipts", () => {
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 1 })).toThrow()
+  expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 2 })).toThrow()
+  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 3 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), extra: true })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 0 })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, result: { ...rawManifest.result, bytes: HANDOFF_RESULT_BYTE_LIMIT + 1 } })).toThrow()

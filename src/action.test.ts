@@ -12,13 +12,15 @@ test("the root composite preserves the fixed inputs, outputs, steps, and secret 
       config: { description: "Configuration path in the frozen base tree", default: "review.config.json" },
       pr: { description: "Pull request number", required: true },
       "verification-model-id": { description: "Verification and recheck model on the primary provider and endpoint", default: "" },
+      "automatic-follow-up-limit": { description: "Unconverged automatic follow-ups allowed after the initial review (0 to 20)", default: "2" },
       "model-api-key": { description: "Model credential used only by the review command step", default: "" },
     },
-    outputs: Object.fromEntries(["status", "run-directory", "handoff-directory", "handoff-artifact", "replay-artifact", "comment-id"].map((name) => [name, { value: `\${{ steps.command.outputs.${name} }}` }])),
+    outputs: Object.fromEntries(["admission", "guard-reason", "guard-used", "guard-limit", "status", "run-directory", "handoff-directory", "handoff-artifact", "replay-artifact", "comment-id"].map((name) => [name, { value: `\${{ steps.command.outputs.${name} }}` }])),
     runs: { using: "composite", steps: [
       { uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6", with: { "bun-version": "1.4.4" } },
       { name: "Install product dependencies", shell: "bash", "working-directory": "${{ github.action_path }}", run: "bun install --frozen-lockfile --ignore-scripts" },
       { name: "Run product command", id: "command", shell: "bash", env: {
+        REVIEW_AUTOMATIC_FOLLOW_UP_LIMIT: "${{ inputs.automatic-follow-up-limit }}",
         REVIEW_ACTION_MODE: "${{ inputs.mode }}", REVIEW_ACTION_CONFIG: "${{ inputs.config }}", REVIEW_ACTION_PR: "${{ inputs.pr }}",
         REVIEW_PRODUCT_DIRECTORY: "${{ github.action_path }}", REVIEW_PRODUCT_COMMIT: "${{ github.action_ref }}",
         REVIEW_VERIFICATION_MODEL_ID: "${{ inputs.mode == 'review' && inputs.verification-model-id || '' }}",
