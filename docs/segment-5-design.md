@@ -1,17 +1,18 @@
 # Segment 5 design: core hardening, onboarding polish, and release
 
-**Status:** Implementation authorized on `feat/segment-5` (from `main` at
-`846815e`, PR #21). C1, C2, and C3 deterministic verification passed. C4
-documentation and release acceptance are in progress.
+**Status:** C1–C4 implementation and acceptance are complete on
+`feat/segment-5`, pending integration review. C1–C3 deterministic verification
+passed. C4 deterministic, local live, and hosted lifecycle acceptance passed.
+See [the Segment 5 release verification record](segment-5-release-results.md).
 **Target release:** `v1.0.0` (two-step A-then-B SHA-pinned Action and reusable
 workflow).
 
 Implemented checkpoints: C1 `2bcf822`, C2 `1b5b8bc`, and C3 `563fbe8`.
 The full offline suite passes 710 tests and the SDK, Java, CLI, snapshot, and
 history journeys. Both serial request-policy models, the concurrent model,
-six TLC mutations, and four real-hook mutations pass. Local live model smoke
-and the defect, guarded, and incomplete-material reviews pass. Hosted release
-acceptance remains in progress.
+six TLC mutations, and four real-hook mutations pass. Local live model smoke,
+the defect, guarded, and incomplete-material reviews, and the complete hosted
+PR lifecycle pass.
 
 This segment completes the first open-source release of `ai-code-review`: closing
 the runtime reliability and PR onboarding defects left open in Segment 4,

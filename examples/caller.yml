@@ -21,7 +21,7 @@ jobs:
           (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&
            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
            startsWith(github.event.comment.body, '/ai-review')) }}
-    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@9397ac5b96da6414a01055948782dd6a7da4a227
+    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@e8a9953235b9851a69c03f4e659f957b7ceeb60f # v1.0.0
     with:
       pr: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}
       config: review.config.json

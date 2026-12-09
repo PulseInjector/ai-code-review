@@ -43,8 +43,18 @@ is now marked `acceptance-observed`; future tuning needs new acceptance cases.
 [The results record](docs/segment-4-c8-results.md) includes the adjudication
 basis, incomplete development observations, and retained report digests.
 
-Segment 5 release coordinates and the hosted acceptance PR are recorded here
-after the final pinned workflow completes its acceptance lifecycle.
+Segment 5 release uses immutable Action A
+[`632f2b1c8f36ba08f7a3a91ff8e44ebfa5916831`](https://github.com/PulseInjector/ai-code-review/commit/632f2b1c8f36ba08f7a3a91ff8e44ebfa5916831)
+and reusable Workflow B
+[`e8a9953235b9851a69c03f4e659f957b7ceeb60f`](https://github.com/PulseInjector/ai-code-review/commit/e8a9953235b9851a69c03f4e659f957b7ceeb60f),
+which pins Action A in both jobs. The [`v1.0.0` tag](https://github.com/PulseInjector/ai-code-review/tree/v1.0.0)
+points to the caller and documentation commit that pins Workflow B.
+
+The maintainer-operated [hosted acceptance PR](https://github.com/PulseInjector/java-review/pull/5)
+verified automatic discovery, visible preflight failure and recovery, fix
+recheck, `accept-risk` disposition, and manual dispatch. See the
+[full release verification record](docs/segment-5-release-results.md) for run
+links and retained evidence.
 
 ## Add review to GitHub Actions
 

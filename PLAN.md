@@ -30,10 +30,11 @@ and marks the independent acceptance suite `acceptance-observed` after 36/36
 reviews passed. [docs/segment-4-design.md](docs/segment-4-design.md) owns the
 checkpoint changelog and result links.
 
-Segment 5 is in progress on `feat/segment-5`. C1 runtime hardening, C2 PR
-onboarding, and C3 local CLI defaults have passed their deterministic checks.
-C4 documentation, full verification, and the pinned `v1.0.0` hosted lifecycle
-are in progress. See [the Segment 5 design](docs/segment-5-design.md).
+Segment 5 implementation and release acceptance are complete on
+`feat/segment-5`, pending integration review. C1–C3 deterministic checks, C4
+documentation, the complete offline suite, local live checks, and the pinned
+`v1.0.0` hosted lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md)
+and [release verification record](docs/segment-5-release-results.md).
 
 ## Goal and scope
 
