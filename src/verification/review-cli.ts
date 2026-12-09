@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import { reviewResultSchema } from "../contracts"
@@ -92,6 +92,21 @@ export async function verifyReviewCli({ area, drive, scratch, evidence }: {
     assert.deepEqual(await readdir(join(out, "material", "head")), [note])
     assert.deepEqual(await gitState("after"), before)
     assert.equal(requests, 0)
+    if (area === "cli") {
+      const minimal = await drive("review-minimal-flags", [process.execPath, join(import.meta.dir, "../cli.ts"), "--base", base], undefined, repo)
+      assert.equal(minimal.exitCode, 0, "minimal local review failed; inspect its command logs")
+      assert.equal(minimal.stdout.trim().split(/\r?\n/u).length, 1)
+      const summary = summarySchema.parse(JSON.parse(minimal.stdout))
+      assert.equal(summary.result.status, "skipped")
+      assert.deepEqual(summary.result.snapshot, { baseSha: base, headSha: base, mergeBaseSha: base })
+      assert.ok(summary.runDirectory.startsWith(join(scratch, "history", "runs")))
+      assert.ok(!summary.runDirectory.startsWith(repo))
+      assert.equal((await lstat(join(scratch, "history", "runs"))).mode & 0o777, 0o700)
+      assert.match(minimal.stderr, /Review skipped: 0 verified issue\(s\)\./u)
+      assert.ok(minimal.stderr.includes(join(summary.runDirectory, "report.md")))
+      assert.ok(!(await readdir(repo)).includes("runtime"))
+      assert.equal(requests, 0)
+    }
   } finally {
     await endpoint.stop(true)
     await writeFile(join(evidence, `${area}-model-requests.json`), `${JSON.stringify({ requests })}\n`)

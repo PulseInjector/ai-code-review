@@ -1,4 +1,5 @@
 import type { ReviewInput } from "./context"
+import type { ReviewResult } from "./contracts"
 import { relativePathSchema } from "./contracts"
 import { createBudget, systemClock, type ExecutionBudget } from "./budget"
 import { createGitHubReader, createGitHubPublisher, readExecutionContext } from "./github"
@@ -17,17 +18,17 @@ import { redactFloor } from "./redact"
 import { hashJson } from "./canonical-json"
 
 export type Command =
-  | { kind: "review-local"; input: ReviewInput }
+  | { kind: "review-local"; input: Omit<ReviewInput, "out"> & { out?: string } }
   | { kind: "review-pr"; repository: string; pr: number; config: string; out: string }
   | { kind: "publish"; repository: string; pr: number; packageDirectory: string; reviewJobResult: JobResult }
   | { kind: "history"; query: HistoryQuery; format: "json" | "text" }
   | { kind: "history-prune"; options: PruneOptions }
   | { kind: "eval"; args: string[] }
 
-export function parseReviewInput(argv: string[]): ReviewInput {
+export function parseReviewInput(argv: readonly string[], cwd = process.cwd()): Omit<ReviewInput, "out"> & { out?: string } {
   const args = argv[0] === "--" ? argv.slice(1) : argv
   if (args.includes("--help") || args.includes("-h")) {
-    throw new Error("usage: bun run src/cli.ts --repo <path> --base <revision> --head <revision> --out <new-directory>")
+    throw new Error("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]")
   }
   const values = new Map<string, string>()
   for (let index = 0; index < args.length; index += 2) {
@@ -38,11 +39,13 @@ export function parseReviewInput(argv: string[]): ReviewInput {
     }
     values.set(key, value)
   }
-  if (values.size !== 4) throw new Error("--repo, --base, --head, and --out are required")
-  return { repo: values.get("--repo")!, base: values.get("--base")!, head: values.get("--head")!, out: values.get("--out")! }
+  const base = values.get("--base")
+  if (base === undefined) throw new Error("--base is required")
+  const out = values.get("--out")
+  return { repo: values.get("--repo") ?? cwd, base, head: values.get("--head") ?? "HEAD", ...(out !== undefined ? { out } : {}) }
 }
 
-const LOCAL_HELP = "usage: bun run src/cli.ts --repo <path> --base <revision> --head <revision> --out <new-directory>"
+const LOCAL_HELP = "usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]"
 const HELP = [LOCAL_HELP,
   "       bun run src/cli.ts review --repository <owner/name> --pr <number> [--config <path>] --out <new-directory>",
   "       bun run src/cli.ts publish --repository <owner/name> --pr <number> --package <directory> --review-job-result <result>",
@@ -95,10 +98,10 @@ function parsePullRequest(value: string): number {
   return parsed.data
 }
 
-export function parseCommand(argv: readonly string[]): Command {
+export function parseCommand(argv: readonly string[], cwd = process.cwd()): Command {
   const args = normalizedArgs(argv)
   if (args.length === 0) throw new Error(HELP)
-  if (args[0]!.startsWith("--")) return { kind: "review-local", input: parseReviewInput(args) }
+  if (args[0]!.startsWith("--")) return { kind: "review-local", input: parseReviewInput(args, cwd) }
   const [subcommand, ...flags] = args
   if (subcommand === "eval") return { kind: "eval", args: flags }
   if (subcommand === "history") {
@@ -149,9 +152,27 @@ export function parseCommand(argv: readonly string[]): Command {
   throw new Error(HELP)
 }
 
+function sanitizeCliDiagnostic(value: string, env: NodeJS.ProcessEnv): string {
+  return redactFloor(value, [env.GITHUB_TOKEN ?? "", env.REVIEW_MODEL_API_KEY ?? ""])
+    .replaceAll("::", ": :").replace(/[\r\n\u0000-\u001f\u007f]/gu, " ").slice(0, 2_000) || "the command failed"
+}
+
 function sanitizeCliError(error: unknown, env: NodeJS.ProcessEnv): string {
-  return redactFloor(error instanceof Error ? error.message : "the command failed", [env.GITHUB_TOKEN ?? "", env.REVIEW_MODEL_API_KEY ?? ""])
-    .replaceAll("::", ": :").slice(0, 2_000) || "the command failed"
+  return sanitizeCliDiagnostic(error instanceof Error ? error.message : "the command failed", env)
+}
+
+export function localReviewSummary(result: ReviewResult, runDirectory: string, env: NodeJS.ProcessEnv = process.env): string {
+  const lines = [
+    `Review ${result.status}: ${result.issues.length} verified issue(s).`,
+    `Report: ${join(runDirectory, "report.md")}`,
+    `Coverage: ${result.coverage.includedPaths.length} included, ${result.coverage.omittedPaths.length} omitted, ${result.coverage.unverifiedCandidateIds.length} unverified.`,
+  ]
+  if (result.status !== "complete") {
+    const reason = result.stageErrors.map(({ code, message }) => `${code}: ${message}`).join("; ") ||
+      result.coverage.notes.join("; ") || `review status is ${result.status}`
+    lines.push(`Reason: ${reason}`)
+  }
+  return lines.map((line) => sanitizeCliDiagnostic(line, env)).join("\n")
 }
 
 export function reviewPrSummaryLine(outcome: ReviewCommandOutcome): string {
@@ -169,6 +190,7 @@ export function reviewPrSummaryLine(outcome: ReviewCommandOutcome): string {
 type PrCommand = Extract<Command, { kind: "review-pr" }>
 export type CommandDependencies = {
   env?: NodeJS.ProcessEnv
+  cwd?: string
   localReview?: typeof import("./review").runReview
   stdout?: (line: string) => void
   stderr?: (line: string) => void
@@ -209,7 +231,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
     return 0
   }
   try {
-    const command = parseCommand(argv)
+    const command = parseCommand(argv, deps.cwd ?? process.cwd())
     switch (command.kind) {
       case "eval": {
         const { executeEvalCommand } = await import("./eval")
@@ -218,15 +240,16 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
       }
       case "review-local": {
         const { runReview } = await import("./review")
-        const { openJournal, resolveStoreLocation } = await import("./local-store")
+        const { createAutoRunPath, openJournal, resolveStoreLocation } = await import("./local-store")
         const { loadModelConfiguration, RUNTIME_TIMEOUT_MS } = await import("./runtime/worker-process")
         const location = await resolveStoreLocation({ env, forbiddenCheckouts: [command.input.repo, import.meta.dir] })
-        const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + RUNTIME_TIMEOUT_MS + 30_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
         const runId = randomUUID()
+        const input: ReviewInput = { ...command.input, out: command.input.out ?? await createAutoRunPath({ location, runId }) }
+        const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + RUNTIME_TIMEOUT_MS + 30_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
         const repository = { path: resolve(command.input.repo) }
         try {
           await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
-          const run = await (deps.localReview ?? runReview)(command.input, { runId, model: () => loadModelConfiguration(env) })
+          const run = await (deps.localReview ?? runReview)(input, { runId, model: () => loadModelConfiguration(env) })
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))
@@ -238,6 +261,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
             history = { kind: "committed", runId, recordDigest: appended.digest }
           } catch { await journal.close().catch(() => {}); history = { kind: "failed", runId, code: "history-persistence-failed" } }
           stdout(JSON.stringify({ runDirectory: run.runDirectory, result: run.artifacts.result, history }))
+          stderr(localReviewSummary(run.artifacts.result, run.runDirectory, env))
           return run.artifacts.result.status === "failed" || history.kind === "failed" ? 1 : 0
         } catch (error) {
           try {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
-import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
+import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { createJavaReviewRepository } from "./fixtures/java-review"
 import { runReview } from "./review"
 import { readHistory, resolveStoreLocation } from "./local-store"
@@ -18,6 +18,13 @@ test("the legacy local invocation retains its parsed shape", () => {
     input: { repo: "/tmp/java review", base: "main", head: "defect", out: "/tmp/review-1" },
   })
   expect(parseReviewInput(localArgs)).toEqual({ repo: "/tmp/java review", base: "main", head: "defect", out: "/tmp/review-1" })
+})
+
+test("local parsing requires only base and defaults repo, head, and output", () => {
+  expect(parseReviewInput(["--base", "main"], "/tmp/working tree")).toEqual({ repo: "/tmp/working tree", base: "main", head: "HEAD" })
+  expect(parseCommand(["--base", "main"], "/tmp/working tree")).toEqual({
+    kind: "review-local", input: { repo: "/tmp/working tree", base: "main", head: "HEAD" },
+  })
 })
 
 test("the PR command parses a default config and an explicit config", () => {
@@ -90,10 +97,10 @@ test("help exits before reading credentials", async () => {
   expect(result.stderr).toBe("")
 })
 
-test("the legacy local help text stays unchanged", async () => {
+test("local help marks repo, head, and output as optional", async () => {
   const result = await invoke("--help")
   expect(result.exitCode).toBe(0)
-  expect(result.stdout).toBe("usage: bun run src/cli.ts --repo <path> --base <revision> --head <revision> --out <new-directory>\n")
+  expect(result.stdout).toBe("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]\n")
 })
 
 test("invalid CLI input writes a sanitized error and no JSON summary", async () => {
@@ -103,25 +110,37 @@ test("invalid CLI input writes a sanitized error and no JSON summary", async () 
   expect(result.stderr).not.toContain("cli-test-sentinel")
 })
 
-test("empty verified review persists discovery-only report, timing, usage and v1 history evidence", async () => {
+test("minimal local review defaults repo, head, and private output, then prints JSON and a human summary", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-empty-verified-"))
+  const previousCwd = process.cwd()
   try {
     const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
     const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "empty-review-test-key" }
     const stdout: string[] = [], stderr: string[] = []
     const sessions = [{ name: "discover", status: "complete" as const, text: '{"candidates":[]}', usage: { kind: "known" as const, inputTokens: 11, outputTokens: 3 }, durationMs: 17 }]
-    const out = join(scratch, "run")
-    const exit = await dispatchCommand(["--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha, "--out", out], {
-      env, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+    process.chdir(repo)
+    const exit = await dispatchCommand(["--base", commits.baseSha], {
+      env, cwd: repo, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
       localReview: (input, options) => runReview(input, { ...options, runWorker: async (worker) => {
+        expect(input).toMatchObject({ repo, base: commits.baseSha, head: "HEAD" })
         expect(worker.prompts.map(({ name }) => name)).toEqual(["discover", "verify"])
         return { status: "complete", sessions, usage: sessions[0]!.usage, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
           checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
       } }),
     })
     expect(exit).toBe(0)
-    expect(stderr).toEqual([])
+    expect(stdout).toHaveLength(1)
     const summary = JSON.parse(stdout[0]!)
+    const out = summary.runDirectory as string
+    expect(out).toStartWith(join(scratch, "store", "runs") + "/")
+    expect(basename(out)).toMatch(/^\d{8}T\d{6}Z-[0-9a-f]{12}$/u)
+    expect(summary.result.snapshot).toMatchObject({ baseSha: commits.baseSha, headSha: commits.guardedSha })
+    expect(stderr).toHaveLength(1)
+    expect(stderr[0]).toContain(`Report: ${join(out, "report.md")}`)
+    expect(stderr[0]).toContain("Review complete: 0 verified issue(s).")
+    expect(stderr[0]).not.toContain(env.REVIEW_MODEL_API_KEY)
+    expect((await lstat(join(scratch, "store"))).mode & 0o777).toBe(0o700)
+    expect((await lstat(join(scratch, "store", "runs"))).mode & 0o777).toBe(0o700)
     expect(summary.history.kind).toBe("committed")
     expect(summary.result).toMatchObject({ status: "complete", issues: [], usage: sessions[0]!.usage,
       coverage: { omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [] })
@@ -140,6 +159,27 @@ test("empty verified review persists discovery-only report, timing, usage and v1
     const finished = history.records.find(({ kind }) => kind === "run-finished")
     expect(finished).toMatchObject({ kind: "run-finished", evidence: { result: summary.result, candidates: [], verifications: [],
       sessions, timing: { phases: [{ name: "discover", durationMs: 17 }] }, terminalFailure: "none" } })
+  } finally { process.chdir(previousCwd); await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("missing local model configuration reports only variable names and setup steps", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-missing-model-"))
+  try {
+    const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
+    const stdout: string[] = [], stderr: string[] = []
+    const exit = await dispatchCommand(["--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha, "--out", join(scratch, "run")], {
+      env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_API_KEY: "{{SECRET_sensitivetest}}" },
+      stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+    })
+    expect(exit).toBe(1)
+    expect(stdout).toHaveLength(1)
+    expect(JSON.parse(stdout[0]!).result).toMatchObject({ status: "failed" })
+    expect(stderr).toHaveLength(1)
+    expect(stderr[0]).toContain("REVIEW_MODEL_BASE_URL")
+    expect(stderr[0]).toContain("REVIEW_MODEL_ID")
+    expect(stderr[0]).toContain(".env.example")
+    expect(stderr[0]).toContain("bun run verify doctor --live")
+    expect(stderr[0]).not.toContain("sensitivetest")
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
 
@@ -187,7 +227,8 @@ for (const terminal of ["timed-out-review", "early-failure"] as const) {
       const frames = (await readFile(join(directory, (await readdir(directory))[0]!), "utf8")).trim().split("\n").map((line) => JSON.parse(line))
       expect(frames.at(-1).event.kind).toBe("shard-sealed")
       if (terminal === "timed-out-review") {
-        expect(stderr).toEqual([])
+        expect(stderr).toHaveLength(1)
+        expect(stderr[0]).toContain("Review failed")
         expect(JSON.parse(stdout[0]!).history.kind).toBe("committed")
         expect(frames[1].event.evidence.terminalFailure).toBe("budget-truncated")
       }

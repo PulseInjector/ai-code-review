@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { openJournal, pruneReviewHistory, readHistory, resolveStoreLocation, type StoreEvent } from "./local-store"
+import { createAutoRunPath, openJournal, pruneReviewHistory, readHistory, resolveStoreLocation, type StoreEvent } from "./local-store"
 
 const scratch: string[] = []
 async function setup() {
@@ -34,6 +34,20 @@ test("root admission rejects Git directories, worktree files, symlinks, forbidde
     await expect(resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: root }, forbiddenCheckouts: kind === "forbidden" ? [parent] : [] })).rejects.toThrow()
     expect(await readdir(parent)).toEqual(kind.startsWith("git-") ? [".git"] : [])
   }
+})
+
+test("auto run paths are unique, private, outside checkouts, and leave the final directory uncreated", async () => {
+  const { location } = await setup()
+  const at = new Date("2026-12-09T03:04:05.678Z")
+  const firstId = randomUUID(), secondId = randomUUID()
+  const first = await createAutoRunPath({ location, runId: firstId, at })
+  const second = await createAutoRunPath({ location, runId: secondId, at })
+  const runs = join(location.root, "runs")
+  expect(first).toMatch(new RegExp(`${join(runs, "20261209T030405Z-")}[0-9a-f]{12}$`))
+  expect(second).not.toBe(first)
+  expect((await lstat(location.root)).mode & 0o777).toBe(0o700)
+  expect((await lstat(runs)).mode & 0o777).toBe(0o700)
+  await expect(lstat(first)).rejects.toThrow()
 })
 
 test("durable private frames survive fresh reads, redact secrets and seal once", async () => {

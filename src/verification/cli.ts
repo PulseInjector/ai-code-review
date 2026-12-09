@@ -29,10 +29,10 @@ const run = (script: string) => [process.execPath, "run", script]
 const test = (...paths: string[]) => [process.execPath, "test", ...paths]
 
 type CommandResult = { exitCode: number; stdout: string; stderr: string }
-export type Drive = (name: string, command: string[], overrides?: NodeJS.ProcessEnv) => Promise<CommandResult>
+export type Drive = (name: string, command: string[], overrides?: NodeJS.ProcessEnv, cwd?: string) => Promise<CommandResult>
 
-async function execute(command: string[], env: NodeJS.ProcessEnv, timeout: number): Promise<CommandResult> {
-  const child = Bun.spawn(command, { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGTERM" })
+async function execute(command: string[], env: NodeJS.ProcessEnv, timeout: number, cwd = root): Promise<CommandResult> {
+  const child = Bun.spawn(command, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGTERM" })
   const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   return { exitCode, stdout, stderr }
 }
@@ -90,9 +90,9 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "", REVIEW_VERIFICATION_MODEL_ID: "" })
 
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
-  const drive: Drive = async (name, argv, overrides) => {
+  const drive: Drive = async (name, argv, overrides, cwd) => {
     const started = Date.now()
-    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 300_000 : 120_000)
+    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 300_000 : 120_000, cwd)
       .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: String(error) }))
     const stdout = `${name}.stdout.txt`
     const stderr = `${name}.stderr.txt`
