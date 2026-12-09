@@ -108,7 +108,8 @@ Mutation replacements require exactly one source match. If a refactor breaks a r
 
 ## Coverage record
 
-- Sync commit: `ce1543ef8af62e05246f10c3481235cccca5714a`.
+- Sync commit: `2bcf822` (Segment 5 C1).
+- Segment 5 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass. The per-attempt model replaces the old sticky logical-call deadline. Installed runtime checks pass with stalled header and stream retries, immutable session registration, and shared read limits.
 - C6 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass.
 - Previous sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
 - Previous recorded baseline: `d63f9a102a5451ba2ed5e785c05dfdcfdafbe916`. The model also changed in `66c01979057067f8238df922379d86540728e587`, without moving that baseline to the checked commit.
