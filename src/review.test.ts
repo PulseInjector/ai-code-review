@@ -127,6 +127,15 @@ test("completed continuation pages do not leave a review partial", async () => {
   expect(run.artifacts.result.status).toBe("complete")
 })
 
+test("a bounded paginated read does not leave a review partial", async () => {
+  const runtime = completed([], [])
+  runtime.readBudget.records.push({ sessionID: "s", callID: "page", tool: "read", path: "head/src/Caller.java", limit: 100,
+    status: "completed", returnedBytes: 100, truncationKind: "pagination", truncated: false, pending: false, nextOffset: 101 })
+  const run = await runReview(input("pagination"), { model: () => configuration, runWorker: async () => runtime })
+  expect(run.artifacts.result.status).toBe("complete")
+  expect(run.artifacts.result.coverage.notes.join(" ")).not.toContain("Uncovered tool request")
+})
+
 test("publication cap and exact duplicates preserve all candidate records", async () => {
   const candidates = Array.from({ length: 7 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `Distinct root cause ${index}` }))
   const verifications = candidates.map(({ id }) => ({ ...keep, candidateId: id }))

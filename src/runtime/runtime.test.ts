@@ -1,6 +1,6 @@
 import { resolveModelRouting } from "../model-routing"
 import { describe, expect, test } from "bun:test"
-import { applyReadBudget, clampReadLimit } from "./context-limits"
+import { applyReadBudget, clampReadLimit, createContextLimitsPlugin } from "./context-limits"
 import { emptyReadBudget, defaultReadLimits, workerInputSchema } from "./contracts"
 import { completedTurn, listMessages, readOnlyPermissions, recoverAcceptedPrompt, resolvePhasePrompt, runRuntime, submitPromptExactlyOnce, type RuntimeHost } from "./opencode-v227"
 import { buildWorkerEnvironment, loadModelConfiguration, serializeWorkerInput, type WorkerOptions } from "./worker-process"
@@ -45,6 +45,61 @@ describe("controlled model runtime", () => {
     const budget = emptyReadBudget()
     expect(applyReadBudget("all code\n", defaultReadLimits, budget)).toBe("all code\n")
     expect(budget.truncated).toBe(false)
+  })
+  test("distinguishes read pagination from line, search, and byte-budget truncation", async () => {
+    type Hook = (event: never) => void
+    type ToolEvent = {
+      sessionID: string
+      id: string
+      tool: "read" | "grep"
+      input: { path: string; limit: number }
+      status: "completed"
+      result: {
+        content: Array<{ type: "text"; text: string }>
+        metadata?: { truncated?: boolean }
+        output?: { type: "text-page"; offset: number; next?: number }
+      }
+    }
+    const callbacks = new Map<string, Hook>()
+    const budget = emptyReadBudget()
+    const plugin = createContextLimitsPlugin({
+      limits: { perToolBytes: 256, totalBytes: 4_096, maxLines: 100 },
+      budget,
+      materialDirectory: process.cwd(),
+      onChange: () => {},
+      onExhausted: () => {},
+    })
+    const registerHook = async (name: string, callback: Hook): Promise<{ dispose: () => Promise<void> }> => {
+      callbacks.set(name, callback)
+      return { dispose: async () => {} }
+    }
+    await plugin.setup({ tool: { hook: registerHook } } as never)
+    const after = callbacks.get("execute.after")
+    if (after === undefined) throw new Error("context limits did not register the after hook")
+    const record = (input: Omit<ToolEvent, "sessionID" | "status">) => {
+      const event: ToolEvent = { sessionID: "session", status: "completed", ...input }
+      after(event as never)
+      return event
+    }
+
+    const page = record({ id: "page", tool: "read", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: "1: first\n2: second\n" }], metadata: { truncated: true }, output: { type: "text-page", offset: 1, next: 3 } } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "pagination", truncated: false, pending: false })
+    expect(page.result.metadata?.truncated).toBe(true)
+    expect(budget.truncated).toBe(false)
+
+    record({ id: "line", tool: "read", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: "1: ... (line truncated to 10 chars)\n" }], output: { type: "text-page", offset: 1 } } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "line-limit", truncated: true, pending: true })
+
+    record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: "matching output\n" }], metadata: { truncated: true } } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: true })
+
+    record({ id: "budget", tool: "read", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: `1: ${"x".repeat(500)}\n` }] } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "read-budget", truncated: true, pending: true })
+    expect(budget.truncated).toBe(true)
   })
   test("keeps credentials and unrelated environment outside the worker input", () => {
     const deadlines = workerPhaseDeadlines(createBudget(systemClock, 300_000))

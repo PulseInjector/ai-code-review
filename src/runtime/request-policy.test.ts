@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { createRequestPolicyPlugin, isRetriableRequestError, modelTransportFetch, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
-import { emptyRequestLedger, REQUEST_LEDGER_CAP, requestLedgerSchema, type RequestLedger, type RequestRecord } from "./contracts"
+import { classifyRequestError, createRequestPolicyPlugin, isRetriableRequestError, modelTransportFetch, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
+import { emptyRequestLedger, requestFailureClassSchema, REQUEST_LEDGER_CAP, requestLedgerSchema, type RequestLedger, type RequestRecord } from "./contracts"
 
 type Hooks = Record<string, (event: never) => void>
 const wallTimes: string[] = []
@@ -65,9 +65,9 @@ describe("request admission", () => {
     expect(() => hooks["http.request"]!(requestEvent("primary", "old") as never)).toThrow("phase deadline")
     expect(ledger.records.map(({ sessionId }) => sessionId)).toEqual(["old", "new"])
   })
-  test("the 60-second request deadline survives retries and the post-backoff admission check", async () => {
+  test("each retry gets a fresh request deadline bounded by its immutable phase deadline", async () => {
     let now = 0
-    const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(600_000), now: () => now })
+    const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(90_000), now: () => now })
     hooks["model.request"]!(requestEvent("primary") as never)
     hooks["http.request"]!(requestEvent("primary") as never)
     now = 44_000
@@ -76,9 +76,8 @@ describe("request admission", () => {
     expect(retry.decision).toEqual({ retry: true, delay: 1_000 })
     now = 46_000
     hooks["model.request"]!(requestEvent("primary") as never)
-    expect(() => hooks["http.request"]!(requestEvent("primary") as never)).toThrow("phase deadline")
-    expect(ledger.records).toHaveLength(1)
-    expect(ledger.records[0]?.deadlineEpochMs).toBe(60_000)
+    hooks["http.request"]!(requestEvent("primary") as never)
+    expect(ledger.records.map(({ deadlineEpochMs }) => deadlineEpochMs)).toEqual([60_000, 90_000])
   })
   test("a request is admitted while the two-second analysis minimum fits and stopped after it", async () => {
     const now = { value: 1_000 }
@@ -89,6 +88,22 @@ describe("request admission", () => {
     expect(ledger.records[0]).toMatchObject({ phase: "discovery", sessionId: "session", kind: "primary", attempt: 1, outcome: "started", status: null, finishedAt: null })
     now.value += 1
     expect(() => hooks["http.request"]!(requestEvent("primary") as never)).toThrow("phase deadline")
+    expect(ledger.records).toHaveLength(1)
+    expect(policy.stopCode("session")).toBe("discovery-timeout")
+  })
+
+  test("a retry rechecks send admission after backoff against the session deadline", async () => {
+    const now = { value: 1_000 }
+    const { hooks, ledger, policy } = await policyHarness({ phase: discoveryPhase(31_000), now: () => now.value })
+    const first = requestEvent("primary")
+    hooks["model.request"]!(first as never)
+    hooks["http.request"]!(first as never)
+    const retry = retryEvent({ type: "provider.transport" })
+    hooks["retry"]!(retry as never)
+    expect(retry.decision).toEqual({ retry: true, delay: 1_000 })
+    now.value = 17_000
+    hooks["model.request"]!(first as never)
+    expect(() => hooks["http.request"]!(first as never)).toThrow("phase deadline")
     expect(ledger.records).toHaveLength(1)
     expect(policy.stopCode("session")).toBe("discovery-timeout")
   })
@@ -135,8 +150,36 @@ describe("response recording", () => {
     const event = retryEvent({ type: "provider.transport" })
     hooks["retry"]!(event as never)
     expect(event.decision).toEqual({ retry: true, delay: 1_000 })
-    expect(ledger.records[0]).toMatchObject({ outcome: "transport-error", finishedAt: expect.any(String) })
+    expect(ledger.records[0]).toMatchObject({ outcome: "transport-error", failureClass: "transport", finishedAt: expect.any(String) })
   })
+
+  test("a non-retriable open request is closed with a structured failure class", async () => {
+    const now = { value: 1_000 }
+    const { hooks, ledger } = await policyHarness({ phase: discoveryPhase(now.value + 60_000), now: () => now.value })
+    hooks["http.request"]!(requestEvent("primary") as never)
+    const event = retryEvent({ type: "provider.auth", status: 401 })
+    hooks["retry"]!(event as never)
+    expect(event.decision).toEqual({ retry: false })
+    expect(ledger.records[0]).toMatchObject({ outcome: "unknown", failureClass: "auth", finishedAt: expect.any(String) })
+  })
+})
+
+test("request errors map to stable classes without inspecting message text", () => {
+  type FailureClass = NonNullable<RequestRecord["failureClass"]>
+  const cases: Array<[Parameters<typeof classifyRequestError>[0], FailureClass]> = [
+    [{ type: "provider.auth", status: 429 }, "auth"],
+    [{ type: "provider.quota", status: 429 }, "quota"],
+    [{ type: "provider.content-filter" }, "content-filter"],
+    [{ type: "provider.invalid-request", status: 500 }, "invalid-request"],
+    [{ type: "provider.rate-limit", status: 503 }, "rate-limit"],
+    [{ type: "provider.timeout", status: 500 }, "timeout"],
+    [{ type: "provider.transport" }, "transport"],
+    [{ type: "provider.internal", status: 503 }, "server-error"],
+    [{ type: "provider.internal", status: 418 }, "other"],
+    [{ type: "provider.internal", status: 401 }, "auth"],
+  ]
+  for (const [error, expected] of cases) expect(classifyRequestError(error)).toBe(expected)
+  expect(requestFailureClassSchema.safeParse("secret-looking auth error").success).toBe(false)
 })
 
 describe("retry decisions", () => {

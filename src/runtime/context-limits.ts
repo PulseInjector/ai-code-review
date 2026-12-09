@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { realpathSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import { z } from "zod"
-import type { ReadBudget, ReadLimits, ReadRecord } from "./contracts"
+import type { ReadBudget, ReadLimits, ReadRecord, TruncationKind } from "./contracts"
 export type { ReadBudget, ReadLimits } from "./contracts"
 
 const tools = new Set(["read", "grep", "glob"])
@@ -10,6 +10,7 @@ const toolNameSchema = z.enum(["read", "grep", "glob"])
 const inputSchema = z.looseObject({ path: z.string().optional(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.unknown().optional() })
 const pageSchema = z.object({ type: z.literal("text-page"), offset: z.int().positive(), next: z.int().positive().optional() })
 const marker = "\n[Review output truncated; remaining content was not returned. Continue reading from the first omitted line or narrow the search.]"
+const lineTruncationMarker = "... (line truncated to "
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8")
 
 export function clampReadLimit(requested: unknown, maxLines: number): number {
@@ -64,7 +65,7 @@ export function createContextLimitsPlugin(options: {
         if (budget.exhausted) {
           budget.records.push({ sessionID: event.sessionID, callID: event.id, tool: toolNameSchema.parse(event.tool),
             path: input.path ?? ".", pattern: input.pattern, offset: input.offset, limit,
-            status: "budget-exhausted", returnedBytes: 0, truncated: true, pending: true })
+            status: "budget-exhausted", returnedBytes: 0, truncated: true, pending: true, truncationKind: "read-budget" })
           onChange()
           onExhausted()
           throw new Error("review read budget exhausted")
@@ -94,9 +95,16 @@ export function createContextLimitsPlugin(options: {
           const source = typeof content === "string" ? content : (content ?? []).map((part) => part.type === "text" ? part.text : "[Non-text tool output omitted]").join("\n")
           const output = applyReadBudget(source, limits, budget)
           const clipped = output !== source
-          const nativeTruncated = event.result.metadata?.truncated === true || source.includes("... (line truncated to ")
+          const nativeTruncated = event.result.metadata?.truncated === true
           record.returnedBytes = byteLength(output)
-          record.truncated = nativeTruncated || clipped
+          const lineTruncated = source.includes(lineTruncationMarker)
+          const truncationKind: TruncationKind | undefined = clipped
+            ? "read-budget"
+            : record.tool === "read"
+              ? lineTruncated ? "line-limit" : nativeTruncated ? "pagination" : undefined
+              : nativeTruncated ? "search-limit" : undefined
+          record.truncationKind = truncationKind
+          record.truncated = record.truncationKind !== undefined && record.truncationKind !== "pagination"
           record.pending = record.truncated
           budget.truncated ||= record.truncated
           if (record.tool === "read") {
@@ -116,7 +124,7 @@ export function createContextLimitsPlugin(options: {
               if (previous.sessionID === record.sessionID && previous.tool === record.tool && previous.path === record.path && previous.pattern === record.pattern) previous.pending = false
             }
           }
-          event.result = { content: [{ type: "text", text: output }], metadata: { ...event.result.metadata, truncated: record.truncated } }
+          event.result = { content: [{ type: "text", text: output }], metadata: { ...event.result.metadata, truncated: record.truncated || record.truncationKind === "pagination" } }
           budget.records.push(record)
           onChange()
           if (budget.exhausted) onExhausted()

@@ -10,7 +10,7 @@ VARIABLES state, registry, now, ledger
 vars == <<state, registry, now, ledger>>
 Init ==
  /\ state = [i \in Sessions |-> [registered |-> FALSE, phase |-> "new", attempts |-> 0,
-      approved |-> FALSE, deadline |-> 0, started |-> 0, backoff |-> 0, safe |-> TRUE]]
+      approved |-> FALSE, attemptDeadline |-> 0, backoff |-> 0, safe |-> TRUE]]
  /\ registry = [i \in Sessions |-> 0]
  /\ now = 0 /\ ledger = <<>>
 Register(i) ==
@@ -20,20 +20,18 @@ Register(i) ==
  /\ UNCHANGED <<now, ledger>>
 ModelRequest(i) ==
  /\ state[i].registered /\ state[i].phase \in {"new", "retry"}
- /\ state' = [state EXCEPT ![i].phase = "prepared",
-      ![i].started = IF @ = 0 /\ state[i].deadline = 0 THEN now ELSE @,
-      ![i].deadline = IF @ = 0 THEN now + RequestSeconds ELSE @]
+ /\ state' = [state EXCEPT ![i].phase = "prepared"]
  /\ UNCHANGED <<registry, now, ledger>>
-Deadline(i) == Min(registry[i], state[i].deadline)
 Send(i) ==
  /\ state[i].phase = "prepared" /\ state[i].attempts < 3
- /\ now + AdmissionSeconds <= Deadline(i)
+ /\ now + AdmissionSeconds <= Min(registry[i], now + RequestSeconds)
  /\ state[i].attempts = 0 \/ state[i].approved
  /\ Len(ledger) < LedgerCap
  /\ ledger' = Append(ledger, [session |-> i, attempt |-> state[i].attempts + 1])
  /\ state' = [state EXCEPT ![i].phase = "flight", ![i].attempts = @ + 1,
-      ![i].approved = FALSE, ![i].safe = @ /\ state[i].registered /\
-        now + AdmissionSeconds <= Min(Stage(i), state[i].started + RequestSeconds) /\ now >= state[i].backoff]
+      ![i].approved = FALSE, ![i].attemptDeadline = Min(registry[i], now + RequestSeconds),
+      ![i].safe = @ /\ state[i].registered /\
+        now + AdmissionSeconds <= Min(Stage(i), now + RequestSeconds) /\ now >= state[i].backoff]
  /\ UNCHANGED <<registry, now>>
 Return(i) ==
  /\ state[i].phase = "flight"
@@ -41,7 +39,7 @@ Return(i) ==
  /\ UNCHANGED <<registry, now, ledger>>
 Approve(i) ==
  /\ state[i].phase = "error" /\ state[i].attempts < 3
- /\ now + state[i].attempts + AdmissionSeconds <= Deadline(i)
+ /\ now + state[i].attempts + AdmissionSeconds <= registry[i]
  /\ state' = [state EXCEPT ![i].phase = "backoff", ![i].approved = TRUE,
       ![i].backoff = now + state[i].attempts]
  /\ UNCHANGED <<registry, now, ledger>>
@@ -62,6 +60,6 @@ PolicyInvariant ==
       /\ state[i].safe
       /\ state[i].registered => registry[i] = Stage(i)
       /\ state[i].attempts <= 3
-      /\ state[i].deadline \in {0, state[i].started + RequestSeconds}
+      /\ state[i].attemptDeadline <= registry[i]
       /\ Cardinality({n \in 1..Len(ledger) : ledger[n].session = i}) = state[i].attempts
 ==================================================================

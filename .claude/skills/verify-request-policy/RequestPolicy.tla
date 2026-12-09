@@ -44,7 +44,9 @@ vars == <<s, wireAttempts, approvals>>
 Max(a, b) == IF a >= b THEN a ELSE b
 Min(a, b) == IF a <= b THEN a ELSE b
 NextAttempt == s.lastAttempt + 1
-Deadline == Min(s.sessionDeadline, s.requestDeadline)
+SessionDeadline == IF s.sessionDeadline = 0 THEN s.activeDeadline ELSE s.sessionDeadline
+AttemptDeadline == s.attemptDeadline
+AttemptDeadlineForSend == Min(SessionDeadline, s.now + RequestSeconds)
 IsRetriable(error) ==
   /\ error.kind \notin NonRetriableKinds
   /\ (error.kind \in RetriableKinds \/ error.status \in RetriableStatuses)
@@ -61,14 +63,13 @@ Init ==
   /\ s = [phase |-> "modelCall", lastAttempt |-> 0, retrying |-> FALSE, now |-> 0,
            pendingError |-> NoError, pendingRetryAfter |-> 0, lastDelay |-> 0,
            outcome |-> "none", activeDeadline |-> InitialRemaining,
-           sessionDeadline |-> InitialRemaining, requestDeadline |-> 0, backoffUntil |-> 0,
+           sessionDeadline |-> 0, attemptDeadline |-> 0, backoffUntil |-> 0,
            admissionSafe |-> TRUE, approvalSafe |-> TRUE, delaySafe |-> TRUE]
 
 ModelRequest ==
   /\ s.phase = "modelCall"
   /\ s' = [s EXCEPT !.phase = "prepared",
-             !.sessionDeadline = IF s.sessionDeadline = 0 THEN s.activeDeadline ELSE s.sessionDeadline,
-             !.requestDeadline = IF s.retrying THEN s.requestDeadline ELSE s.now + RequestSeconds,
+             !.sessionDeadline = SessionDeadline,
              !.lastAttempt = IF s.retrying THEN s.lastAttempt ELSE 0]
   /\ UNCHANGED <<wireAttempts, approvals>>
 
@@ -83,10 +84,11 @@ AdvancePhase ==
 \* their promises use the ORIGINAL bounds, independently of the current guards.
 SendRequest ==
   /\ s.phase = "prepared" /\ NextAttempt <= MaxAttempts
-  /\ s.now + AdmissionSeconds <= Deadline /\ (NextAttempt = 1 \/ s.retrying)
+  /\ s.now + AdmissionSeconds <= AttemptDeadlineForSend /\ (NextAttempt = 1 \/ s.retrying)
   /\ wireAttempts' = wireAttempts + 1 /\ UNCHANGED approvals
   /\ s' = [s EXCEPT !.phase = "inFlight", !.lastAttempt = NextAttempt,
-             !.admissionSafe = @ /\ s.now + AdmissionSeconds <= Min(InitialRemaining, RequestSeconds),
+             !.attemptDeadline = AttemptDeadlineForSend,
+             !.admissionSafe = @ /\ s.now + AdmissionSeconds <= Min(InitialRemaining, s.now + RequestSeconds),
              !.delaySafe = @ /\ (NextAttempt = 1 \/ s.now >= s.backoffUntil),
              !.retrying = FALSE, !.pendingError = NoError,
              !.pendingRetryAfter = 0, !.lastDelay = 0, !.backoffUntil = 0]
@@ -96,10 +98,10 @@ Stop(result) ==
   /\ UNCHANGED <<wireAttempts, approvals>>
 RejectRequestCap == s.phase = "prepared" /\ NextAttempt > MaxAttempts /\ Stop("retry-exhausted")
 RejectAdmission == s.phase = "prepared" /\ NextAttempt <= MaxAttempts /\
-                   s.now + AdmissionSeconds > Deadline /\ Stop("timeout")
+                   s.now + AdmissionSeconds > AttemptDeadlineForSend /\ Stop("timeout")
 RejectUnapprovedRetry == s.phase = "prepared" /\ NextAttempt > 1 /\ ~s.retrying /\
-                        NextAttempt <= MaxAttempts /\ s.now + AdmissionSeconds <= Deadline /\ Stop("failed")
-ReturnSuccess == s.phase = "inFlight" /\ s.now < Deadline /\ Stop("success")
+                        NextAttempt <= MaxAttempts /\ s.now + AdmissionSeconds <= AttemptDeadlineForSend /\ Stop("failed")
+ReturnSuccess == s.phase = "inFlight" /\ s.now < AttemptDeadline /\ Stop("success")
 ReturnError(error, retryAfter) ==
   /\ s.phase = "inFlight" /\ error \in Errors /\ retryAfter \in RetryAfterValues
   /\ s' = [s EXCEPT !.phase = "retryHook", !.pendingError = error, !.pendingRetryAfter = retryAfter]
@@ -110,16 +112,16 @@ RejectRetryCap == s.phase = "retryHook" /\ IsRetriable(s.pendingError) /\
 RejectRetryDelay == s.phase = "retryHook" /\ IsRetriable(s.pendingError) /\
                    NextAttempt <= MaxAttempts /\ ~HasDelay(NextAttempt) /\ Stop("retry-refused")
 RejectRetryDeadline == s.phase = "retryHook" /\ RetryEligible /\
-                      s.now + RetryDelay + AdmissionSeconds > Deadline /\ Stop("timeout")
+                      s.now + RetryDelay + AdmissionSeconds > s.sessionDeadline /\ Stop("timeout")
 
 \* request-policy.ts: retryHook only approves a delay; it does not sleep.
 ApproveRetry ==
   /\ s.phase = "retryHook" /\ RetryEligible
-  /\ s.now + RetryDelay + AdmissionSeconds <= Deadline
+  /\ s.now + RetryDelay + AdmissionSeconds <= s.sessionDeadline
   /\ approvals' = approvals + 1 /\ UNCHANGED wireAttempts
   /\ s' = [s EXCEPT !.phase = "backoff", !.retrying = TRUE,
              !.lastDelay = RetryDelay, !.backoffUntil = s.now + RetryDelay,
-             !.approvalSafe = @ /\ s.now + RetryDelay + AdmissionSeconds <= Min(InitialRemaining, RequestSeconds)]
+             !.approvalSafe = @ /\ s.now + RetryDelay + AdmissionSeconds <= InitialRemaining]
 
 \* SDK delay completion is a separate step. Tick may also run AFTER this step
 \* and before either retry hook, requiring another admission check.
@@ -128,11 +130,11 @@ FinishBackoff ==
   /\ s' = [s EXCEPT !.phase = "modelCall"]
   /\ UNCHANGED <<wireAttempts, approvals>>
 Tick ==
-  /\ s.phase # "done" /\ s.requestDeadline # 0 /\ s.now < LaterRemaining
+  /\ s.phase # "done" /\ s.attemptDeadline # 0 /\ s.now < LaterRemaining
   /\ s' = [s EXCEPT !.now = @ + 1]
   /\ UNCHANGED <<wireAttempts, approvals>>
 \* Abstract transport expiry; fetch/header/stream behavior needs scripted tests.
-Expire == s.phase = "inFlight" /\ s.now >= Deadline /\ Stop("timeout")
+Expire == s.phase = "inFlight" /\ s.now >= AttemptDeadline /\ Stop("timeout")
 Done == s.phase = "done" /\ UNCHANGED vars
 Next == Tick \/ AdvancePhase \/ ModelRequest \/ SendRequest \/ RejectRequestCap \/
         RejectAdmission \/ RejectUnapprovedRetry \/ ReturnSuccess \/
@@ -150,7 +152,7 @@ TypeOK ==
   /\ s.lastDelay \in 0..3 /\ s.backoffUntil \in 0..(LaterRemaining + 3)
   /\ s.activeDeadline \in {InitialRemaining, LaterRemaining}
   /\ s.sessionDeadline \in {0, InitialRemaining, LaterRemaining}
-  /\ s.requestDeadline \in 0..(LaterRemaining + RequestSeconds)
+  /\ s.attemptDeadline \in 0..LaterRemaining
   /\ s.admissionSafe \in BOOLEAN /\ s.approvalSafe \in BOOLEAN /\ s.delaySafe \in BOOLEAN
 AttemptLimit == wireAttempts <= ExpectedAttemptLimit
 OnlyApprovedRetries == wireAttempts <= approvals + 1
@@ -162,7 +164,9 @@ RetryApprovalHasEvidence ==
 RetryDelayHonored ==
   /\ s.delaySafe
   /\ s.retrying => s.lastDelay >= DelayFor(s.lastAttempt + 1, s.pendingRetryAfter)
-DeadlineIdentity == s.requestDeadline \in {0, RequestSeconds} /\ s.sessionDeadline \in {0, InitialRemaining}
+DeadlineIdentity ==
+  /\ s.sessionDeadline \in {0, InitialRemaining}
+  /\ s.attemptDeadline <= s.sessionDeadline
 PolicyInvariant == AttemptLimit /\ OnlyApprovedRetries /\ AdmissionWindow /\
                    RetryApprovalHasEvidence /\ RetryDelayHonored /\ DeadlineIdentity
 ===============================================================
