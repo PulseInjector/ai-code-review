@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -45,8 +46,15 @@ function runtimeResult(discoveryText: string, verificationText: string): Runtime
     usage: { kind: "known", inputTokens: 20, outputTokens: 20 },
     readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] },
     cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
+}
+
+function emptyDiscoveryResult(): RuntimeResult {
+  const result = runtimeResult('{"candidates":[]}', '{"verifications":[]}')
+  result.sessions.splice(1)
+  result.usage = { kind: "known", inputTokens: 10, outputTokens: 10 }
+  return result
 }
 
 function mockWorker(result: RuntimeResult, inspect?: (prompts: Array<{ name: string; text: string }>) => void): DiscoveryWorker {
@@ -58,7 +66,7 @@ function mockWorker(result: RuntimeResult, inspect?: (prompts: Array<{ name: str
 
 const options = (context: ContextManifest, materialDirectory: string, root: string, runWorker: DiscoveryWorker) => ({
   context, materialDirectory, runDirectory: root, apiKey: "test-key",
-  model: { providerID: "openai", baseURL: "https://models.example.test/v1", modelID: "reviewer" }, runWorker,
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "openai", REVIEW_MODEL_BASE_URL: "https://models.example.test/v1", REVIEW_MODEL_ID: "reviewer" } }), runWorker,
 })
 
 test("runs two phases and never publishes a candidate rejected by caller protection", async () => {
@@ -78,6 +86,67 @@ test("runs two phases and never publishes a candidate rejected by caller protect
     expect(output.verifications[0]?.decision).toBe("reject")
     expect(output.issues).toEqual([])
     expect(output.runtime.sessions).toHaveLength(2)
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("completed empty discovery succeeds with genuine discovery telemetry alone", async () => {
+  const state = await fixture()
+  try {
+    const runtime = emptyDiscoveryResult()
+    const output = await runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(runtime)))
+    expect(output.candidates).toEqual([])
+    expect(output.verifications).toEqual([])
+    expect(output.issues).toEqual([])
+    expect(output.unknownCandidateIds).toEqual([])
+    expect(output.runtime.sessions.map(({ name }) => name)).toEqual(["discover"])
+    expect(output.runtime.usage).toEqual(runtime.sessions[0]!.usage)
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("missing, misnamed, duplicate, failed, timed-out and malformed discovery cannot become verified empty work", async () => {
+  const state = await fixture()
+  try {
+    const empty = emptyDiscoveryResult()
+    const complete = empty.sessions[0]!
+    const variants: RuntimeResult["sessions"][] = [
+      [], [{ ...complete, name: "title" }], [complete, complete],
+      [{ name: "discover", status: "failed", code: "model-format", error: "invalid discovery", usage: complete.usage }],
+      [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "discovery expired", usage: complete.usage }],
+      [{ name: "discover", status: "complete", text: "not json", usage: complete.usage }],
+      [{ name: "discover", status: "complete", text: '{"candidates":{}}', usage: complete.usage }],
+    ]
+    for (const sessions of variants) {
+      await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker({ ...empty, sessions }))))
+        .rejects.toMatchObject({ checkpoint: { kind: "none" } })
+    }
+    const nonempty = runtimeResult(JSON.stringify({ candidates: [candidate] }), '{"verifications":[]}')
+    nonempty.sessions.splice(1)
+    await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(nonempty))))
+      .rejects.toMatchObject({ checkpoint: { kind: "discovered" }, candidates: [candidate] })
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("empty discovery rejects every unexpected verification batch", async () => {
+  const state = await fixture()
+  try {
+    for (const name of ["verify", "verify-0", "verify-1", "verify-invalid"]) {
+      const runtime = runtimeResult('{"candidates":[]}', '{"verifications":[]}')
+      runtime.sessions[1]!.name = name
+      await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(runtime))))
+        .rejects.toMatchObject({ message: "unexpected verification batch for empty discovery", checkpoint: { kind: "discovered" } })
+    }
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("empty discovery retains its verified checkpoint when host cleanup fails", async () => {
+  const state = await fixture()
+  try {
+    for (const cleanup of [{ hostClosed: false, forced: false }, { hostClosed: true, forced: true }]) {
+      const runtime = { ...emptyDiscoveryResult(), cleanup }
+      await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(runtime))))
+        .rejects.toMatchObject({ failure: { code: "cleanup-failed", stage: "cleanup" }, candidates: [], verifications: [],
+          checkpoint: { kind: "verified", discovery: { candidates: [] }, verification: { verifications: [] } } })
+    }
   } finally { await rm(state.root, { recursive: true, force: true }) }
 })
 
@@ -130,5 +199,27 @@ test("the parent aborts a worker adapter that never settles", async () => {
       ...options(state.context, state.materialDirectory, state.root, hung), timeoutMs: 100,
     })).rejects.toMatchObject({ failure: { code: "discovery-timeout" }, checkpoint: { kind: "none" } })
     expect(workerSignal?.aborted).toBe(true)
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("the parent independently merges specialist peers and retains incomplete-role evidence", async () => {
+  const state = await fixture()
+  try {
+    const { buildDiscoveryPrompts } = await import("./discovery")
+    const prompts = await buildDiscoveryPrompts(state.context, state.materialDirectory, undefined, [], { kind: "forced-specialists" })
+    const result = emptyDiscoveryResult()
+    result.sessions = [
+      { name: "discover-logic", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-contract", status: "failed", code: "model-format", error: "invalid role output", usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "B-1", decision: "reject", reason: "guarded", evidence: [candidate.changeLocation] }] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+    ]
+    const output = await runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })
+    expect(output.candidates.map(({ id }) => id)).toEqual(["B-1"])
+    expect(output.merge?.incompleteRoles).toMatchObject([{ role: "contract", cause: "invalid-output" }])
+    const verify = result.sessions.find(({ name }) => name === "verify")!
+    if (verify.status !== "complete") throw new Error("test requires completed verification")
+    verify.text = JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "foreign worker merge", evidence: [candidate.changeLocation] }] })
+    await expect(runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })).rejects.toThrow("IDs do not match")
   } finally { await rm(state.root, { recursive: true, force: true }) }
 })

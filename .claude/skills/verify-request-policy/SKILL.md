@@ -25,7 +25,7 @@ Use this check after changing the request policy, its deadline inputs, or SDK ho
 
 The runner downloads the official TLA+ Tools `1.7.4` jar when needed, checks its published SHA-1 checksum, and caches it outside the repository. TLC uses one worker. The runner checks that the model's 15-second admission and 60-second request constants match production defaults before running either normal configuration.
 
-Require both normal configurations to pass. Require five model mutations to violate `PolicyInvariant` with their expected evidence. Require the original request-policy tests to pass and four disposable product mutations to fail their named real-hook tests. A nonzero exit from an expected mutation is evidence that the check detects that defect. The runner exits nonzero if any result differs from its expectation.
+Require both serial configurations and the concurrent-session configuration to pass. Require six model mutations to violate `PolicyInvariant` with their expected evidence. Require the original request-policy tests to pass and four disposable product mutations to fail their named real-hook tests. A nonzero exit from an expected mutation is evidence that the check detects that defect. The runner exits nonzero if any result differs from its expectation.
 
 The printed evidence directory retains `summary.json`, all `.out` files, the exact model inputs, and the disposable source copies. The runner never edits the product checkout. Read a counterexample as a sequence of hooks, error returns, clock ticks, and backoff completion. Replay an unexpected counterexample against the real code before calling it a product bug. Fix an impossible model step instead of weakening the property.
 
@@ -37,7 +37,7 @@ The printed evidence directory retains `summary.json`, all `.out` files, the exa
 - Every send leaves at least 15 seconds before the original request and session deadlines.
 - A retry approval follows a retryable error and leaves room for its delay and admission window.
 - A retry waits at least its configured delay and the representative `Retry-After` value.
-- A retry preserves its logical-call deadline. An old session preserves its captured stage deadline when the shared phase callback advances.
+- A retry preserves its logical-call deadline. An old session preserves its registered stage deadline when another session starts.
 
 Extra requests waste provider cost. Renewed or borrowed deadlines allow work beyond the budget promised to that call or session.
 
@@ -45,7 +45,7 @@ The previous production admission minimum was 2 seconds. Checkpoint 3 intentiona
 
 ## Model and code mapping
 
-The model describes one serialized primary call, starting at its first `model.request` hook. Synchronous hook decisions are indivisible model steps. Error delivery, backoff completion, and clock changes are separate steps.
+The serial model describes one primary call after explicit registration, starting at its first `model.request` hook. Synchronous hook decisions are indivisible model steps. Error delivery, backoff completion, and clock changes are separate steps.
 
 | Model action or value | Code owner and meaning |
 | --- | --- |
@@ -54,7 +54,7 @@ The model describes one serialized primary call, starting at its first `model.re
 | `ReturnError` | The environment delivers a representative error to the retry hook. Provider parsing is outside the model. |
 | `RejectNonRetriable`, `RejectRetryCap`, `RejectRetryDelay`, `RejectRetryDeadline`, and `ApproveRetry` | `retryHook` makes these decisions in code order. Approval records a delay without advancing time. |
 | `Tick` and `FinishBackoff` | Time passes independently before, during, and after SDK backoff. `requestHook` checks admission again after the retry's `modelHook`. |
-| `AdvancePhase` | [`runRuntime`'s `runPhase`](../../../src/runtime/opencode-v227.ts) changes the shared phase callback while a late hook can still run for an old session. This action abstracts the callback change, not a second session's execution. |
+| `AdvancePhase` | [`runRuntime`'s `runPhase`](../../../src/runtime/opencode-v227.ts) registers a later session while an old session can still receive a late hook. The old registration keeps its original deadline. |
 | `Deadline` | `Math.min(slot.deadline, state.deadlineEpochMs)`. `runPhase` supplies the minimum batch, stage, and analysis deadline as the session deadline. |
 | `Expire` and `ReturnSuccess` | Abstract transport expiry and response completion. [`modelTransportFetch`](../../../src/runtime/request-policy.ts) supplies the absolute deadline to fetch. Actual header, body, and abort behavior require runtime tests. |
 | `AdmissionSeconds` and `RequestSeconds` | [`requestLimits`](../../../src/budget-policy.ts) owns the defaults. The runner checks their millisecond equivalents and `MODEL_ADMISSION_MS`. |
@@ -67,13 +67,27 @@ The ghost booleans retain whether any send or approval violated the original bou
 
 ## Bounds and assumptions
 
-Time uses integer seconds. The request-bound configuration starts with a 90-second session deadline, a 60-second logical deadline, and a later phase ending at second 120. The phase-bound configuration starts with a 30-second session deadline and advances the shared callback to second 90. Both check every reachable state within their finite clock ranges. Neither configuration truncates the search with a state constraint.
+Time uses integer seconds. The request-bound configuration starts with a 90-second session deadline, a 60-second logical deadline, and a later phase ending at second 120. The phase-bound configuration starts with a 30-second session deadline and registers a later session with a deadline at second 90. Both check every reachable state within their finite clock ranges. Neither configuration truncates the search with a state constraint.
 
 The earlier model used a six-unit abstract budget, or ten units for its cap mutation. These bounds now use explicit seconds and two independent deadlines. No bound was reduced. The three-attempt contract, 11 representative errors, and `Retry-After` values `{0, 3}` are retained. The deliberately broken cap configuration permits four attempts and a third backoff delay while retaining the required cap of three.
 
 Assume the installed SDK's serialized primary hook order: `model.request`, `http.request`, an error, `retry`, backoff, then the next `model.request`. The installed scripted-provider tests check that integration. The model assumes the SDK's retry ordinal is the next attempt number. It does not check arbitrary malformed hook events.
 
-The formal check excludes full concurrent sessions, multiple logical calls, compaction, title and standalone generation calls, redirects, proxy behavior, ledger capacity, scaled test budgets, and SDK internals. It does not prove scheduler reservations, eventual completion, or that transport cancellation arrives at an exact instant. The runtime tests cover concrete transport behavior, request kinds, per-session counters, fresh calls, and the deadline plan. Passing those finite tests is not a formal proof of the excluded behavior. Concurrent specialist discovery requires a model extension before this skill can claim to cover it.
+`ConcurrentSessions.tla` checks two interleaved registered sessions with independent
+logical calls, retries, deadlines, and responses, sharing a four-entry abstract
+ledger. It uses representative boundary clock values from 0 to 90 seconds.
+`PolicyInvariant` also checks immutable registration and exact per-session wire
+accounting. A shared-registration mutation must fail. The two original serial
+models retain their full integer-second bounds, eleven errors, and retry delays.
+The smaller ledger is an explicit concurrency abstraction. The real-hook test
+checks the production 256-entry cap; the installed runtime checks three concurrent
+specialists and the shared 512 KiB read budget.
+
+The formal checks exclude arbitrary session counts, multiple logical calls per
+session, compaction, title and standalone generation, redirects, proxy behavior,
+read bytes, transport cancellation timing, scheduler reservations, and SDK
+internals. Installed runtime tests cover these concrete boundaries where stated.
+A passing bounded model does not prove the excluded behavior.
 
 The current scripted tests check stream disconnects and parent timeouts. They do not directly measure the full 60-second logical deadline across delayed headers and a slow or stalled response body. `Expire` assumes transport expiry, so the formal pass does not fill that test gap.
 
@@ -85,19 +99,22 @@ The runner requires these intentional defects to fail:
 | --- | --- |
 | Permit a fourth attempt and its delay | TLC reaches `wireAttempts = 4` after `approvals = 3`. The copied product fails the fourth-wire-attempt test. |
 | Renew the request deadline on a retry | TLC changes the deadline from second 60 to second 61. The copied product fails the 60-second request-deadline test. |
-| Read the current phase again for an old session | TLC changes the captured deadline from second 30 to second 90. The copied product fails the late-session deadline test. |
+| Read the current phase again for an old session | TLC changes the captured deadline from second 30 to second 90. The copied product stops copying the registration and fails the late-session deadline test. |
 | Finish backoff immediately | TLC records `delaySafe = FALSE`. Installed SDK backoff behavior is checked separately by the runtime suite. |
+| Share one registration across concurrent sessions | The concurrent model violates immutable per-session registration. |
 | Skip admission on retries | TLC sends attempt two with `admissionSafe = FALSE`. The copied product fails the post-backoff request-deadline test. |
 
 Mutation replacements require exactly one source match. If a refactor breaks a replacement, update its mapping from the current code before rerunning. Never treat a failed mutation setup as a passing sensitivity check.
 
 ## Coverage record
 
-- Sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
+- Sync commit: `ce1543ef8af62e05246f10c3481235cccca5714a`.
+- C6 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass.
+- Previous sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
 - Previous recorded baseline: `d63f9a102a5451ba2ed5e785c05dfdcfdafbe916`. The model also changed in `66c01979057067f8238df922379d86540728e587`, without moving that baseline to the checked commit.
 - Covered-code commits read since that baseline: `66c01979057067f8238df922379d86540728e587`, `cc95829408e283a6c01f52986b9309fdbddc5a30`, `0e51192afba78e8af1bb7ff9d438baf8e56c2a6e`, and `80278fa9b083decb1033ce8df86c1d4e0fa6483c`.
 - The source at `3a620b9289527918f218621f75c343f36ef8fc9e` was checked first. Concurrent documentation-only commit `5bdd14de7ec38b9103a9d34eb3c1691203a03088` was then inspected and changes no covered source, model, or runner.
-- Model files: `RequestPolicy.tla`, `RequestPolicy.cfg`, `RequestPolicy-phase.cfg`, and `RequestPolicy-broken.cfg`.
+- Model files: `RequestPolicy.tla`, `RequestPolicy.cfg`, `RequestPolicy-phase.cfg`, `RequestPolicy-broken.cfg`, `ConcurrentSessions.tla`, and `ConcurrentSessions.cfg`.
 - Runner: [`scripts/check-request-policy-model.ts`](../../../scripts/check-request-policy-model.ts).
 - Maintenance outcome: **updated**. The old model passed on a stale description. The updated normal configurations and real hooks pass. All deliberate defects produce their expected failures. No product bug was found within this scope.
 

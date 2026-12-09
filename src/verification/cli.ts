@@ -4,9 +4,9 @@ import { join } from "node:path"
 import pkg from "../../package.json"
 
 const root = join(import.meta.dir, "../..")
-const areas = ["cli", "snapshot", "runtime", "github", "java"] as const
+const areas = ["cli", "snapshot", "runtime", "github", "java", "history", "eval", "orchestration"] as const
 type Area = (typeof areas)[number]
-type Mode = { kind: "local"; area?: Area } | { kind: "live" } | { kind: "doctor"; live: boolean } | { kind: "help" }
+type Mode = { kind: "local"; areas?: Area[] } | { kind: "live" } | { kind: "doctor"; live: boolean } | { kind: "help" }
 const usage = `Usage: bun run verify [--area ${areas.join("|")} | --live]\n       bun run verify doctor [--live]`
 
 function parseArgs(args: string[]): Mode {
@@ -15,8 +15,13 @@ function parseArgs(args: string[]): Mode {
   if (args.length === 1 && ["--help", "-h"].includes(args[0])) return { kind: "help" }
   if (args.length === 1 && args[0] === "--live") return { kind: "live" }
   if (args[0] === "doctor" && (args.length === 1 || (args.length === 2 && args[1] === "--live"))) return { kind: "doctor", live: args.length === 2 }
-  const area = areas.find((name) => name === args[1])
-  if (args.length === 2 && args[0] === "--area" && area) return { kind: "local", area }
+  const selected: Area[] = []
+  for (let index = 0; index < args.length; index += 2) {
+    const area = areas.find((name) => name === args[index + 1])
+    if (args[index] !== "--area" || !area || selected.includes(area)) throw new Error(usage)
+    selected.push(area)
+  }
+  if (selected.length) return { kind: "local", areas: selected }
   throw new Error(usage)
 }
 
@@ -79,15 +84,15 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const scratch = join(evidence, "scratch")
   await mkdir(scratch)
   console.log(`Evidence: ${evidence}`)
-  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: live ? evidence : scratch }
+  const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: live ? evidence : scratch, REVIEW_HISTORY_DIRECTORY: join(scratch, "history") }
   for (const key of Object.keys(env)) if (key.startsWith("GIT_")) delete env[key]
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" })
-  if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "" })
+  if (!live) Object.assign(env, { REVIEW_MODEL_PROVIDER_ID: "", REVIEW_MODEL_BASE_URL: "", REVIEW_MODEL_ID: "", REVIEW_MODEL_API_KEY: "", REVIEW_VERIFICATION_MODEL_ID: "" })
 
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
   const drive: Drive = async (name, argv, overrides) => {
     const started = Date.now()
-    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 180_000 : 120_000)
+    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 300_000 : 120_000)
       .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: String(error) }))
     const stdout = `${name}.stdout.txt`
     const stderr = `${name}.stderr.txt`
@@ -108,16 +113,22 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const java = command("java", run("smoke:java"))
   const local: Record<Area, Check[]> = {
     cli: [cli("cli")],
-    snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts"))],
+    snapshot: [cli("snapshot"), command("snapshot-tests", test("src/context.test.ts", "src/report.test.ts", "src/fixtures/java-eval.test.ts"))],
+    runtime: [sdk, command("runtime-tests", test("src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts", "src/runtime/specialists.test.ts"))],
     github: [{ name: "github journeys", run: async () => {
       const { verifyGithubCli } = await import("./github-cli")
       await verifyGithubCli(drive)
     } }],
-    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts"))],
+    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts", "src/fixtures/java-eval.test.ts"))],
+    history: [command("history-tests", test("src/redact.test.ts", "src/local-store.test.ts")), { name: "history journey", run: async () => {
+      const { verifyHistoryCli } = await import("./history-cli")
+      await verifyHistoryCli({ drive, scratch, evidence })
+    } }],
+    orchestration: [command("orchestration-tests", test("src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"))],
+    eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
-    : mode.area ? local[mode.area] : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot")]
+    : mode.areas ? mode.areas.flatMap((area) => local[area]) : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), ...local.history]
   const results: { name: string; status: "pass" | "fail" | "skipped"; reason?: string }[] = []
   let removedScratch = false
   try {
@@ -142,7 +153,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       await rm(scratch, { recursive: true, force: true })
       removedScratch = true
     } finally {
-      await writeFile(join(evidence, "summary.json"), `${JSON.stringify({ mode: live ? "live" : (mode.area ?? "local"), results, commands, removedScratch }, null, 2)}\n`)
+      await writeFile(join(evidence, "summary.json"), `${JSON.stringify({ mode: live ? "live" : (mode.areas?.join(",") ?? "local"), results, commands, removedScratch }, null, 2)}\n`)
     }
   }
   return results.every(({ status }) => status === "pass")

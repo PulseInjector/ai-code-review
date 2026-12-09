@@ -175,32 +175,38 @@ export type ReviewResult = z.infer<typeof reviewResultSchema>
 
 export type PublishedIssue = { candidate: Candidate; verification: KeptVerification }
 
+export type DisplaySelection = { displayed: Candidate[]; duplicateIds: string[]; cappedIds: string[] }
+export function selectDisplayCandidates(candidates: readonly Candidate[]): DisplaySelection {
+  const seen = new Set<string>(), unique: Candidate[] = [], duplicateIds: string[] = []
+  for (const candidate of candidates) {
+    const key = JSON.stringify([candidate.changeLocation.path, candidate.changeLocation.startLine, candidate.changeLocation.endLine, candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()])
+    if (seen.has(key)) duplicateIds.push(candidate.id)
+    else { seen.add(key); unique.push(candidate) }
+  }
+  return { displayed: unique.slice(0, MAX_PUBLISHED_ISSUES), duplicateIds, cappedIds: unique.slice(MAX_PUBLISHED_ISSUES).map(({ id }) => id) }
+}
+
 // The assembler and the PR checkpoint reducer must publish accepted keeps identically: discovery
 // order, deduplicated by change location and normalized root cause, capped for publication, with
 // keeps past the cap reported as unpublished instead of silently dropped.
 export function deriveKeepPublication(candidates: readonly Candidate[], verifications: readonly Verification[]): {
   published: PublishedIssue[]
   unpublishedCandidateIds: string[]
+  duplicateCandidateIds: string[]
 } {
   const byId = new Map(verifications.map((verification) => [verification.candidateId, verification]))
-  const seen = new Set<string>()
-  const deduped: PublishedIssue[] = []
+  const kept: PublishedIssue[] = []
   for (const candidate of candidates) {
     const verification = byId.get(candidate.id)
     if (verification?.decision !== "keep") continue
-    const key = JSON.stringify([
-      candidate.changeLocation.path,
-      candidate.changeLocation.startLine,
-      candidate.changeLocation.endLine,
-      candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase(),
-    ])
-    if (seen.has(key)) continue
-    seen.add(key)
-    deduped.push({ candidate, verification })
+    kept.push({ candidate, verification })
   }
+  const selection = selectDisplayCandidates(kept.map(({ candidate }) => candidate))
+  const displayed = new Set(selection.displayed.map(({ id }) => id))
   return {
-    published: deduped.slice(0, MAX_PUBLISHED_ISSUES),
-    unpublishedCandidateIds: deduped.slice(MAX_PUBLISHED_ISSUES).map(({ candidate }) => candidate.id),
+    published: kept.filter(({ candidate }) => displayed.has(candidate.id)),
+    unpublishedCandidateIds: selection.cappedIds,
+    duplicateCandidateIds: selection.duplicateIds,
   }
 }
 

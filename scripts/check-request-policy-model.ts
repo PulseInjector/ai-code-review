@@ -45,7 +45,7 @@ function runCommand(command: string, args: string[], cwd: string) {
 function runTlc(configName: string, metadataDirectory: string, directory = modelDirectory) {
   return runCommand("java", [
     "-XX:+UseParallelGC", "-cp", jarPath, "tlc2.TLC", "-workers", "1", "-metadir", metadataDirectory,
-    "-config", configName, "RequestPolicy",
+    "-config", configName, configName.replace(/\.cfg$/u, ""),
   ], directory)
 }
 
@@ -71,12 +71,12 @@ try {
     }
   }
 
-  const checkModel = async (name: string, configuration: string, source: string, markers: string[] = []) => {
+  const checkModel = async (name: string, configuration: string, source: string, markers: string[] = [], moduleName = "RequestPolicy") => {
     const directory = join(evidenceDirectory, name)
     await mkdir(directory)
-    await writeFile(join(directory, "RequestPolicy.tla"), source)
-    await writeFile(join(directory, "RequestPolicy.cfg"), configuration)
-    const result = runTlc("RequestPolicy.cfg", join(directory, "states"), directory)
+    await writeFile(join(directory, `${moduleName}.tla`), source)
+    await writeFile(join(directory, `${moduleName}.cfg`), configuration)
+    const result = runTlc(`${moduleName}.cfg`, join(directory, "states"), directory)
     await writeFile(join(evidenceDirectory, `${name}.out`), result.output)
     const expected = markers.length === 0 ? "pass" : "counterexample"
     summary.push({ name, exitCode: result.exitCode, expected })
@@ -90,6 +90,11 @@ try {
 
   await checkModel("passing", config, model)
   await checkModel("phase-bound", phaseConfig, model)
+  const concurrentModel = await readFile(join(modelDirectory, "ConcurrentSessions.tla"), "utf8")
+  const concurrentConfig = await readFile(join(modelDirectory, "ConcurrentSessions.cfg"), "utf8")
+  await checkModel("concurrent-sessions", concurrentConfig, concurrentModel, [], "ConcurrentSessions")
+  await checkModel("concurrent-shared-registration", concurrentConfig, replaceOnce(concurrentModel,
+    "registry EXCEPT ![i] = Stage(i)", "registry EXCEPT ![1] = Stage(i)"), ["registry"], "ConcurrentSessions")
   await checkModel("broken", brokenConfig, model, ["wireAttempts = 4", "approvals = 3"])
   await checkModel("renewed-deadline", config, replaceOnce(model,
     "IF s.retrying THEN s.requestDeadline ELSE s.now + RequestSeconds", "s.now + RequestSeconds"), ["requestDeadline |-> 61"])
@@ -121,7 +126,7 @@ try {
       "if (!slot.retrying) {", "slot.deadline = now() + limits.requestMs\n    if (!slot.retrying) {"),
       failure: "(fail) request admission > the 60-second request deadline" },
     { name: "product-borrowed-phase", source: replaceOnce(source,
-      "if (state === undefined) { state = { ...phase() };", "if (true) { state = { ...phase() };"),
+      "phases.set(sessionId, { ...phase })", "phases.set(sessionId, phase)"),
       failure: "(fail) request admission > a late request cannot borrow" },
     { name: "product-skipped-readmission", source: replaceOnce(source,
       "if (now() + limits.sendAdmissionMs > deadline)", "if (attempt === 1 && now() + limits.sendAdmissionMs > deadline)"),

@@ -4,7 +4,7 @@ import {
   relativePathSchema, reviewResultObjectSchema, snapshotSchema, terminalResultPublishesNoIssues,
   textSchema, verificationOutputSchema, type DiscoveryOutput, type PublishedIssue,
 } from "./contracts"
-import { attemptSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
+import { attemptSchema, commentIdSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
 import { reviewScopeSchema } from "./scope"
 import { followUpSchema, emptyFollowUp } from "./rechecks"
 
@@ -15,7 +15,8 @@ export const identitySchema = z.strictObject({
 })
 
 export const triggerSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("pull-request"), action: z.enum(["opened", "synchronize", "reopened", "ready_for_review", "edited"]) }),
+  z.strictObject({ kind: z.literal("pull-request"), action: z.enum(["opened", "synchronize", "reopened", "ready_for_review"]) }),
+  z.strictObject({ kind: z.literal("comment"), commentId: commentIdSchema }),
   z.strictObject({ kind: z.literal("manual") }),
   z.strictObject({ kind: z.literal("local") }),
 ])

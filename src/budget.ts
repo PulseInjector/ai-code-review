@@ -34,8 +34,9 @@ export const DISCOVERY_STAGE_MS = 240_000
 export const ANALYSIS_STOP_RESERVE_MS = 30_000
 export const WORKER_KILL_RESERVE_MS = 10_000
 
-export function createBudget(clock: Clock, timeoutMs: number): ExecutionBudget {
-  const start = clock.monotonicMs()
+export function createBudget(clock: Clock, timeoutMs: number, elapsedMs = 0): ExecutionBudget {
+  if (!Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || elapsedMs > timeoutMs) throw new Error("elapsed budget time must be an integer within the total budget")
+  const start = clock.monotonicMs() - elapsedMs
   const deadlineEpochMs = start + timeoutMs
   // Subprocess timeouts and epoch deadline arithmetic accept whole milliseconds only, and a real
   // monotonic clock produces fractions, so the boundary value is a bounded integer.
@@ -63,7 +64,7 @@ export function createBudget(clock: Clock, timeoutMs: number): ExecutionBudget {
   const stageRemainingMs = (stage: Stage) => Math.max(0, Math.floor(stageDeadline(stage) - clock.monotonicMs()))
   return {
     timeoutMs,
-    startedAt: clock.wallTime(),
+    startedAt: elapsedMs === 0 ? clock.wallTime() : new Date(Date.parse(clock.wallTime()) - elapsedMs).toISOString(),
     deadlineEpochMs,
     remainingMs,
     stageDeadline,

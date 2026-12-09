@@ -16,7 +16,8 @@ import {
   type Failure, type PullRequestIdentity, type Trigger,
 } from "./pr-contracts"
 import { BudgetExhaustedError, systemClock, withinDeadline, withinStage, type Clock, type ExecutionBudget, type Stage } from "./budget"
-import { permissionSchema, type EffectivePermission, type FeedbackComment } from "./feedback"
+import { isReviewTriggerCommand, permissionSchema, type EffectivePermission, type FeedbackComment } from "./feedback"
+import { decideAutomaticAdmission, type AdmissionDecision } from "./churn-guard"
 
 const API_ORIGIN = "https://api.github.com"
 const WEB_ORIGIN = "https://github.com"
@@ -116,7 +117,7 @@ const workflowRunResponseSchema = z.looseObject({
   created_at: instantSchema,
   run_started_at: instantSchema,
   status: z.enum(["queued", "in_progress", "completed"]),
-  event: z.enum(["pull_request", "workflow_dispatch"]),
+  event: z.enum(["pull_request", "workflow_dispatch", "issue_comment"]),
   repository: z.looseObject({ id: jsonRepositoryIdSchema }),
 })
 const commentAuthorSchema = z.looseObject({ login: z.string(), id: jsonIdSchema.transform(String), type: z.string() })
@@ -151,7 +152,7 @@ export type WorkflowObservation = {
   createdAt: string
   attemptStartedAt: string
   status: "queued" | "in_progress" | "completed"
-  event: "pull_request" | "workflow_dispatch"
+  event: "pull_request" | "workflow_dispatch" | "issue_comment"
 }
 export type FixedRepository = {
   directory: string
@@ -840,17 +841,79 @@ const actionsEnvSchema = z.strictObject({
   GITHUB_REPOSITORY_ID: repositoryIdSchema,
   GITHUB_RUN_ID: runIdSchema,
   GITHUB_RUN_ATTEMPT: decimalAttemptSchema,
-  GITHUB_EVENT_NAME: z.enum(["pull_request", "workflow_dispatch"]),
+  GITHUB_EVENT_NAME: z.enum(["pull_request", "workflow_dispatch", "issue_comment"]),
   GITHUB_EVENT_PATH: z.string().min(1),
   GITHUB_SERVER_URL: z.literal("https://github.com"),
 })
 // A PR event contributes its action and requested PR number only. Stripping schemas discard
 // every other event field, so no event commit SHA can survive parsing into the snapshot.
 export const pullRequestEventSchema = z.object({
-  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review", "edited"]),
+  action: z.enum(["opened", "synchronize", "reopened", "ready_for_review"]),
   pull_request: z.object({ number: prNumberSchema }),
 })
 export const dispatchEventSchema = z.object({ inputs: z.object({ pr: canonicalPrInputSchema }) })
+export const issueCommentEventSchema = z.object({
+  action: z.string(),
+  issue: z.object({ number: prNumberSchema, pull_request: z.object({}).nullish() }),
+  comment: z.object({ id: jsonCommentIdSchema, body: z.string(), user: commentAuthorSchema }),
+})
+
+async function readActionsEvent(path: string): Promise<unknown> {
+  let eventStat
+  try { eventStat = await stat(path) }
+  catch { throw new GitHubError("the Actions event payload is unreadable", "input-invalid") }
+  if (eventStat.size > EVENT_JSON_BYTE_LIMIT) throw new GitHubError("the Actions event payload exceeds 1 MiB", "input-invalid")
+  const bytes = await readFile(path)
+  if (bytes.byteLength > EVENT_JSON_BYTE_LIMIT) throw new GitHubError("the Actions event payload exceeds 1 MiB", "input-invalid")
+  try { return JSON.parse(lenientDecoder.decode(bytes)) }
+  catch { throw new GitHubError("the Actions event payload is not valid JSON", "input-invalid") }
+}
+
+async function authorizeCommentEvent(input: {
+  value: unknown; identity: PullRequestIdentity; reader: Pick<GitHubReader, "readEffectivePermission">; budget: ExecutionBudget
+}): Promise<Extract<AdmissionDecision, { kind: "ignore" }> | { kind: "authorized"; commentId: z.infer<typeof commentIdSchema> }> {
+  const event = parseInput(issueCommentEventSchema, input.value, "issue_comment event payload")
+  const ignore = (reason: Extract<AdmissionDecision, { kind: "ignore" }>["reason"]): Extract<AdmissionDecision, { kind: "ignore" }> =>
+    ({ kind: "ignore", reason, used: 0, totalAllowed: 0 })
+  if (!event.issue.pull_request) return ignore("not-pr-comment")
+  if (event.comment.user.type === "Bot") return ignore("bot-author")
+  if (event.action !== "created" || !isReviewTriggerCommand(event.comment.body)) return ignore("command-mismatch")
+  if (event.issue.number !== input.identity.pr) throw new GitHubError("the event pull request does not equal the requested pull request", "input-invalid")
+  if (!input.reader.readEffectivePermission) throw new GitHubError("effective trigger permissions are unavailable", "github-unavailable")
+  let permission: EffectivePermission
+  try { permission = await input.reader.readEffectivePermission({ identity: input.identity, login: event.comment.user.login, budget: input.budget }) }
+  catch (error) {
+    if (error instanceof GitHubError && (error.code === "github-not-found" || error.code === "github-forbidden")) return ignore("unauthorized-actor")
+    throw error
+  }
+  if (permission.userId !== event.comment.user.id || permission.permission !== "write" && permission.permission !== "admin") return ignore("unauthorized-actor")
+  return { kind: "authorized", commentId: event.comment.id }
+}
+
+export async function readReviewAdmission(input: {
+  env: NodeJS.ProcessEnv; pr: number; followUpLimit: number; budget: ExecutionBudget; deps?: GitHubReaderDeps
+}): Promise<AdmissionDecision> {
+  const { env, budget } = input
+  const allowance = { used: 0, totalAllowed: input.followUpLimit + 1 }
+  if (env.GITHUB_EVENT_NAME !== "issue_comment" && env.GITHUB_EVENT_NAME !== "pull_request") return { kind: "admit", basis: "active-trigger", ...allowance }
+  const value = await readActionsEvent(parseInput(z.string().min(1), env.GITHUB_EVENT_PATH, "Actions event path"))
+  const identity = parseInput(identitySchema, { repository: env.GITHUB_REPOSITORY, repositoryId: env.GITHUB_REPOSITORY_ID, pr: input.pr }, "admission identity")
+  if (env.GITHUB_EVENT_NAME === "issue_comment") {
+    // Reject non-command events before constructing an authenticated adapter.
+    const reader = { readEffectivePermission: async (request: Parameters<NonNullable<GitHubReader["readEffectivePermission"]>>[0]) =>
+      createGitHubReader(env, input.deps).readEffectivePermission!(request) }
+    const result = await authorizeCommentEvent({ value, identity, reader, budget })
+    return result.kind === "ignore" ? { ...result, ...allowance } : { kind: "admit", basis: "active-trigger", ...allowance }
+  }
+  const event = parseInput(pullRequestEventSchema, value, "pull_request event payload")
+  if (event.pull_request.number !== input.pr) throw new GitHubError("the event pull request does not equal the requested pull request", "input-invalid")
+  if (event.action !== "synchronize") return { kind: "admit", basis: "active-trigger", ...allowance }
+  const attempt = parseInput(decimalAttemptSchema, env.GITHUB_RUN_ATTEMPT, "Actions attempt")
+  const previousComment: CommentObservation = attempt > 1
+    ? { kind: "absent", duplicateIds: [], humanMarkerIds: [], feedbackDigest: hashJson([]) }
+    : await createGitHubReader(env, input.deps).readProductComment({ identity, budget })
+  return decideAutomaticAdmission({ trigger: { kind: "pull-request", action: event.action }, attempt, followUpLimit: input.followUpLimit, previousComment })
+}
 
 // The environment is the only Actions identity source. A local invocation never constructs a
 // GitHub adapter or requires a token; an Actions invocation constructs the reader internally and
@@ -895,27 +958,21 @@ export async function readExecutionContext(
     GITHUB_EVENT_PATH: env.GITHUB_EVENT_PATH,
     GITHUB_SERVER_URL: env.GITHUB_SERVER_URL,
   }, "Actions environment")
-  let eventStat
-  try {
-    eventStat = await stat(seed.GITHUB_EVENT_PATH)
-  } catch {
-    throw new GitHubError("the Actions event payload is unreadable", "input-invalid")
-  }
-  if (eventStat.size > EVENT_JSON_BYTE_LIMIT) throw new GitHubError("the Actions event payload exceeds 1 MiB", "input-invalid")
-  const eventBytes = new Uint8Array(await readFile(seed.GITHUB_EVENT_PATH))
-  if (eventBytes.byteLength > EVENT_JSON_BYTE_LIMIT) throw new GitHubError("the Actions event payload exceeds 1 MiB", "input-invalid")
-  let eventValue: unknown
-  try {
-    eventValue = JSON.parse(lenientDecoder.decode(eventBytes))
-  } catch {
-    throw new GitHubError("the Actions event payload is not valid JSON", "input-invalid")
-  }
+  const eventValue = await readActionsEvent(seed.GITHUB_EVENT_PATH)
   let trigger: Trigger
   let eventPr: number
   if (seed.GITHUB_EVENT_NAME === "pull_request") {
     const event = parseInput(pullRequestEventSchema, eventValue, "pull_request event payload")
     trigger = { kind: "pull-request", action: event.action }
     eventPr = event.pull_request.number
+  } else if (seed.GITHUB_EVENT_NAME === "issue_comment") {
+    const event = parseInput(issueCommentEventSchema, eventValue, "issue_comment event payload")
+    const authorized = await authorizeCommentEvent({ value: eventValue,
+      identity: { repository: seed.GITHUB_REPOSITORY, repositoryId: seed.GITHUB_REPOSITORY_ID, pr: prNumberSchema.parse(expected?.pr ?? event.issue.number) },
+      reader: createGitHubReader(env, deps), budget })
+    if (authorized.kind === "ignore") throw new GitHubError("the issue_comment event is not an authorized review trigger", "input-invalid")
+    trigger = { kind: "comment", commentId: authorized.commentId }
+    eventPr = event.issue.number
   } else {
     const event = parseInput(dispatchEventSchema, eventValue, "workflow_dispatch event payload")
     trigger = { kind: "manual" }

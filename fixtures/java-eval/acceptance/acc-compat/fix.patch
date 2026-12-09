@@ -1,0 +1,20 @@
+diff --git a/src/example/WebhookEventFormatter.java b/src/example/WebhookEventFormatter.java
+--- a/src/example/WebhookEventFormatter.java
++++ b/src/example/WebhookEventFormatter.java
+@@ -1,8 +1,8 @@
+-package example;
+-
+-import java.util.Map;
+-public final class WebhookEventFormatter {
+-  public Map<String, String> format(PaymentStatus status) {
+-    return Map.of("status", status.name());
+-  }
+-}
++package example;
++
++import java.util.Map;
++public final class WebhookEventFormatter {
++  public Map<String, String> format(PaymentStatus status) {
++    return Map.of("status", status.wireName());
++  }
++}

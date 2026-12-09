@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -8,7 +9,7 @@ import {
 } from "./budget"
 import { runReview } from "./review"
 import type { DiscoveryWorker } from "./discovery"
-import { emptyReadBudget, type PhaseDeadlines, type RuntimeResult } from "./runtime/contracts"
+import { emptyReadBudget, sumUsage, type PhaseDeadlines, type RuntimeResult } from "./runtime/contracts"
 import type { ProgressEvent } from "./progress"
 import type { Failure } from "./pr-contracts"
 import { canStartBatch } from "./budget-policy"
@@ -25,6 +26,20 @@ function manualClock(): ManualClock {
 }
 
 describe("segment 3 shared budget", () => {
+  test("Action admission consumes the original preparation and total budget across the child boundary", () => {
+    const clock = manualClock()
+    const budget = createBudget(clock, 600_000, 20_000)
+    expect(budget.timeoutMs).toBe(600_000)
+    expect(budget.startedAt).toBe("2026-11-20T23:59:40.000Z")
+    expect(budget.remainingMs()).toBe(580_000)
+    expect(budget.stageRemainingMs("prepare-init")).toBe(40_000)
+    expect(budget.stageRemainingMs("discovery")).toBe(280_000)
+    expect(workerPhaseDeadlines(budget).requestLimits).toEqual(workerPhaseDeadlines(createBudget(clock, 600_000)).requestLimits)
+    clock.advance(40_000)
+    expect(() => budget.assertRemaining("prepare-init")).toThrow(BudgetExhaustedError)
+    expect(createBudget(clock, 600_000, 600_000).remainingMs()).toBe(0)
+    for (const elapsed of [-1, 0.5, 600_001, NaN]) expect(() => createBudget(clock, 600_000, elapsed)).toThrow()
+  })
   test("a batch starts with 30 seconds remaining and refuses 29", () => {
     expect(canStartBatch(1_000, 30_000)).toBe(false)
     expect(canStartBatch(1_000, 31_000)).toBe(true)
@@ -105,7 +120,7 @@ describe("the boundary matrix drives orchestration", () => {
         readBudget: emptyReadBudget(),
         cleanup: { hostClosed: true, forced: false },
         checkpointSequence: 1,
-        submission: { kind: "not-submitted" },
+        submissions: [],
         requests: { records: [], capped: false },
         phaseDeadlines: null,
       }
@@ -113,17 +128,17 @@ describe("the boundary matrix drives orchestration", () => {
     return {
       status: "complete",
       sessions,
-      usage: { kind: "known", inputTokens: 10, outputTokens: 4 },
+      usage: sumUsage(sessions),
       readBudget: emptyReadBudget(),
       cleanup: { hostClosed: true, forced: false },
       checkpointSequence: 1,
-      submission: { kind: "not-submitted" },
+      submissions: [],
       requests: { records: [], capped: false },
       phaseDeadlines: null,
     }
   }
 
-  const configuration = { apiKey: "boundary-key", model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" } }
+  const configuration = { apiKey: "boundary-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }) }
 
   test("a run past the preparation cap stops during preparation without a model session", async () => {
     const clock = manualClock()
@@ -140,7 +155,7 @@ describe("the boundary matrix drives orchestration", () => {
     try {
       await runReview(
         { repo, base: baseSha, head: headSha, out: join(root, "boundary-preparation-cap") },
-        { budget, configuration, runWorker },
+        { timing: { kind: "shared", budget }, model: () => configuration, runWorker },
       )
     } catch (error) {
       rejected = error
@@ -163,7 +178,7 @@ describe("the boundary matrix drives orchestration", () => {
     }
     const run = await runReview(
       { repo, base: baseSha, head: headSha, out: join(root, "boundary-analysis-stop") },
-      { budget, configuration, runWorker, progress: (event) => events.push(event) },
+      { timing: { kind: "shared", budget }, model: () => configuration, runWorker, progress: (event) => events.push(event) },
     )
     // The worker received the same absolute phase plan the parent's timers use: the analysis stop
     // keeps the ten-second cleanup reserve and the kill epoch keeps the two-second write reserve
@@ -182,7 +197,7 @@ describe("the boundary matrix drives orchestration", () => {
     expect(events.at(-1)?.remainingMs).toBe(30_000)
   })
 
-  test("a completed run inside the window reports the clock's remaining time and full evidence", async () => {
+  test("empty discovery completes without verification inside the window with the same final boundary", async () => {
     const clock = manualClock()
     const budget = createBudget(clock, 600_000)
     const events: ProgressEvent[] = []
@@ -190,15 +205,16 @@ describe("the boundary matrix drives orchestration", () => {
       clock.advance(40_000)
       return runtimeWith([
         phase("discover", "complete", emptyDiscoveryText),
-        phase("verify", "complete", JSON.stringify({ verifications: [] })),
       ], { status: "complete" })
     }
     const run = await runReview(
       { repo, base: baseSha, head: headSha, out: join(root, "boundary-complete") },
-      { budget, configuration, runWorker, progress: (event) => events.push(event) },
+      { timing: { kind: "shared", budget }, model: () => configuration, runWorker, progress: (event) => events.push(event) },
     )
     expect(run.artifacts.result.status).toBe("complete")
     expect(run.artifacts.result.issues).toEqual([])
+    expect(run.artifacts.result.usage).toEqual({ kind: "known", inputTokens: 5, outputTokens: 2 })
+    expect(run.discovery?.runtime.sessions.map(({ name }) => name)).toEqual(["discover"])
     expect(events.at(-1)?.event).toBe("end")
     expect(events.at(-1)?.remainingMs).toBe(560_000)
     expect(await readFile(join(run.runDirectory, "result.json"), "utf8")).toContain('"complete"')

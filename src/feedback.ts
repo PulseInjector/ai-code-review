@@ -17,6 +17,10 @@ export const feedbackProcessingSchema = z.strictObject({
 export type FeedbackProcessing = z.infer<typeof feedbackProcessingSchema>
 export const emptyFeedback = (): FeedbackProcessing => ({ events: [], rejections: [] })
 
+export function isReviewTriggerCommand(body: string): boolean {
+  return /^\/ai-review(?:[ \t]+run)?$/u.test(body.trim())
+}
+
 export function parseFeedback(body: string) {
   if ((body.match(/\/ai-review\b/gu) ?? []).length !== 1) return null
   const match = /^\/ai-review (G[0-9a-f]{64}-[1-9][0-9]*) (false-positive|expected|accept-risk|defer|reopen|duplicate-of) ([^\r\n]+)$/u.exec(body.trim())
@@ -48,7 +52,7 @@ export async function collectFeedback(input: {
   const comments = [...input.comments].sort((left, right) => compareInstants(left.updatedAt, right.updatedAt) ||
     (BigInt(left.id) < BigInt(right.id) ? -1 : BigInt(left.id) > BigInt(right.id) ? 1 : 0) || hashText(left.body).localeCompare(hashText(right.body)))
   for (const comment of comments) {
-    if (!comment.body.includes("/ai-review")) continue
+    if (!comment.body.includes("/ai-review") || isReviewTriggerCommand(comment.body)) continue
     const version = JSON.stringify([comment.id, comment.updatedAt, hashText(comment.body)])
     if (seen.has(version)) continue
     seen.add(version)

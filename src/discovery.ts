@@ -1,3 +1,5 @@
+import { planDiscovery, mergeDiscovery, SPECIALISTS, specialistSessionName, type DiscoveryPolicy, type DiscoveryMerge, type SpecialistObservation } from "./orchestration"
+import { hashPromptTemplates, hashSpecialistRegistry } from "./product-identity"
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -24,8 +26,10 @@ export type DiscoveryVerificationResult = {
   issues: VerifiedIssue[]
   unknownCandidateIds: string[]
   unreportedCandidateIds: string[]
+  duplicateCandidateIds: string[]
   versions: { discoverPrompt: string; verifyPrompt: string }
   runtime: RuntimeResult
+  merge?: DiscoveryMerge
 }
 
 export type DiscoveryWorker = (options: WorkerOptions, signal: AbortSignal) => Promise<RuntimeResult>
@@ -62,7 +66,7 @@ function discoveryContext(context: ContextManifest) {
   }
 }
 
-export async function buildDiscoveryPrompts(context: ContextManifest, materialDirectory: string, signal?: AbortSignal, findings: readonly Finding[] = []) {
+export async function buildDiscoveryPrompts(context: ContextManifest, materialDirectory: string, signal?: AbortSignal, findings: readonly Finding[] = [], policy: DiscoveryPolicy = { kind: "monolithic" }) {
   const [discoverTemplate, verifyTemplate, recheckTemplate] = await Promise.all([
     readFile(discoverPromptPath, { encoding: "utf8", signal }), readFile(verifyPromptPath, { encoding: "utf8", signal }),
     readFile(new URL("../prompts/recheck.md", import.meta.url), { encoding: "utf8", signal }),
@@ -80,13 +84,40 @@ export async function buildDiscoveryPrompts(context: ContextManifest, materialDi
     retainedFindingIds: findings.map(({ id }) => id),
     matchInputComplete: context.status === "complete",
   }
+  const configured = context.fingerprintInput?.orchestration
+  if (configured && (configured.kind !== policy.kind || configured.kind !== "monolithic" && configured.registryDigest !== await hashSpecialistRegistry(signal))) {
+    throw new Error("discovery policy differs from the frozen review fingerprint")
+  }
+  const plan = planDiscovery({ context, policy })
+  const jobs = plan.kind === "specialists" ? await Promise.all(SPECIALISTS.map(async (spec) => ({ role: spec.id,
+    text: `${(await readFile(new URL(`../prompts/${spec.prompt}`, import.meta.url), { encoding: "utf8", signal })).trim()}\n\n${discover}`,
+  }))) : []
+  const hashes = await hashPromptTemplates(signal)
   return {
     discover: { name: "discover", text: discover },
     verify: { name: "verify", text: verify },
     phaseValidation,
+    discovery: { plan, jobs, snapshot: context.snapshot },
     recheckTemplate,
-    versions: { discoverPrompt: sha256(discoverTemplate), verifyPrompt: sha256(`${verifyTemplate}\0${recheckTemplate}`) },
+    versions: { discoverPrompt: hashes.discoverPrompt, verifyPrompt: hashes.verifyPrompt },
   }
+}
+
+export async function validateSpecialistDiscovery(runtime: RuntimeResult, prompts: Awaited<ReturnType<typeof buildDiscoveryPrompts>>, materialDirectory: string) {
+  const { plan, snapshot } = prompts.discovery
+  if (plan.kind !== "specialists") throw new Error("specialist validation requires its frozen plan")
+  const observations: SpecialistObservation[] = []
+  const names = plan.roles.map(specialistSessionName)
+  if (runtime.sessions.some(({ name }) => name.startsWith("discover") && !names.includes(name))) throw new Error("unexpected specialist discovery session")
+  for (const role of plan.roles) {
+    const matches = runtime.sessions.filter(({ name }) => name === specialistSessionName(role))
+    if (matches.length > 1) throw new Error("duplicate specialist session")
+    const session = matches[0]
+    if (session?.status === "complete") {
+      observations.push({ kind: "complete", role, candidates: await validateDiscoveryText(session.text, prompts.phaseValidation, materialDirectory) })
+    } else observations.push({ kind: "incomplete", role, cause: !session ? "not-started" : session.code === "request-budget" ? "request-limit" : session.status === "timeout" ? "timeout" : "invalid-output", message: session ? session.error : "specialist did not start" })
+  }
+  return { merge: mergeDiscovery({ snapshot, planned: plan, observations }), hasCompleteRole: observations.some(({ kind }) => kind === "complete") }
 }
 
 // A retained verifications array is nonempty only when the full verification output was completed
@@ -94,7 +125,7 @@ export async function buildDiscoveryPrompts(context: ContextManifest, materialDi
 function runtimeFailureFromResult(runtime: Exclude<RuntimeResult, { status: "complete" }>): Failure {
   const failing = runtime.sessions.find((session) => session.status !== "complete")
   const stage: Failure["stage"] = runtime.code === "cleanup-failed" ? "cleanup"
-    : failing?.name === "discover" || (failing === undefined && runtime.sessions.length === 0) ? "discovery"
+    : failing?.name === "discover" || failing?.name.startsWith("discover-") || (failing === undefined && runtime.sessions.length === 0) ? "discovery"
     : "verification"
   return {
     code: runtime.code,
@@ -116,7 +147,7 @@ export async function runDiscoveryAndVerification(options: {
   materialDirectory: string
   runDirectory: string
   apiKey?: string
-  model?: ReturnType<typeof loadModelConfiguration>["model"]
+  routing?: ReturnType<typeof loadModelConfiguration>["routing"]
   timeoutMs?: number
   phaseDeadlines?: PhaseDeadlines
   runWorker?: DiscoveryWorker
@@ -140,19 +171,21 @@ export async function runDiscoveryAndVerification(options: {
   // The validated checkpoint is carried forward instead of being inferred from array lengths, so
   // fully validated empty work stays a verified checkpoint and absent work stays kind none.
   let checkpoint: PhaseCheckpoint = { kind: "none" }
+  let merge: DiscoveryMerge | undefined
   try {
-    const { model, apiKey } = options.model && options.apiKey
-      ? { model: options.model, apiKey: options.apiKey }
+    const { routing, apiKey } = options.routing && options.apiKey
+      ? { routing: options.routing, apiKey: options.apiKey }
       : loadModelConfiguration()
     const workerOptions = {
       materialDirectory: options.materialDirectory,
       runDirectory: options.runDirectory,
       apiKey,
-      model,
+      routing,
       timeoutMs: options.timeoutMs ?? RUNTIME_TIMEOUT_MS,
       ...(options.phaseDeadlines ? { phaseDeadlines: options.phaseDeadlines } : {}),
       readLimits: defaultReadLimits,
       phaseValidation: prompts.phaseValidation,
+      ...(options.discover === false ? {} : { discovery: prompts.discovery }),
       prompts: options.discover === false ? [] : [prompts.discover, prompts.verify],
       ...(options.due?.length ? { recheck: { snapshot: options.context.snapshot, due: options.due, prompt: prompts.recheckTemplate } } : {}),
     }
@@ -179,6 +212,9 @@ export async function runDiscoveryAndVerification(options: {
     const validateRuntimeOutput = async (signal: AbortSignal): Promise<void> => {
       if (new Set(workerResult.sessions.map(({ name }) => name)).size !== workerResult.sessions.length) throw new Error("runtime returned duplicate phase names")
       const batches = batchesOfFour(due)
+      const discoveryNames = preparedPrompts.discovery.plan.kind === "specialists" ? preparedPrompts.discovery.plan.roles.map(specialistSessionName) : ["discover"]
+      const expectedNames = new Set([...discoveryNames, "verify", "verify-1", ...batches.map((_batch, index) => `recheck-${index}`)])
+      if (workerResult.sessions.some(({ name }) => !expectedNames.has(name) && !name.startsWith("verify-"))) throw new Error("runtime returned an unexpected phase name")
       for (const session of workerResult.sessions.filter(({ name }) => name.startsWith("recheck-"))) {
         const index = Number(session.name.slice("recheck-".length))
         const batch = batches[index]
@@ -186,15 +222,24 @@ export async function runDiscoveryAndVerification(options: {
         if (session.status === "complete") rechecks.push(...await validateRecheckValue(JSON.parse(session.text), batch, options.context.snapshot, preparedPrompts.phaseValidation, options.materialDirectory))
       }
       rechecks = completeRechecks(due, rechecks, options.context.snapshot)
-      if (first?.status === "complete") {
-        candidates = await validateDiscoveryText(first.text, preparedPrompts.phaseValidation, options.materialDirectory)
+      let discoveryComplete = first?.status === "complete"
+      if (preparedPrompts.discovery.plan.kind === "specialists" && options.discover !== false) {
+        const checked = await validateSpecialistDiscovery(workerResult, preparedPrompts, options.materialDirectory)
+        merge = checked.merge
+        discoveryComplete = checked.hasCompleteRole
+        candidates = merge.candidates
+      } else if (first?.status === "complete") candidates = await validateDiscoveryText(first.text, preparedPrompts.phaseValidation, options.materialDirectory)
+      if (discoveryComplete) {
         checkpoint = phaseCheckpointSchema.parse({ kind: "discovered", output: { candidates } })
         stage = "verification"
+        if (candidates.length === 0) {
+          if (verifySessions.length > 0) throw new Error("unexpected verification batch for empty discovery")
+          checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates: [] }, verification: { verifications: [] } })
+        }
       } else if (options.discover === false) {
         checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates: [] }, verification: { verifications: [] } })
       }
       const candidateBatches = batchesOfFour(candidates)
-      if (candidateBatches.length === 0) candidateBatches.push([])
       for (const session of verifySessions) {
         const index = session.name === "verify" ? 0 : Number(session.name.slice("verify-".length))
         const batch = candidateBatches[index]
@@ -206,7 +251,7 @@ export async function runDiscoveryAndVerification(options: {
           candidateId: id, decision: "unknown" as const, reason: "The verification batch did not complete before its deadline.", evidence: [],
         })))
       }
-      if (first?.status === "complete" && verifications.length === candidates.length && verifySessions.length > 0 && verifySessions.every(({ status }) => status === "complete")) {
+      if (discoveryComplete && verifications.length === candidates.length && verifySessions.length > 0 && verifySessions.every(({ status }) => status === "complete")) {
         checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates }, verification: { verifications } })
       }
       signal.throwIfAborted()
@@ -230,7 +275,7 @@ export async function runDiscoveryAndVerification(options: {
       }, checkpoint)
     }
 
-    const { published: issues, unpublishedCandidateIds: unreportedCandidateIds } = deriveKeepPublication(candidates, verifications)
+    const { published: issues, unpublishedCandidateIds: unreportedCandidateIds, duplicateCandidateIds } = deriveKeepPublication(candidates, verifications)
     return {
       candidates,
       rechecks,
@@ -238,8 +283,10 @@ export async function runDiscoveryAndVerification(options: {
       issues,
       unknownCandidateIds: verifications.filter(({ decision }) => decision === "unknown").map(({ candidateId }) => candidateId),
       unreportedCandidateIds,
+      duplicateCandidateIds,
       versions: prompts.versions,
       runtime,
+      merge,
     }
   } catch (error) {
     if (error instanceof DiscoveryFailure) throw error

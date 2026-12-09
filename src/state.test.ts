@@ -1,4 +1,6 @@
-import { createReviewFingerprint, normalizeCredentialFreeEndpoint, selectReviewScope } from "./state"
+import { reviewFingerprintInputSchema } from "./scope"
+import { normalizeCredentialFreeEndpoint } from "./model-routing"
+import { createReviewFingerprint, selectReviewScope } from "./state"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { canonicalJson, hashJson, hashText } from "./canonical-json"
@@ -28,7 +30,7 @@ function finding(number = 1) {
   return createFinding({ id: findingIdSchema.parse(`${core.generation}-${number}`), generation: core.generation, issue: issue(), snapshot })
 }
 function state(core: StateCore = baseCore()): CommentState {
-  return commentStateSchema.parse({ schemaVersion: 2, identity, ...core, lastReport: null,
+  return commentStateSchema.parse({ schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, ...core, lastReport: null,
     lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" },
       failure: { code: "model-auth", stage: "initialization", message: "No usable result" } },
     duplicateCommentIds: [], additionalDuplicateCount: 0 })
@@ -242,13 +244,13 @@ test("duplicate matches follow the primary closure and only verified code-fixed 
 test("review fingerprint uses stable inputs, normalizes endpoints and rejects credentials", () => {
   const recipe = fingerprintFixture()
   const first = createReviewFingerprint(recipe)
-  expect(createReviewFingerprint({ ...recipe, endpoint: "https://EXAMPLE.invalid:443/v1/" })).toBe(first)
+  expect(createReviewFingerprint({ ...recipe, routing: { ...recipe.routing, discovery: { ...recipe.routing.discovery, endpoint: "https://EXAMPLE.invalid:443/v1/" } } })).toBe(first)
   for (const endpoint of ["https://user:credential@example.invalid/v1", "https://example.invalid/v1?api_key=secret", "file:///tmp/model", "https://example.invalid/v1#secret"]) {
     expect(() => normalizeCredentialFreeEndpoint(endpoint)).toThrow()
   }
-  expect(createReviewFingerprint({ ...recipe, modelId: "another-model" })).not.toBe(first)
+  expect(createReviewFingerprint({ ...recipe, routing: { ...recipe.routing, discovery: { ...recipe.routing.discovery, id: "another-model" } } })).not.toBe(first)
   expect(createReviewFingerprint({ ...recipe, baseRulesDigest: digest })).not.toBe(first)
-  expect(createReviewFingerprint({ ...recipe, effectiveReviewMs: 300_000, budgetPolicyVersion: "segment-2-budget-v1" })).not.toBe(first)
+  expect(() => reviewFingerprintInputSchema.parse({ ...recipe, effectiveReviewMs: 300_000, budgetPolicyVersion: "segment-2-budget-v1" })).toThrow()
   expect(createReviewFingerprint({ ...recipe, limits: { ...recipe.limits, maxChangedFiles: 49 } })).not.toBe(first)
 })
 

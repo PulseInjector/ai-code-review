@@ -26,6 +26,9 @@ Read this index before running a user-facing verification journey. The app is a 
 - [Snapshot coverage](./snapshot-coverage.md) covers included and excluded inputs, multi-dimensional status derivation, and fixed-commit snapshots.
 - [Runtime checks](./runtime.md) covers worker timeout, SDK lifecycle, proxy routing, structured result submission, request policy, session cleanup, and explicit live acceptance.
 - [Java fixtures](./java-fixtures.md) covers the behavioral oracle for defect, fix, and guarded code.
+- [Local history](./local-history.md) covers durable local review evidence, private storage, crash recovery, and pruning.
+- [Discovery orchestration](./orchestration.md) covers deterministic scope tiering, shared-budget concurrent specialists, and Control B.
+- [Evaluation](./evaluation.md) covers frozen schedules, adjudication, pure metrics, and durable report reconstruction.
 - [PR review handoff](./pr-review-handoff.md) covers the review subcommand, the handoff package, and the replay export.
 - [Handoff admission](./handoff-admission.md) covers package validation at the publish trust boundary.
 - [Publish comments](./publish-comments.md) covers the publish subcommand, comment reconciliation, and the comment state.

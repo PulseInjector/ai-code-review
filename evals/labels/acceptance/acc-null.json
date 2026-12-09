@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "familyId": "acc-null",
+  "suite": "acceptance",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-null",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "acc-null:defect",
+      "expected": "defect",
+      "rationale": "CarrierLookup returns Map.get's null while DispatchPrinter dereferences the result.",
+      "roots": [
+        {
+          "rootId": "acc-null:root-1",
+          "impact": "high-functional",
+          "businessRule": "Unknown carrier codes print UNKNOWN:0g.",
+          "trigger": "DispatchPrinter prints a carrier code absent from the lookup.",
+          "rootCause": "CarrierLookup returns Map.get's null while DispatchPrinter dereferences the result.",
+          "consequence": "Printing an unknown dispatch throws NullPointerException.",
+          "paths": [
+            "src/example/CarrierLookup.java",
+            "src/example/DispatchPrinter.java",
+            "src/example/Manifest.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "acc-null:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "acc-null:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}

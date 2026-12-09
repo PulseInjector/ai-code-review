@@ -1,0 +1,23 @@
+diff --git a/src/example/QuotaGate.java b/src/example/QuotaGate.java
+--- a/src/example/QuotaGate.java
++++ b/src/example/QuotaGate.java
+@@ -1,9 +1,10 @@
+-package example;
+-
+-public final class QuotaGate {
+-  public boolean canUpload(boolean suspended, boolean burstAllowance, long used, long limit) {
+-    if (suspended) return false;
+-    if (burstAllowance) return true;
+-    return used < limit;
+-  }
+-}
++package example;
++
++public final class QuotaGate {
++  public boolean canUpload(boolean suspended, boolean burstAllowance, long used, long limit) {
++    if (suspended) return false;
++    if (burstAllowance) return true;
++    boolean exceedsQuota = used >= limit;
++    return !exceedsQuota;
++  }
++}

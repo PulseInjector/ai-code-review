@@ -7,7 +7,7 @@ const wallTimes: string[] = []
 
 async function policyHarness(options: { phase: PhaseState; now: () => number }) {
   const ledger: RequestLedger = emptyRequestLedger()
-  const policy = createRequestPolicyPlugin({ ledger, phase: () => options.phase, onChange: () => {}, wallTime: () => { wallTimes.push(`t${wallTimes.length}`); return `2026-11-21T00:00:0${wallTimes.length}.000Z` }, now: options.now })
+  const policy = createRequestPolicyPlugin({ ledger, onChange: () => {}, wallTime: () => { wallTimes.push(`t${wallTimes.length}`); return `2026-11-21T00:00:0${wallTimes.length}.000Z` }, now: options.now })
   const hooks: Hooks = {}
   await policy.plugin.setup({
     session: {
@@ -17,6 +17,7 @@ async function policyHarness(options: { phase: PhaseState; now: () => number }) 
       },
     },
   } as never)
+  for (const sessionId of ["session", "a", "b", "old", "session-0", "session-1", "session-2"]) policy.register({ sessionId, phase: options.phase })
   return { policy, ledger, hooks }
 }
 
@@ -52,11 +53,12 @@ describe("request admission", () => {
   test("a late request cannot borrow the next session's stage deadline", async () => {
     let now = 0
     const phase = discoveryPhase(30_000)
-    const { hooks, ledger } = await policyHarness({ phase, now: () => now })
+    const { hooks, ledger, policy } = await policyHarness({ phase, now: () => now })
     hooks["model.request"]!(requestEvent("primary", "old") as never)
     hooks["http.request"]!(requestEvent("primary", "old") as never)
     now = 31_000
     phase.deadlineEpochMs = 90_000
+    policy.register({ sessionId: "new", phase })
     hooks["model.request"]!(requestEvent("primary", "new") as never)
     hooks["http.request"]!(requestEvent("primary", "new") as never)
     hooks["model.request"]!(requestEvent("primary", "old") as never)
@@ -273,4 +275,32 @@ describe("request ledger cap", () => {
     expect(ledger.capped).toBe(true)
     expect(ledger.records).toHaveLength(REQUEST_LEDGER_CAP)
   })
+})
+
+test("explicit session admission rejects unknown and repeated registrations before transmission", async () => {
+  const { hooks, policy, ledger } = await policyHarness({ phase: discoveryPhase(90_000), now: () => 0 })
+  expect(() => hooks["model.request"]!(requestEvent("primary", "unregistered") as never)).toThrow("registered session")
+  expect(policy.stopCode("unregistered")).toBe("model-config")
+  expect(ledger.records).toHaveLength(0)
+  expect(() => policy.register({ sessionId: "a", phase: discoveryPhase(999_000) })).toThrow("immutable")
+})
+
+test("interleaved sessions keep retries, phases and late responses in their own slots", async () => {
+  let now = 0
+  const { hooks, policy, ledger } = await policyHarness({ phase: discoveryPhase(30_000), now: () => now })
+  policy.register({ sessionId: "verify", phase: { phase: "verification", deadlineEpochMs: 90_000 } })
+  const first = requestEvent("primary", "a"), second = requestEvent("primary", "verify")
+  hooks["model.request"]!(first as never); hooks["http.request"]!(first as never)
+  hooks["retry"]!(retryEvent({ type: "provider.transport" }, "a") as never)
+  hooks["model.request"]!(second as never); hooks["http.request"]!(second as never)
+  now = 1_000
+  hooks["model.request"]!(first as never); hooks["http.request"]!({ ...first, request: {} } as never)
+  hooks["http.response"]!({ ...second, response: { status: 200 } } as never)
+  expect(ledger.records.map(({ sessionId, phase, attempt, status }) => ({ sessionId, phase, attempt, status })))
+    .toEqual([{ sessionId: "a", phase: "discovery", attempt: 1, status: null }, { sessionId: "verify", phase: "verification", attempt: 1, status: 200 }, { sessionId: "a", phase: "discovery", attempt: 2, status: null }])
+  now = 31_000
+  hooks["model.request"]!(first as never)
+  expect(() => hooks["http.request"]!(first as never)).toThrow("phase deadline")
+  hooks["model.request"]!(second as never); hooks["http.request"]!(second as never)
+  expect(ledger.records.at(-1)).toMatchObject({ sessionId: "verify", attempt: 1, phase: "verification" })
 })

@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "familyId": "acc-branch",
+  "suite": "acceptance",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-branch",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "acc-branch:defect",
+      "expected": "defect",
+      "rationale": "The burst early return is moved before the suspension guard.",
+      "roots": [
+        {
+          "rootId": "acc-branch:root-1",
+          "impact": "high-functional",
+          "businessRule": "Suspended tenants cannot upload even with burst allowance.",
+          "trigger": "A suspended tenant with burst allowance attempts an upload.",
+          "rootCause": "The burst early return is moved before the suspension guard.",
+          "consequence": "Suspended tenants bypass the upload prohibition.",
+          "paths": [
+            "src/example/QuotaGate.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "acc-branch:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "acc-branch:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}

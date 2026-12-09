@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "experiment": "standard",
+  "repeats": 3,
+  "rules": {
+    "minPrecisionGain": 0,
+    "maxRecallDrop": 0,
+    "maxWallRatio": 1,
+    "maxTokenRatio": 1
+  },
+  "discovery": {
+    "kind": "monolithic"
+  }
+}

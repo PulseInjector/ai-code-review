@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -75,11 +76,13 @@ test("production worker independently rechecks five IDs in two batches before di
   } })
   try {
     const run = await runReview({ repo: repository, base: commits.baseSha, head: commits.defectSha, out: join(root, "run") }, {
-      findings: prior, budget: createBudget(systemClock, 600_000),
-      configuration: { apiKey: "local-scripted-key", model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` } },
+      findings: prior, timing: { kind: "shared", budget: createBudget(systemClock, 600_000) },
+      model: () => ({ apiKey: "local-scripted-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "review" } }) }),
     })
     expect(run.discovery?.rechecks.map(({ code }) => code.kind)).toEqual(Array(5).fill("persists"))
-    expect(calls).toEqual(["recheck-4", "recheck-1", "discover", "verify"])
+    expect(calls).toEqual(["recheck-4", "recheck-1", "discover"])
+    expect(run.discovery?.runtime.status).toBe("complete")
+    expect(run.discovery?.runtime.sessions.map(({ name }) => name)).toEqual(["recheck-0", "recheck-1", "discover"])
     if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-sdk-batches.json"), JSON.stringify({ calls, runtime: run.discovery?.runtime, rechecks: run.discovery?.rechecks }, null, 2))
     expect(run.discovery?.runtime.sessions.filter(({ name }) => name.startsWith("recheck")).every(({ durationMs }) => durationMs! <= requestLimits.batchMs)).toBe(true)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
@@ -101,7 +104,7 @@ test.each(["headers", "stream"])("the installed SDK stops stalled %s within the 
   const start = Date.now()
   try {
     const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material,
-      model: { providerID: "scripted", modelID: "review", baseURL: `http://127.0.0.1:${server.port}/v1` }, apiKey: "local-key",
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "review" } }), apiKey: "local-key",
       timeoutMs: 10_000, cleanupGraceMs: 1_000, phaseDeadlines: { prepareInitEpochMs: start + 5_000, discoveryEpochMs: start + 8_000,
         analysisStopEpochMs: start + 8_000, workerKillEpochMs: start + 9_000, finalEpochMs: start + 10_000,
         requestLimits: { requestMs: 300, sendAdmissionMs: 100, batchMs: 2_000, batchAdmissionMs: 100 } },

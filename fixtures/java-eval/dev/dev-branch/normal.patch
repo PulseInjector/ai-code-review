@@ -1,0 +1,19 @@
+diff --git a/src/example/EligibilityChecker.java b/src/example/EligibilityChecker.java
+--- a/src/example/EligibilityChecker.java
++++ b/src/example/EligibilityChecker.java
+@@ -1,7 +1,8 @@
+-package example;
+-
+-public final class EligibilityChecker {
+-  public boolean eligible(boolean active, int totalCents) {
+-    return active && totalCents >= 10_000;
+-  }
+-}
++package example;
++
++public final class EligibilityChecker {
++  public boolean eligible(boolean active, int totalCents) {
++    if (!active) return false;
++    return totalCents >= 10_000;
++  }
++}

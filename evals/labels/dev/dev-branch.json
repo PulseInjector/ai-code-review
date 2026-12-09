@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "familyId": "dev-branch",
+  "suite": "dev",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_dev-branch",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "dev-branch:defect",
+      "expected": "defect",
+      "rationale": "The eligibility conjunction becomes a disjunction.",
+      "roots": [
+        {
+          "rootId": "dev-branch:root-1",
+          "impact": "high-functional",
+          "businessRule": "A discount requires an active account and at least 10000 cents of orders.",
+          "trigger": "An inactive account has 20000 cents of orders.",
+          "rootCause": "The eligibility conjunction becomes a disjunction.",
+          "consequence": "Ineligible accounts receive discounts.",
+          "paths": [
+            "src/example/EligibilityChecker.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "dev-branch:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "dev-branch:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}

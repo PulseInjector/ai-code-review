@@ -3,6 +3,9 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runAction, type ActionCommand } from "./action-entry"
+import { initializeState, commentStateSchema } from "./state"
+import { renderCommentBody } from "./comment"
+import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 
 const temporary: string[] = []
 afterEach(async () => { await Promise.all(temporary.splice(0).map((path) => rm(path, { recursive: true, force: true }))) })
@@ -110,4 +113,70 @@ test.each(["review", "publish"])("a %s execution failure reports its sanitized c
   expect(diagnostic).toContain("spawn failed with [redacted]")
   expect(diagnostic).not.toContain("mask%")
   expect(diagnostic).not.toContain("fake-github-token")
+})
+
+test.each([
+  { reason: "not-pr-comment", issue: { number: 17 }, body: "/ai-review", type: "User", permission: "admin", permissionId: 7, requests: 0 },
+  { reason: "bot-author", issue: { number: 17, pull_request: {} }, body: "/ai-review", type: "Bot", permission: "admin", permissionId: 7, requests: 0 },
+  { reason: "command-mismatch", issue: { number: 17, pull_request: {} }, body: "/ai-review run\nextra", type: "User", permission: "admin", permissionId: 7, requests: 0 },
+  { reason: "command-mismatch", issue: { number: 17, pull_request: {} }, body: "/ai-review\nrun", type: "User", permission: "admin", permissionId: 7, requests: 0 },
+  { reason: "unauthorized-actor", issue: { number: 17, pull_request: {} }, body: "/ai-review", type: "User", permission: "read", permissionId: 7, requests: 1 },
+  { reason: "unauthorized-actor", issue: { number: 17, pull_request: {} }, body: "/ai-review", type: "User", permission: "admin", permissionId: 8, requests: 1 },
+])("comment admission ignores $reason before command execution", async (input) => {
+  const f = await fixture()
+  f.env.GITHUB_EVENT_NAME = "issue_comment"
+  f.env.GITHUB_TOKEN = "test-token"
+  f.env.GITHUB_STEP_SUMMARY = join(f.root, "summary.md")
+  await writeFile(f.env.GITHUB_EVENT_PATH!, JSON.stringify({ action: "created", issue: input.issue,
+    comment: { id: 600, body: input.body, user: { id: 7, login: "maintainer", type: input.type } } }))
+  let requests = 0
+  expect(await runAction(f.env, { execute: f.execute, stdout: () => {}, github: { fetch: async (url, init) => {
+    requests++
+    expect(String(url)).toEndWith("/collaborators/maintainer/permission")
+    expect(init?.method).toBe("GET")
+    return Response.json({ permission: input.permission, user: { id: input.permissionId } })
+  } } })).toBe(0)
+  expect(requests).toBe(input.requests)
+  expect(f.calls).toHaveLength(0)
+  expect(await readFile(f.env.GITHUB_OUTPUT!, "utf8")).toContain(`admission=ignore\nguard-reason=${input.reason}`)
+  expect(await readFile(f.env.GITHUB_STEP_SUMMARY!, "utf8")).toContain(input.reason)
+})
+
+test.each(["/ai-review", " /ai-review run "])("authorized active command %s reaches review", async (body) => {
+  const f = await fixture()
+  f.env.GITHUB_EVENT_NAME = "issue_comment"
+  f.env.GITHUB_TOKEN = "test-token"
+  await writeFile(f.env.GITHUB_EVENT_PATH!, JSON.stringify({ action: "created", issue: { number: 17, pull_request: {} },
+    comment: { id: 600, body, user: { id: 7, login: "maintainer", type: "User" } } }))
+  await runAction(f.env, { execute: f.execute, stdout: () => {}, github: { fetch: async () => Response.json({ permission: "admin", user: { id: 7 } }) } })
+  expect(f.calls).toHaveLength(1)
+  expect(await readFile(f.env.GITHUB_OUTPUT!, "utf8")).toContain("admission=admit\nguard-reason=active-trigger")
+})
+
+test("a quota-exhausted push reads only comments, clears artifacts, and preserves the comment bytes", async () => {
+  const f = await fixture()
+  f.env.GITHUB_EVENT_NAME = "pull_request"
+  f.env.GITHUB_RUN_ATTEMPT = "1"
+  f.env.GITHUB_TOKEN = "test-token"
+  f.env.GITHUB_STEP_SUMMARY = join(f.root, "summary.md")
+  await writeFile(f.env.GITHUB_EVENT_PATH!, JSON.stringify({ action: "synchronize", pull_request: { number: 17 } }))
+  const identity = identitySchema.parse({ repository: "owner/repo", repositoryId: "987654321", pr: 17 })
+  const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "gh-1000-1", workflowRunId: "1000", attempt: 1,
+    trigger: { kind: "pull-request", action: "opened" }, triggeredAt: "2026-12-08T00:00:00Z", startedAt: "2026-12-08T00:00:00Z", runUrl: "https://github.com/owner/repo/actions/runs/1000/attempts/1" })
+  const body = renderCommentBody(commentStateSchema.parse({ schemaVersion: 3, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
+    consecutiveUnconvergedAutoRuns: 3, lastReport: null, duplicateCommentIds: [], additionalDuplicateCount: 0,
+    lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" }, failure: { code: "model-auth", stage: "initialization", message: "failed" } } }))
+  const requests: string[] = []
+  expect(await runAction(f.env, { execute: f.execute, stdout: () => {}, github: { fetch: async (url, init) => {
+    expect(init?.method).toBe("GET")
+    requests.push(String(url))
+    return Response.json([{ id: 501, body, created_at: execution.startedAt, updated_at: execution.startedAt, user: { id: 41898282, login: "github-actions[bot]", type: "Bot" } }])
+  } } })).toBe(0)
+  expect(requests).toEqual(["https://api.github.com/repos/owner/repo/issues/17/comments?per_page=100&page=1"])
+  expect(f.calls).toHaveLength(0)
+  const outputs = await readFile(f.env.GITHUB_OUTPUT!, "utf8")
+  expect(outputs).toContain("status=pause")
+  expect(outputs).toContain("handoff-directory=\nhandoff-artifact=\nreplay-artifact=\n")
+  expect(outputs).toContain("admission=pause\nguard-reason=quota-reached\nguard-used=3\nguard-limit=3")
+  expect(await readFile(f.env.GITHUB_STEP_SUMMARY!, "utf8")).toContain("`/ai-review`")
 })

@@ -271,7 +271,7 @@ test("real Git scope fallback handles missing objects, force pushes, base change
     expect((await run("new-base", scopeOptions(checkpoint), firstHead)).scope).toMatchObject({ fallbackReason: "base-changed" })
     expect((await run("merge-base", scopeOptions({ ...checkpoint, snapshot: { ...checkpoint.snapshot, mergeBaseSha: firstHead } }))).scope).toMatchObject({ fallbackReason: "merge-base-changed" })
     const changedConfig = scopeOptions(checkpoint)
-    changedConfig.scope.fingerprint.modelId = "different-model"
+    changedConfig.scope.fingerprint.routing.discovery.id = "different-model"
     expect((await run("fingerprint", changedConfig)).scope).toMatchObject({ fallbackReason: "config-changed" })
     expect((await run("absent", scopeOptions())).scope).toMatchObject({ fallbackReason: "no-checkpoint", fromSha: base })
     git(repo, "switch", "--quiet", "-c", "force-push", base)

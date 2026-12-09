@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
@@ -96,7 +97,7 @@ const statusResponse = (status: number): Response => new Response("", { status }
 
 const configuration = {
   apiKey: "test-key",
-  model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }),
 }
 const reference = { side: "head", path: "src/example/OrderService.java", startLine: 11, endLine: 11, excerpt: "      return null;" } satisfies Candidate["changeLocation"]
 const candidate: Candidate = {
@@ -109,10 +110,10 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
     status: "complete",
     sessions: [
       { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
+      ...(candidates.length > 0 ? [{ name: "verify", status: "complete" as const, text: JSON.stringify({ verifications }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 }] : []),
     ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    usage: { kind: "known", inputTokens: candidates.length > 0 ? 12 : 5, outputTokens: candidates.length > 0 ? 5 : 2 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
 const worker = async (): Promise<RuntimeResult> => completed([candidate], [keep])
@@ -135,7 +136,7 @@ beforeAll(async () => {
 afterAll(async () => { await rm(root, { recursive: true, force: true }) })
 
 const localExecution = () => readExecutionContext({}, freshBudget(), { fetch: failingFetch }).then((resolved) => resolved.execution)
-const testModelIdentity = () => ({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+const testModelIdentity = () => configuration.routing
 const failingModel = (): never => { throw new Error("the model credential must not load before included changes are proven") }
 
 function trackFixedRepository(reader: GitHubReader, dispose = (fixed: FixedRepository) => fixed.dispose()) {
@@ -229,7 +230,7 @@ test("an export error disposes the repository once and keeps the primary failure
 })
 
 test("a PR review reproduces the local review over the same fixed objects", async () => {
-  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "local-run") }, { configuration, runWorker: worker })
+  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "local-run") }, { model: () => configuration, runWorker: worker })
   const execution = await localExecution()
   const events: ProgressEvent[] = []
   const gitInvocations: GitObservation[] = []
@@ -273,7 +274,7 @@ test("a PR review reproduces the local review over the same fixed objects", asyn
   expect(JSON.parse(JSON.stringify(handoff.result.identity))).toEqual({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 })
   expect(handoff.result.backup).toEqual({ kind: "absent" })
   expect(handoff.manifest.config?.kind).toBe("product-default")
-  expect(handoff.manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+  expect(handoff.manifest.routing).toEqual(configuration.routing)
   expect(handoff.manifest.artifactName).toBeNull()
   expect(String(handoff.manifest.captured?.mergeBaseSha)).toBe(local.artifacts.result.snapshot.mergeBaseSha)
 
@@ -739,7 +740,7 @@ test("an all-omitted change reviews without ever loading the model credential", 
     expect(outcome.outcome.result.issues).toHaveLength(0)
     expect(outcome.outcome.result.coverage.omittedPaths).toContain("secrets/token.txt")
     expect(outcome.exitCode).toBe(0)
-    expect((await readHandoff(join(root, "all-omitted"))).manifest.model).toEqual({ providerId: "test", modelId: "reviewer", endpoint: configuration.model.baseURL })
+    expect((await readHandoff(join(root, "all-omitted"))).manifest.routing).toEqual(configuration.routing)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
@@ -852,7 +853,7 @@ const failedSessionRuntime = (options: {
     readBudget: emptyReadBudget(),
     cleanup: options.cleanup,
     checkpointSequence: 3,
-    submission: { kind: "not-submitted" },
+    submissions: [],
     requests: { records: [{ sequence: 1, phase: "discovery", sessionId: "session", kind: "primary", attempt: 1, startedAt: "2026-11-21T00:00:01.000Z", finishedAt: null, status: null, outcome: "started" }], capped: false },
     phaseDeadlines: null,
   }
@@ -944,7 +945,7 @@ test("a discovery timeout without validated work fails the review with its typed
     readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: true },
     checkpointSequence: 2,
-    submission: { kind: "acceptance-unknown", sessionId: "session", promptDigest: sha256("prompt") as Sha256 },
+    submissions: [{ name: "discover", sessionId: "session", submission: { kind: "acceptance-unknown", sessionId: "session", promptDigest: sha256("prompt") as Sha256 } }],
     requests: { records: [], capped: false },
     phaseDeadlines: null,
   }
@@ -982,9 +983,9 @@ test("a real hung worker finishes inside the run budget and exports no sentinels
       progress: () => {},
       model: () => ({
         apiKey: "model-sentinel-key",
-        model: { providerID: "scripted", baseURL: `http://127.0.0.1:${server.port}/v1`, modelID: "stalled" },
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "stalled" } }),
       }),
-      modelIdentity: () => ({ providerId: "scripted", modelId: "stalled", endpoint: "https://example.invalid/v1" }),
+      modelIdentity: () => resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_ID: "stalled", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1` } }),
       budget: createBudget(systemClock, 20_000),
     })
     const elapsed = Date.now() - started
@@ -1030,7 +1031,7 @@ test("invalid verification text under a recoverable runtime stop fails instead o
     ],
     usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "invalid-verification")
   expect(outcome.outcome.kind).toBe("failed")
@@ -1054,35 +1055,26 @@ test("a session with the wrong phase name never contributes a checkpoint", async
     ],
     usage: { kind: "unknown", reason: "active session usage was not settled" }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: true },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "wrong-phase-name")
-  // The discover session still forms a discovered checkpoint, so the recoverable timeout yields a
-  // partial, but the misnamed session's text never validates as verification work: no keep is
-  // published and the discovered candidate stays unverified.
-  expect(outcome.outcome.kind).toBe("reviewed")
-  if (outcome.outcome.kind !== "reviewed") throw new Error("unreachable")
-  expect(outcome.outcome.result.status).toBe("partial")
-  expect(outcome.outcome.result.issues).toEqual([])
-  expect(outcome.outcome.result.coverage.unverifiedCandidateIds).toEqual(["C-1"])
-  expect(outcome.exitCode).toBe(1)
-  expect(JSON.parse(await readFile(join(outcome.runDirectory, "verifications.json"), "utf8"))).toEqual([])
+  expect(outcome.outcome.kind).toBe("failed")
+  if (outcome.outcome.kind !== "failed") throw new Error("unexpected phase metadata must fail closed")
+  expect(outcome.outcome.failure.code).toBe("model-format")
+
 })
 
 test("fully verified empty work under a cleanup failure stays a red partial", async () => {
-  // Zero candidates with a validated verification is completed work, not absent work: the
-  // checkpoint kind comes from parent validation, so the cleanup failure yields a partial.
   const runtime: RuntimeResult = {
     status: "failed",
     error: "SDK host cleanup failed",
     code: "cleanup-failed",
     sessions: [
       { name: "discover", status: "complete", text: JSON.stringify({ candidates: [] }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [] }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
     ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(),
+    usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
-    checkpointSequence: 2, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "verified-empty-cleanup")
   expect(outcome.outcome.kind).toBe("reviewed")
@@ -1091,6 +1083,7 @@ test("fully verified empty work under a cleanup failure stays a red partial", as
   expect(outcome.outcome.result.issues).toEqual([])
   expect(outcome.outcome.result.coverage.unverifiedCandidateIds).toEqual([])
   expect(outcome.outcome.result.stageErrors.map((error) => error.code)).toContain("cleanup-failed")
+  expect(JSON.parse(await readFile(join(outcome.runDirectory, "sessions.json"), "utf8")).map(({ name }: { name: string }) => name)).toEqual(["discover"])
   expect(outcome.exitCode).toBe(1)
 })
 
@@ -1104,7 +1097,7 @@ test("an outright model failure keeps its code when the host close also fails", 
     ],
     usage: { kind: "unknown", reason: "worker usage was not settled" }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false, closeFailure: "the SDK host close failed after the model failure" },
-    checkpointSequence: 1, submission: { kind: "not-submitted" }, requests: { records: [], capped: false }, phaseDeadlines: null,
+    checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
   const outcome = await reviewWithFailingRuntime(runtime, "auth-close-failure")
   expect(outcome.outcome.kind).toBe("failed")
@@ -1172,7 +1165,7 @@ test.each(["rejected", "blank", "hanging"] as const)("%s fixed-repository dispos
 test("an exhausted read allowance with no pending pages stays partial locally and on a PR", async () => {
   const runtime = completed([candidate], [keep])
   runtime.readBudget.exhausted = true
-  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "exhausted-local") }, { configuration, runWorker: async () => runtime })
+  const local = await runReview({ repo, base: commits.baseSha, head: commits.defectSha, out: join(root, "exhausted-local") }, { model: () => configuration, runWorker: async () => runtime })
   const api = apiFetch({ pull: { response: pullFixture(commits.baseSha, commits.defectSha) } })
   const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out: join(root, "exhausted-pr") }, {
     github: createGitHubReader({ GITHUB_TOKEN: "test" }, { fetch: api.fetchImpl, gitRemoteUrl: () => origin }),
@@ -1191,7 +1184,7 @@ test("the replay export preserves every request, submission, and phase deadline"
   const runtime = completed([candidate], [keep])
   runtime.requests.records.push({ sequence: 1, phase: "discovery", sessionId: "discover", kind: "primary", attempt: 1,
     startedAt: "2026-11-21T10:00:00Z", finishedAt: "2026-11-21T10:00:01Z", status: 200, outcome: "response" })
-  runtime.submission = { kind: "accepted", sessionId: "discover", userMessageId: "user-1", promptDigest: sha256("prompt") as Sha256 }
+  runtime.submissions = [{ name: "discover", sessionId: "discover", submission: { kind: "accepted", sessionId: "discover", userMessageId: "user-1", promptDigest: sha256("prompt") as Sha256 } }]
   runtime.phaseDeadlines = { prepareInitEpochMs: 60_000, discoveryEpochMs: 180_000, analysisStopEpochMs: 290_000, workerKillEpochMs: 298_000, finalEpochMs: 300_000 }
   const api = apiFetch({ pull: { response: pullFixture(commits.baseSha, commits.defectSha) } })
   const out = join(root, "request-export")
@@ -1396,6 +1389,7 @@ function scopeExecution(id: string) {
 }
 
 test("the PR flow rechecks the same head and closes a code-fixed finding without changing its ID", async () => {
+  const unsafeReason = `${configuration.apiKey} ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`
   let currentExecution = scopeExecution("2000")
   let head = commits.defectSha
   let comments: ProductComment[] = []
@@ -1432,13 +1426,27 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
         observations.push({ profile: options.phaseDeadlines?.profile, due: options.recheck.due.map(({ id }) => id) })
         const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
           text: JSON.stringify({ results: options.recheck.due.map((finding) => ({ findingId: finding.id, trackingRevision: finding.trackingRevision,
-            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: "checked current code",
+            snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: unsafeReason,
             evidence: unknown ? [] : [{ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt }] })) }) }]
         if (options.prompts.length) sessions.push(...completed([], []).sessions)
         return { ...completed([], []), sessions }
       },
     })
     expect(outcome.outcome.kind).toBe("reviewed")
+    const handoff = await readHandoff(out)
+    expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
+    expect(JSON.stringify(handoff)).not.toContain("ghp_")
+    if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+    expect(JSON.parse(await readFile(join(out, "replay/result.json"), "utf8"))).toEqual(handoff.result.outcome.result)
+    for (const { code } of handoff.result.outcome.result.followUp.rechecks) {
+      if (code.kind === "unknown") {
+        expect(code.reason).toBe("[redacted] [redacted]")
+        expect(code.lastConclusive?.summary).not.toContain("ghp_")
+      } else {
+        expect(code.evidence.summary).toBe("[redacted] [redacted]")
+        expect(code.evidence.reference).toEqual({ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt })
+      }
+    }
     const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: "success" }, {
       github, execution: currentExecution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources(),
     })
@@ -1702,3 +1710,84 @@ test("the public dispatcher initializes, rebuilds, rejects unsafe state and surv
   expect(parseStateBlock(comments[0]!.body).rebuildReceipt).toBeNull()
   expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).not.toBeNull()
 }, 30_000)
+
+test("finding prose is scrubbed before the proposal and handoff receive identical results", async () => {
+  const tracked = trackDefectRepository()
+  const secret = `ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`
+  const prose = `${secret} ${configuration.apiKey}`
+  const out = join(root, "scrub-prose")
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => ({
+      ...completed([{ ...candidate, trigger: prose, consequence: prose, rootCause: prose }], [{ ...keep, reason: prose, match: { kind: "new", reason: prose } }]),
+      usage: { kind: "unknown", reason: prose },
+      readBudget: { ...emptyReadBudget(), records: [{ sessionID: "session", callID: "call", tool: "read", path: prose, limit: 100, status: "completed", returnedBytes: 10, truncated: false, pending: true }] },
+    }),
+  })
+  expect(result.outcome.kind).toBe("reviewed")
+  const handoff = await readHandoff(out)
+  const text = JSON.stringify(handoff)
+  expect(text).not.toContain("ghp_")
+  expect(text).not.toContain(configuration.apiKey)
+  const replay = JSON.parse(await readFile(join(out, "replay/result.json"), "utf8"))
+  if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+  expect(replay).toEqual(handoff.result.outcome.result)
+  expect(handoff.result.outcome.result.coverage.notes).toContain("Uncovered tool request: read [redacted] [redacted].")
+  expect(handoff.result.outcome.result.issues[0]?.candidate.changeLocation).toEqual(reference)
+  expect(handoff.result.outcome.result.issues[0]?.verification.evidence).toEqual([reference])
+  expect(handoff.result.outcome.result.issues[0]?.verification).toMatchObject({ reason: "[redacted] [redacted]", match: { reason: "[redacted] [redacted]" } })
+  expect(handoff.result.proposal?.draft.findings[0]?.rootCause).toBe("[redacted] [redacted]")
+})
+
+test("control-only nonempty prose remains valid after scrubbing", async () => {
+  const tracked = trackDefectRepository(), out = join(root, "scrub-controls")
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => completed([{ ...candidate, trigger: "\x07" }], [{ ...keep, reason: "\x07" }]),
+  })
+  expect(result.outcome.kind).toBe("reviewed")
+  const handoff = await readHandoff(out)
+  if (handoff.result.outcome.kind !== "reviewed") throw new Error("expected reviewed handoff")
+  expect(handoff.result.outcome.result.issues[0]?.candidate.trigger).toBe("[redacted]")
+  expect(handoff.result.outcome.result.issues[0]?.verification.reason).toBe("[redacted]")
+})
+
+test("early preparation failures scrub active GitHub tokens and URL userinfo before handoff", async () => {
+  const tracked = trackDefectRepository(), out = join(root, "scrub-early-failure")
+  const previousToken = process.env.GITHUB_TOKEN
+  const token = "active-github-test-token"
+  process.env.GITHUB_TOKEN = token
+  try {
+    const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+      github: { ...tracked.github, prepareFixedRepository: async () => { throw new GitHubError(`${token} ghp_${"a".repeat(12)}\x07${"b".repeat(12)} https://user:fixture-pass@example.invalid`, "snapshot-fetch") } },
+      execution: await localExecution(), progress: () => {}, model: failingModel, modelIdentity: testModelIdentity, budget: freshBudget(),
+    })
+    expect(result.outcome).toMatchObject({ kind: "failed", failure: { message: "[redacted] [redacted] https://[redacted]@example.invalid" } })
+    const handoff = await readHandoff(out)
+    expect(handoff.result.outcome).toEqual(result.outcome)
+    expect(JSON.stringify(handoff)).not.toContain(token)
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN
+    else process.env.GITHUB_TOKEN = previousToken
+  }
+})
+
+test("handoff assembly failures scrub the already loaded model key", async () => {
+  const tracked = trackDefectRepository()
+  const out = join(root, `scrub-loaded-failure-${configuration.apiKey}-ghp_${"a".repeat(12)}\x07${"b".repeat(12)}`)
+  const result = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
+    github: tracked.github, execution: await localExecution(), progress: () => {}, model: () => configuration,
+    modelIdentity: testModelIdentity, budget: freshBudget(),
+    runWorker: async () => {
+      await mkdir(join(out, "replay/work-plan.json"))
+      return completed([candidate], [keep])
+    },
+  })
+  expect(result.outcome.kind).toBe("failed")
+  const handoff = await readHandoff(out)
+  expect(handoff.result.outcome).toEqual(result.outcome)
+  expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
+  expect(JSON.stringify(handoff)).not.toContain("ghp_")
+})

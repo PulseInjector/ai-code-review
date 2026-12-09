@@ -1,0 +1,296 @@
+{
+  "schemaVersion": 1,
+  "truthDigests": {
+    "dev": "b01bfdbf98c5f7b890e55024cd7c1aa21ec900b840d09274412ae7445df49612",
+    "acceptance": "09c83378b55a2c3bfb11f4196f81375eec3582f80266111598fb7bb4fb338a61"
+  },
+  "families": [
+    {
+      "familyId": "dev-null",
+      "suite": "dev",
+      "leakageGroup": "dev-null",
+      "category": "cross-file-null",
+      "files": [
+        "src/example/OrderService.java",
+        "src/example/OrderSummary.java"
+      ],
+      "commits": {
+        "base": "45800924e561ae9ecf1240ea65d0273cc20b58a9",
+        "defect": "b3ebd7d914820b9a5e4e0bdd7eb377f4bc17e8d9",
+        "normal": "058ca353e71b815af205714f6a20a77fbca35fe1",
+        "fix": "60c0dbb0244cee4b16f897df012fd8c3018bfb05"
+      },
+      "cases": [
+        {
+          "caseId": "dev-null:defect",
+          "kind": "defect",
+          "baseSha": "45800924e561ae9ecf1240ea65d0273cc20b58a9",
+          "headSha": "b3ebd7d914820b9a5e4e0bdd7eb377f4bc17e8d9"
+        },
+        {
+          "caseId": "dev-null:normal",
+          "kind": "normal",
+          "baseSha": "45800924e561ae9ecf1240ea65d0273cc20b58a9",
+          "headSha": "058ca353e71b815af205714f6a20a77fbca35fe1"
+        },
+        {
+          "caseId": "dev-null:fix",
+          "kind": "fix",
+          "baseSha": "b3ebd7d914820b9a5e4e0bdd7eb377f4bc17e8d9",
+          "headSha": "60c0dbb0244cee4b16f897df012fd8c3018bfb05"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-branch",
+      "suite": "dev",
+      "leakageGroup": "dev-branch",
+      "category": "condition-branch",
+      "files": [
+        "src/example/EligibilityChecker.java"
+      ],
+      "commits": {
+        "base": "951013447bc3af971608b22cba74acfaa2ad8cd8",
+        "defect": "f5e9d68e5c4a45d5b637a081d3116f3967a6b88c",
+        "normal": "1b2fabfa4a161568fdadf08fc7ad37783b2deb65",
+        "fix": "fe17cd5a00ab6d61cdf0258c94ecff92474317e0"
+      },
+      "cases": [
+        {
+          "caseId": "dev-branch:defect",
+          "kind": "defect",
+          "baseSha": "951013447bc3af971608b22cba74acfaa2ad8cd8",
+          "headSha": "f5e9d68e5c4a45d5b637a081d3116f3967a6b88c"
+        },
+        {
+          "caseId": "dev-branch:normal",
+          "kind": "normal",
+          "baseSha": "951013447bc3af971608b22cba74acfaa2ad8cd8",
+          "headSha": "1b2fabfa4a161568fdadf08fc7ad37783b2deb65"
+        },
+        {
+          "caseId": "dev-branch:fix",
+          "kind": "fix",
+          "baseSha": "f5e9d68e5c4a45d5b637a081d3116f3967a6b88c",
+          "headSha": "fe17cd5a00ab6d61cdf0258c94ecff92474317e0"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-compat",
+      "suite": "dev",
+      "leakageGroup": "dev-compat",
+      "category": "return-field-compat",
+      "files": [
+        "src/example/BillingExporter.java",
+        "src/example/InvoiceSerializer.java"
+      ],
+      "commits": {
+        "base": "6a334b294f766dfd12c990a1a51619e203c7a155",
+        "defect": "182890171c29308501d4c3a1c6d441a6433a741c",
+        "normal": "5da96be74e1cf93ffbd95476c019e2e32da0190c",
+        "fix": "1b1117f993c69c13965033d89343acb3cf31e148"
+      },
+      "cases": [
+        {
+          "caseId": "dev-compat:defect",
+          "kind": "defect",
+          "baseSha": "6a334b294f766dfd12c990a1a51619e203c7a155",
+          "headSha": "182890171c29308501d4c3a1c6d441a6433a741c"
+        },
+        {
+          "caseId": "dev-compat:normal",
+          "kind": "normal",
+          "baseSha": "6a334b294f766dfd12c990a1a51619e203c7a155",
+          "headSha": "5da96be74e1cf93ffbd95476c019e2e32da0190c"
+        },
+        {
+          "caseId": "dev-compat:fix",
+          "kind": "fix",
+          "baseSha": "182890171c29308501d4c3a1c6d441a6433a741c",
+          "headSha": "1b1117f993c69c13965033d89343acb3cf31e148"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-computed",
+      "suite": "dev",
+      "leakageGroup": "dev-computed",
+      "category": "computed-result",
+      "files": [
+        "src/example/ProrationCalculator.java"
+      ],
+      "commits": {
+        "base": "eda2b5e93cc8e6eababf3c74ebae5844dd01a484",
+        "defect": "78c7c1b4e9eb7a30fd1c437bec108f3ffba762a4",
+        "normal": "2c9efc9721fc0a89c9c23d64f19c945a0ff46264",
+        "fix": "f2c2e28a65bf1665b080afd57b3490772f0dfd4d"
+      },
+      "cases": [
+        {
+          "caseId": "dev-computed:defect",
+          "kind": "defect",
+          "baseSha": "eda2b5e93cc8e6eababf3c74ebae5844dd01a484",
+          "headSha": "78c7c1b4e9eb7a30fd1c437bec108f3ffba762a4"
+        },
+        {
+          "caseId": "dev-computed:normal",
+          "kind": "normal",
+          "baseSha": "eda2b5e93cc8e6eababf3c74ebae5844dd01a484",
+          "headSha": "2c9efc9721fc0a89c9c23d64f19c945a0ff46264"
+        },
+        {
+          "caseId": "dev-computed:fix",
+          "kind": "fix",
+          "baseSha": "78c7c1b4e9eb7a30fd1c437bec108f3ffba762a4",
+          "headSha": "f2c2e28a65bf1665b080afd57b3490772f0dfd4d"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-null",
+      "suite": "acceptance",
+      "leakageGroup": "acc-null",
+      "category": "cross-file-null",
+      "files": [
+        "src/example/CarrierLookup.java",
+        "src/example/DispatchPrinter.java",
+        "src/example/Manifest.java"
+      ],
+      "commits": {
+        "base": "3e48b0b0f1e779a606cb10419a6e50d645a31f66",
+        "defect": "576931fa44c0f438a1f61e28fec694bd2b893a16",
+        "normal": "322e438330080ffd2868147d0ac67fd8bc6afaf2",
+        "fix": "4ae23281266e9b93731a7575b1e4338d9e8e286f"
+      },
+      "cases": [
+        {
+          "caseId": "acc-null:defect",
+          "kind": "defect",
+          "baseSha": "3e48b0b0f1e779a606cb10419a6e50d645a31f66",
+          "headSha": "576931fa44c0f438a1f61e28fec694bd2b893a16"
+        },
+        {
+          "caseId": "acc-null:normal",
+          "kind": "normal",
+          "baseSha": "3e48b0b0f1e779a606cb10419a6e50d645a31f66",
+          "headSha": "322e438330080ffd2868147d0ac67fd8bc6afaf2"
+        },
+        {
+          "caseId": "acc-null:fix",
+          "kind": "fix",
+          "baseSha": "576931fa44c0f438a1f61e28fec694bd2b893a16",
+          "headSha": "4ae23281266e9b93731a7575b1e4338d9e8e286f"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-branch",
+      "suite": "acceptance",
+      "leakageGroup": "acc-branch",
+      "category": "condition-branch",
+      "files": [
+        "src/example/QuotaGate.java"
+      ],
+      "commits": {
+        "base": "f995ead4abd9465ccf3a029cb10a7a68e543783d",
+        "defect": "f48ed2fec520a59d8e67da0e435250e86a76a70b",
+        "normal": "b387ac50df40ee0a1eae029de061620f3e145490",
+        "fix": "54e8ae66ab90798b9ef2833dac98b8e00af348b7"
+      },
+      "cases": [
+        {
+          "caseId": "acc-branch:defect",
+          "kind": "defect",
+          "baseSha": "f995ead4abd9465ccf3a029cb10a7a68e543783d",
+          "headSha": "f48ed2fec520a59d8e67da0e435250e86a76a70b"
+        },
+        {
+          "caseId": "acc-branch:normal",
+          "kind": "normal",
+          "baseSha": "f995ead4abd9465ccf3a029cb10a7a68e543783d",
+          "headSha": "b387ac50df40ee0a1eae029de061620f3e145490"
+        },
+        {
+          "caseId": "acc-branch:fix",
+          "kind": "fix",
+          "baseSha": "f48ed2fec520a59d8e67da0e435250e86a76a70b",
+          "headSha": "54e8ae66ab90798b9ef2833dac98b8e00af348b7"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-compat",
+      "suite": "acceptance",
+      "leakageGroup": "acc-compat",
+      "category": "return-field-compat",
+      "files": [
+        "src/example/PartnerSink.java",
+        "src/example/PaymentStatus.java",
+        "src/example/WebhookEventFormatter.java"
+      ],
+      "commits": {
+        "base": "46e34821cea5aab2d0f842c00d4fb998a6fd26e4",
+        "defect": "249ee8ace833ed2cdd2f0ca823eaf1ee0837b277",
+        "normal": "6fc41a9d6dc209b88761b7280e4c2b55cb51bdda",
+        "fix": "1aabafb5b2e4c3d5e717ec8014e294adab7b5aba"
+      },
+      "cases": [
+        {
+          "caseId": "acc-compat:defect",
+          "kind": "defect",
+          "baseSha": "46e34821cea5aab2d0f842c00d4fb998a6fd26e4",
+          "headSha": "249ee8ace833ed2cdd2f0ca823eaf1ee0837b277"
+        },
+        {
+          "caseId": "acc-compat:normal",
+          "kind": "normal",
+          "baseSha": "46e34821cea5aab2d0f842c00d4fb998a6fd26e4",
+          "headSha": "6fc41a9d6dc209b88761b7280e4c2b55cb51bdda"
+        },
+        {
+          "caseId": "acc-compat:fix",
+          "kind": "fix",
+          "baseSha": "249ee8ace833ed2cdd2f0ca823eaf1ee0837b277",
+          "headSha": "1aabafb5b2e4c3d5e717ec8014e294adab7b5aba"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-computed",
+      "suite": "acceptance",
+      "leakageGroup": "acc-computed",
+      "category": "computed-result",
+      "files": [
+        "src/example/Entry.java",
+        "src/example/FeeLedger.java"
+      ],
+      "commits": {
+        "base": "35e91c0e1506407b46b1299f75f74d85c0b0d5b3",
+        "defect": "808a7ee31bce1220740f3526dcc94c8eaabe8822",
+        "normal": "c31c1b8cc478cea44464c2c8eb76d7aa92315719",
+        "fix": "c6e16333747f64b95516a57b66c87fd8707d4a1a"
+      },
+      "cases": [
+        {
+          "caseId": "acc-computed:defect",
+          "kind": "defect",
+          "baseSha": "35e91c0e1506407b46b1299f75f74d85c0b0d5b3",
+          "headSha": "808a7ee31bce1220740f3526dcc94c8eaabe8822"
+        },
+        {
+          "caseId": "acc-computed:normal",
+          "kind": "normal",
+          "baseSha": "35e91c0e1506407b46b1299f75f74d85c0b0d5b3",
+          "headSha": "c31c1b8cc478cea44464c2c8eb76d7aa92315719"
+        },
+        {
+          "caseId": "acc-computed:fix",
+          "kind": "fix",
+          "baseSha": "808a7ee31bce1220740f3526dcc94c8eaabe8822",
+          "headSha": "c6e16333747f64b95516a57b66c87fd8707d4a1a"
+        }
+      ]
+    }
+  ]
+}

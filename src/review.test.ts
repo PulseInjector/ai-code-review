@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "./model-routing"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -6,7 +7,7 @@ import { createJavaReviewRepository, type JavaReviewCommits } from "./fixtures/j
 import { runReview } from "./review"
 import type { Candidate, Verification } from "./contracts"
 import type { Sha256 } from "./identity"
-import { emptyReadBudget, type RuntimeResult } from "./runtime/contracts"
+import { emptyReadBudget, sumUsage, type RuntimeResult } from "./runtime/contracts"
 
 let root: string
 let repo: string
@@ -20,7 +21,7 @@ afterAll(async () => { await rm(root, { recursive: true, force: true }) })
 
 const configuration = {
   apiKey: "test-key",
-  model: { providerID: "test", baseURL: "https://example.invalid/v1", modelID: "reviewer" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "reviewer" } }),
 }
 const reference = { side: "head", path: "src/example/OrderService.java", startLine: 11, endLine: 11, excerpt: "      return null;" } satisfies Candidate["changeLocation"]
 const candidate: Candidate = {
@@ -29,14 +30,15 @@ const candidate: Candidate = {
 const keep: Verification = { candidateId: "C-1", decision: "keep", reason: "Caller has no guard", evidence: [reference] }
 
 function completed(candidates: Candidate[], verifications: Verification[]): RuntimeResult {
+  const sessions: RuntimeResult["sessions"] = [
+    { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
+    ...Array.from({ length: candidates.length === 0 ? 0 : Math.max(1, Math.ceil(verifications.length / 4)) }, (_, index) => ({ name: index === 0 ? "verify" : `verify-${index}`, status: "complete" as const, text: JSON.stringify({ verifications: verifications.slice(index * 4, index * 4 + 4) }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 })),
+  ]
   return {
     status: "complete",
-    sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      ...Array.from({ length: Math.max(1, Math.ceil(verifications.length / 4)) }, (_, index) => ({ name: index === 0 ? "verify" : `verify-${index}`, status: "complete" as const, text: JSON.stringify({ verifications: verifications.slice(index * 4, index * 4 + 4) }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 })),
-    ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
-    checkpointSequence: 1, submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 },
+    sessions,
+    usage: sumUsage(sessions), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+    checkpointSequence: 1, submissions: [{ name: "discover", sessionId: "session", submission: { kind: "accepted", sessionId: "session", userMessageId: "message", promptDigest: "a".repeat(64) as Sha256 } }],
     requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
@@ -46,7 +48,7 @@ function input(name: string) {
 }
 
 test("writes replayable reports and exact verified evidence from a fixed snapshot", async () => {
-  const run = await runReview(input("complete with spaces"), { configuration, runWorker: async (options) => {
+  const run = await runReview(input("complete with spaces"), { model: () => configuration, runWorker: async (options) => {
     const deadlines = options.phaseDeadlines
     if (deadlines === undefined) throw new Error("the review must pass absolute phase deadlines to the worker")
     expect(deadlines.analysisStopEpochMs).toBeGreaterThan(Date.now())
@@ -71,7 +73,7 @@ test("writes replayable reports and exact verified evidence from a fixed snapsho
 })
 
 test("verification failure retains candidates, usage and stage without publishing", async () => {
-  const run = await runReview(input("missing-verification"), { configuration, runWorker: async () => completed([candidate], []) })
+  const run = await runReview(input("missing-verification"), { model: () => configuration, runWorker: async () => completed([candidate], []) })
   expect(run.artifacts.result.status).toBe("failed")
   expect(run.artifacts.result.issues).toEqual([])
   expect(run.artifacts.result.stageErrors[0]?.stage).toBe("verification")
@@ -85,12 +87,12 @@ test("malformed discovery and out-of-range citations fail in discovery", async (
   const first = malformed.sessions[0]
   if (first?.status !== "complete") throw new Error("invalid test phase")
   first.text = "{invalid JSON"
-  const run = await runReview(input("malformed"), { configuration, runWorker: async () => malformed })
+  const run = await runReview(input("malformed"), { model: () => configuration, runWorker: async () => malformed })
   expect(run.artifacts.result.status).toBe("failed")
   expect(run.artifacts.result.stageErrors[0]?.stage).toBe("discovery")
   expect(JSON.parse(await readFile(join(run.runDirectory, "sessions.json"), "utf8"))[0].text).toBe("{invalid JSON")
   const invalid = { ...candidate, changeLocation: { ...reference, startLine: 99, endLine: 99 } }
-  const invalidRun = await runReview(input("invalid-citation"), { configuration, runWorker: async () => completed([invalid], [keep]) })
+  const invalidRun = await runReview(input("invalid-citation"), { model: () => configuration, runWorker: async () => completed([invalid], [keep]) })
   expect(invalidRun.artifacts.result.status).toBe("failed")
   expect(invalidRun.artifacts.result.stageErrors[0]?.message).toContain("line range")
 })
@@ -99,7 +101,7 @@ test("interrupted verification preserves known discovery candidates and unknown 
   const runtime = completed([candidate], [])
   runtime.sessions.splice(1)
   const failed: RuntimeResult = { ...runtime, status: "timeout", error: "worker exceeded the run deadline", code: "verification-timeout", usage: { kind: "unknown", reason: "active verification usage was not settled" }, cleanup: { hostClosed: false, forced: true } }
-  const run = await runReview(input("timeout"), { configuration, runWorker: async () => failed })
+  const run = await runReview(input("timeout"), { model: () => configuration, runWorker: async () => failed })
   expect(run.artifacts.result.status).toBe("failed")
   expect(run.artifacts.result.stageErrors[0]?.stage).toBe("verification")
   expect(run.artifacts.result.coverage.unverifiedCandidateIds).toEqual(["C-1"])
@@ -111,7 +113,7 @@ test("unknown and pending tool pages mark a review partial", async () => {
   const runtime = completed([candidate], [{ candidateId: "C-1", decision: "unknown", reason: "Caller unavailable", evidence: [] }])
   runtime.readBudget.records.push({ sessionID: "s", callID: "c", tool: "read", path: "head/src/Caller.java", limit: 100,
     status: "completed", returnedBytes: 100, truncated: true, pending: true, nextOffset: 101 })
-  const run = await runReview(input("unknown"), { configuration, runWorker: async () => runtime })
+  const run = await runReview(input("unknown"), { model: () => configuration, runWorker: async () => runtime })
   expect(run.artifacts.result.status).toBe("partial")
   expect(run.artifacts.result.issues).toEqual([])
   expect(run.artifacts.result.coverage.unverifiedCandidateIds).toEqual(["C-1"])
@@ -121,20 +123,20 @@ test("unknown and pending tool pages mark a review partial", async () => {
 test("completed continuation pages do not leave a review partial", async () => {
   const runtime = completed([], [])
   runtime.readBudget.truncated = true
-  const run = await runReview(input("resumed-read"), { configuration, runWorker: async () => runtime })
+  const run = await runReview(input("resumed-read"), { model: () => configuration, runWorker: async () => runtime })
   expect(run.artifacts.result.status).toBe("complete")
 })
 
 test("publication cap and exact duplicates preserve all candidate records", async () => {
   const candidates = Array.from({ length: 7 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `Distinct root cause ${index}` }))
   const verifications = candidates.map(({ id }) => ({ ...keep, candidateId: id }))
-  const run = await runReview(input("cap"), { configuration, runWorker: async () => completed(candidates, verifications) })
+  const run = await runReview(input("cap"), { model: () => configuration, runWorker: async () => completed(candidates, verifications) })
   expect(run.artifacts.result.status).toBe("partial")
   expect(run.artifacts.result.issues).toHaveLength(5)
   expect(run.artifacts.result.coverage.unpublishedCandidateIds).toEqual(["C-6", "C-7"])
   expect(run.artifacts.result.coverage.unverifiedCandidateIds).toEqual([])
   const duplicate = { ...candidate, id: "C-2" }
-  const grouped = await runReview(input("duplicate"), { configuration, runWorker: async () => completed([candidate, duplicate], [keep, { ...keep, candidateId: "C-2" }]) })
+  const grouped = await runReview(input("duplicate"), { model: () => configuration, runWorker: async () => completed([candidate, duplicate], [keep, { ...keep, candidateId: "C-2" }]) })
   expect(grouped.artifacts.result.issues).toHaveLength(1)
   expect(grouped.discovery?.candidates).toHaveLength(2)
 })
@@ -146,4 +148,21 @@ test("no changes skip the model and zero included changes report partial coverag
   const partial = await runReview(input("no-material"), { runWorker, limits: { maxChangedFiles: 0, maxSnapshotBytes: 8388608, maxPatchBytes: 262144 } })
   expect(partial.artifacts.result.status).toBe("partial")
   expect(partial.artifacts.result.coverage.omittedPaths).toContain("src/example/OrderService.java")
+})
+
+test("verified peers survive incomplete specialist coverage as a partial public review", async () => {
+  const run = await runReview(input("partial-specialists"), { discovery: { kind: "forced-specialists" }, model: () => configuration, runWorker: async () => {
+    const result = completed([], [])
+    result.sessions = [
+      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-logic", status: "complete", text: '{"candidates":[]}', usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-contract", status: "timeout", code: "discovery-timeout", error: "deadline", usage: { kind: "unknown", reason: "not settled" } },
+      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ ...keep, candidateId: "B-1" }] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+    ]
+    result.usage = sumUsage(result.sessions)
+    return result
+  } })
+  expect(run.artifacts.result.status).toBe("partial")
+  expect(run.artifacts.result.issues.map(({ candidate }) => candidate.id)).toEqual(["B-1"])
+  expect(run.artifacts.result.coverage.notes.some((note) => note.includes("contract") && note.includes("timeout"))).toBe(true)
 })

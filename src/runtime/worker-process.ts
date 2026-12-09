@@ -1,11 +1,13 @@
+import { specialistSessionName, specialistSessionNameSchema } from "../orchestration"
+import { resolveModelRouting } from "../model-routing"
 import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { z } from "zod"
 import { recoverableFailureCodes } from "../pr-contracts"
 import { assertCleanSystemConfig, assertSeparateDirectories, validateMaterialDirectory } from "./isolation"
 import {
-  defaultReadLimits, modelSchema, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
-  workerInputSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
+  defaultReadLimits, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
+  workerInputSchema, workerInputBaseSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
 import { scaledRequestLimits, stageOffsets } from "../budget-policy"
@@ -13,31 +15,27 @@ export { assertCleanSystemConfig } from "./isolation"
 
 export const RUNTIME_TIMEOUT_MS = 600_000
 const PROGRESS_POLL_MS = 250
-const workerOptionsSchema = workerInputSchema.omit({ configDirectory: true, phaseDeadlines: true }).extend({
+const workerOptionsSchema = workerInputBaseSchema.omit({ configDirectory: true, phaseDeadlines: true }).extend({
+  purpose: z.enum(["verified-review", "eval-discovery-observation"]).default("verified-review"),
   runDirectory: z.string().min(1), apiKey: z.string().trim().min(1),
   timeoutMs: z.int().min(500).max(RUNTIME_TIMEOUT_MS).default(RUNTIME_TIMEOUT_MS),
   cleanupGraceMs: z.int().min(100).max(10_000).default(10_000),
   phaseDeadlines: phaseDeadlinesSchema.optional(),
-  readLimits: workerInputSchema.shape.readLimits.default(defaultReadLimits),
+  readLimits: workerInputBaseSchema.shape.readLimits.default(defaultReadLimits),
 }).refine((input) => input.cleanupGraceMs < input.timeoutMs, "cleanup grace must fit inside the run budget")
 export type WorkerOptions = z.input<typeof workerOptionsSchema>
 
 // The non-secret model identity resolves once at initialization so a zero-request run records
 // its configured model without ever loading the credential.
-export function loadModelIdentity(env: NodeJS.ProcessEnv = process.env) {
-  const model = modelSchema.parse({ providerID: env.REVIEW_MODEL_PROVIDER_ID, baseURL: env.REVIEW_MODEL_BASE_URL, modelID: env.REVIEW_MODEL_ID })
-  return { providerId: model.providerID, modelId: model.modelID }
-}
-
 export function loadModelConfiguration(env: NodeJS.ProcessEnv = process.env) {
-  const model = modelSchema.parse({ providerID: env.REVIEW_MODEL_PROVIDER_ID, baseURL: env.REVIEW_MODEL_BASE_URL, modelID: env.REVIEW_MODEL_ID })
+  const routing = resolveModelRouting({ env })
   const apiKey = z.string().trim().min(1).parse(env.REVIEW_MODEL_API_KEY)
-  return { model, apiKey }
+  return { routing, apiKey }
 }
 
 export function serializeWorkerInput(options: WorkerOptions, phaseDeadlines: PhaseDeadlines): string {
   const { runDirectory, timeoutMs: _timeoutMs, cleanupGraceMs: _cleanupGraceMs, apiKey: _apiKey, phaseDeadlines: _supplied, ...rest } = options
-  return JSON.stringify(workerInputSchema.parse({ ...rest, configDirectory: join(runDirectory, "config"), phaseDeadlines }))
+  return JSON.stringify(workerInputSchema.parse({ ...rest, purpose: options.purpose ?? "verified-review", configDirectory: join(runDirectory, "config"), phaseDeadlines }))
 }
 
 // A caller without a shared budget still gets an ordered plan: the analysis stop keeps the cleanup
@@ -81,15 +79,7 @@ async function readRecord<T>(path: string, signal: AbortSignal, schema: z.ZodTyp
   } catch { return undefined }
 }
 
-const progressSchema = z.union([workerProgressSchema, runtimeResultSchema]).transform((progress): WorkerProgress => {
-  if ("kind" in progress) return progress
-  // Legacy progress used an interrupted run result as its running placeholder.
-  if (progress.status === "interrupted" && progress.code === "run-interrupted") {
-    const { status: _status, code: _code, error: _error, ...record } = progress
-    return { kind: "running", record }
-  }
-  return { kind: "terminal", record: progress }
-})
+const progressSchema = workerProgressSchema
 
 const outcomeStrength = (result: RuntimeResult): number =>
   result.status !== "complete" && !recoverableFailureCodes.has(result.code) ? 2 : 1
@@ -104,6 +94,14 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
   const clock = testing?.clock ?? deadlineClock
   const started = clock.now()
   const options = workerOptionsSchema.parse(rawOptions)
+  const discoverySettled = (record: WorkerProgress["record"] | undefined): boolean => {
+    if (!record) return false
+    if ([...record.sessions, ...record.submissions].some(({ name }) => name === "verify" || name.startsWith("verify-"))) return true
+    if (options.discovery?.plan.kind === "specialists") {
+      return options.discovery.plan.roles.map(specialistSessionName).every((name) => record.sessions.some((session) => session.name === name))
+    }
+    return record.sessions.some(({ name }) => name === "discover")
+  }
   const supplied = options.phaseDeadlines ?? defaultPhaseDeadlines(started, options.timeoutMs, options.cleanupGraceMs)
   const deadlines = { requestLimits: scaledRequestLimits(supplied.finalEpochMs - started), ...supplied }
   const at = (deadline: number, fn: () => void) => clock.schedule(Math.max(0, deadline - clock.now()), fn)
@@ -125,7 +123,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
     // Older workers could settle a phase and then block in cleanup with only a running record.
     // Check nested phase outcomes as well as the top-level outcome; a fatal must not become partial.
     for (const session of record.sessions) {
-      if (session.status !== "complete") {
+      if (session.status !== "complete" && (!specialistSessionNameSchema.safeParse(session.name).success || ["model-auth", "model-config", "model-refusal"].includes(session.code))) {
         const { status, code, error } = session
         terminal = strongerOutcome(terminal, { ...record, status, code, error })
       }
@@ -173,7 +171,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
         if (stopped.aborted) return
         if (observed !== undefined) retain(observed)
         const discovery = observed?.record.phaseDeadlines?.discoveryEpochMs
-        if (!discoveryArmed && observed?.kind === "running" && discovery != null && discovery < deadlines.analysisStopEpochMs && !observed.record.sessions.some(({ name }) => name === "discover")) {
+        if (!discoveryArmed && observed?.kind === "running" && discovery != null && discovery < deadlines.analysisStopEpochMs && !discoverySettled(observed.record)) {
           discoveryArmed = true
           timers.push(at(discovery, () => stopGroup(worker.pid, "SIGUSR2")))
         }
@@ -191,7 +189,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
     const settled = terminal
     if (settled) result = settled
     else if (forced || analysisElapsed) {
-      const discoveryPending = best?.phaseDeadlines?.discoveryEpochMs != null && !best.sessions.some(({ name }) => name === "discover")
+      const discoveryPending = best?.phaseDeadlines?.discoveryEpochMs != null && !discoverySettled(best)
       const code = discoveryPending ? "discovery-timeout" : "verification-timeout"
       const error = "worker exceeded the analysis deadline"
       result = { ...runtimeFailure(error, "timeout", forced, code), ...best, status: "timeout", error, code }

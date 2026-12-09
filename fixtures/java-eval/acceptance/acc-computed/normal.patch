@@ -1,0 +1,22 @@
+diff --git a/src/example/FeeLedger.java b/src/example/FeeLedger.java
+--- a/src/example/FeeLedger.java
++++ b/src/example/FeeLedger.java
+@@ -1,10 +1,8 @@
+-package example;
+-
+-import java.util.List;
+-public final class FeeLedger {
+-  public long netSettlementCents(List<Entry> entries) {
+-    long net = 0;
+-    for (Entry entry : entries) net += entry.cents();
+-    return net;
+-  }
+-}
++package example;
++
++import java.util.List;
++public final class FeeLedger {
++  public long netSettlementCents(List<Entry> entries) {
++    return entries.stream().mapToLong(Entry::cents).sum();
++  }
++}

@@ -96,6 +96,8 @@ export function createRunArtifacts(options: {
     ...context.coverage.omittedPaths.map((path) => `${path}: ${context.files.find((file) => file.path === path && !file.included)?.reason ?? "not included"}.`),
     ...(discovery?.unknownCandidateIds.length ? [`Verification was inconclusive for: ${discovery.unknownCandidateIds.join(", ")}.`] : []),
     ...(discovery?.unreportedCandidateIds.length ? [`Verified findings exceeded the publication limit: ${discovery.unreportedCandidateIds.join(", ")}.`] : []),
+    ...(discovery?.merge?.incompleteRoles.map(({ role, cause }) => `Specialist ${role} was incomplete: ${cause}.`) ?? []),
+    ...(discovery?.merge?.dispositions.some(({ kind }) => kind === "candidate-cap") ? ["Specialist discovery exceeded the eight-candidate admission cap."] : []),
     ...(runtime?.readBudget.records.filter((record) => record.pending).map((record) => `Uncovered tool request: ${record.tool} ${record.path}${record.nextOffset ? `; next offset ${record.nextOffset}` : ""}.`) ?? []),
     ...(runtime?.readBudget.exhausted ? ["The tool read budget was exhausted."] : []),
   ]
@@ -138,9 +140,12 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
   files: Array<[string, string]>
 }): Promise<boolean> {
   const runtime = options.discovery?.runtime ?? options.runtime
+  const discoveryIds = new Set([...(runtime?.sessions.filter(({ name }) => name === "discover" || name.startsWith("discover-")).flatMap(({ sessionID }) => sessionID ? [sessionID] : []) ?? []), ...(runtime?.submissions.filter(({ name }) => name === "discover" || name.startsWith("discover-")).map(({ sessionId }) => sessionId) ?? [])])
+  const discoveryReadBytes = runtime?.readBudget.records.filter(({ sessionID }) => discoveryIds.has(sessionID)).reduce((sum, { returnedBytes }) => sum + returnedBytes, 0) ?? 0
+  const verificationReadBytes = Math.max(0, (runtime?.readBudget.consumedBytes ?? 0) - discoveryReadBytes)
   const requestEvidence = {
     requests: runtime?.requests ?? { records: [], capped: false, unavailable: true },
-    submission: runtime?.submission ?? { kind: "not-submitted" },
+    submissions: runtime?.submissions ?? [],
     phaseDeadlines: runtime?.phaseDeadlines ?? null,
     checkpointSequence: runtime?.checkpointSequence ?? 0,
   }
@@ -148,16 +153,17 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     ...options.files,
     ["report.md", renderMarkdown(result)],
     ["coverage.json", `${JSON.stringify(result.coverage, null, 2)}\n`],
-    ["timing.json", `${JSON.stringify({ ...options.timing, durationMs: result.durationMs, phases: runtime?.sessions.map(({ name, durationMs }) => ({ name, durationMs: durationMs ?? null })) ?? [] }, null, 2)}\n`],
+    ["timing.json", `${JSON.stringify({ ...options.timing, durationMs: result.durationMs, wallMs: result.durationMs, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, phases: runtime?.sessions.map(({ name, durationMs }) => ({ name, durationMs: durationMs ?? null })) ?? [] }, null, 2)}\n`],
     ["versions.json", `${JSON.stringify(result.versions, null, 2)}\n`],
+    ["discovery-merge.json", `${JSON.stringify(options.discovery?.merge ?? null, null, 2)}\n`],
     ["candidates.json", `${JSON.stringify(options.discovery?.candidates ?? options.candidates ?? [], null, 2)}\n`],
     ["verifications.json", `${JSON.stringify(options.discovery?.verifications ?? options.verifications ?? [], null, 2)}\n`],
-    ["tool-trace.json", `${JSON.stringify({ ...(runtime?.readBudget ?? { records: [], unavailable: true }), ...requestEvidence }, null, 2)}\n`],
+    ["tool-trace.json", `${JSON.stringify({ ...(runtime?.readBudget ?? { records: [], unavailable: true }), discoveryReadBytes, verificationReadBytes, ...requestEvidence }, null, 2)}\n`],
     // The request ledger is trace evidence: no request that reached the policy hooks is dropped,
     // and the cap that stopped further requests is recorded instead of hidden.
     ["requests.json", `${JSON.stringify(requestEvidence, null, 2)}\n`],
     ["sessions.json", `${JSON.stringify(runtime?.sessions ?? [], null, 2)}\n`],
-    ["usage.json", `${JSON.stringify(result.usage, null, 2)}\n`],
+    ["usage.json", `${JSON.stringify({ ...result.usage, phases: runtime?.sessions.map(({ name, modelId, usage }) => ({ phase: name, modelId: modelId ?? null, usage })) ?? [] }, null, 2)}\n`],
     ["cleanup.json", `${JSON.stringify(runtime?.cleanup ?? { hostClosed: false, forced: false, notStarted: true }, null, 2)}\n`],
     ["result.json", `${JSON.stringify(result, null, 2)}\n`],
   ]

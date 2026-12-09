@@ -1,4 +1,6 @@
+import { plannedDiscoverySchema, specialistSchema } from "../orchestration"
 import { isAbsolute } from "node:path"
+import { modelRoutingSchema } from "../model-routing"
 import { z } from "zod"
 import { digestSchema, instantSchema } from "../identity"
 import { failureCodeSchema } from "../pr-contracts"
@@ -75,31 +77,30 @@ export const readLimitsSchema = z.strictObject({
   totalBytes: z.int().min(256).max(512 * 1024).default(512 * 1024),
   maxLines: z.int().min(1).max(100).default(100),
 })
-export const modelSchema = z.strictObject({
-  providerID: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u),
-  baseURL: z.url().refine((value) => {
-    const url = new URL(value)
-    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash
-  }, "expected an HTTP(S) endpoint without credentials, query, or fragment"),
-  modelID: z.string().trim().min(1).max(256),
-})
-export const promptSchema = z.strictObject({ name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u), text: z.string().min(1).max(256 * 1024) })
+export const promptSchema = z.strictObject({ name: z.string().refine((value) => ["discover", "verify", "smoke"].includes(value), "unsupported worker prompt"), text: z.string().min(1).max(256 * 1024) })
 export const phaseValidationSchema = z.strictObject({
   changedHeadPaths: z.array(z.string().min(1)),
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
   retainedFindingIds: z.array(z.string()).optional(),
   matchInputComplete: z.boolean().optional(),
 })
-export const workerInputSchema = z.strictObject({
-  model: modelSchema,
+export const workerInputBaseSchema = z.strictObject({
+  routing: modelRoutingSchema,
   materialDirectory: absolutePath,
   configDirectory: absolutePath,
   phaseDeadlines: phaseDeadlinesSchema,
   readLimits: readLimitsSchema,
   prompts: z.array(promptSchema).max(2),
+  discovery: z.strictObject({ plan: plannedDiscoverySchema, snapshot: snapshotSchema,
+    jobs: z.array(z.strictObject({ role: specialistSchema, text: z.string().min(1).max(256 * 1024) })).max(3),
+  }).refine(({ plan, jobs }) => plan.kind === "specialists" ? jobs.length === plan.roles.length && jobs.every(({ role }, index) => role === plan.roles[index]) : jobs.length === 0, "discovery jobs must match the plan").optional(),
   recheck: z.strictObject({ snapshot: snapshotSchema, due: z.array(findingSchema), prompt: z.string().min(1).max(256 * 1024) }).optional(),
   phaseValidation: phaseValidationSchema.optional(),
 })
+export const workerInputSchema = z.discriminatedUnion("purpose", [
+  workerInputBaseSchema.extend({ purpose: z.literal("verified-review") }),
+  workerInputBaseSchema.extend({ purpose: z.literal("eval-discovery-observation"), prompts: z.tuple([promptSchema.extend({ name: z.literal("discover") })]), recheck: z.never().optional() }),
+])
 export const usageSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("known"), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
   z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1) }),
@@ -124,7 +125,7 @@ export const outputSubmissionTraceSchema = z.strictObject({
 })
 export type OutputSubmissionTrace = z.infer<typeof outputSubmissionTraceSchema>
 const phaseCommon = {
-  name: z.string(), sessionID: z.string().optional(), usage: usageSchema, durationMs: z.int().nonnegative().optional(),
+  name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: usageSchema, durationMs: z.int().nonnegative().optional(),
   outputSubmissions: outputSubmissionTraceSchema.optional(),
 }
 export const phaseResultSchema = z.discriminatedUnion("status", [
@@ -147,7 +148,7 @@ const runCommon = {
   // The progress record is one atomic file, so a monotonically increasing sequence inside each
   // written value lets the parent prove which complete record is the latest.
   checkpointSequence: z.int().nonnegative(),
-  submission: submissionSchema,
+  submissions: z.array(z.strictObject({ name: z.string(), sessionId: z.string(), submission: submissionSchema })).max(16),
   requests: requestLedgerSchema,
   // The progress record always echoes the concrete phase deadlines, including the discovery
   // deadline once discovery starts. A fallback result built before the worker reported anything
@@ -171,7 +172,6 @@ export const workerProgressSchema = z.discriminatedUnion("kind", [
 export type ReadLimits = z.infer<typeof readLimitsSchema>
 export type ReadRecord = z.infer<typeof readRecordSchema>
 export type ReadBudget = z.infer<typeof readBudgetSchema>
-export type ModelConfiguration = z.infer<typeof modelSchema>
 export type WorkerInput = z.infer<typeof workerInputSchema>
 export type PhaseValidation = z.infer<typeof phaseValidationSchema>
 export type RuntimeResult = z.infer<typeof runtimeResultSchema>
@@ -202,6 +202,6 @@ export function runtimeFailure(
   return {
     status, error, code, sessions: [], usage: unknownUsage("worker usage was not settled"),
     readBudget: emptyReadBudget(), cleanup: { hostClosed: false, forced },
-    checkpointSequence: 0, submission: { kind: "not-submitted" }, requests: emptyRequestLedger(), phaseDeadlines: null,
+    checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
   }
 }

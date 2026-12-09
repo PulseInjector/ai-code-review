@@ -1,0 +1,43 @@
+diff --git a/src/example/CarrierLookup.java b/src/example/CarrierLookup.java
+--- a/src/example/CarrierLookup.java
++++ b/src/example/CarrierLookup.java
+@@ -1,9 +1,9 @@
+-package example;
+-
+-import java.util.Map;
+-public final class CarrierLookup {
+-  private final Map<String, Manifest> manifests = Map.of("BX", new Manifest("BX", 250));
+-  public Manifest findManifest(String code) {
+-    return manifests.getOrDefault(code, Manifest.EMPTY);
+-  }
+-}
++package example;
++
++import java.util.Map;
++public final class CarrierLookup {
++  private final Map<String, Manifest> manifests = Map.of("BX", new Manifest("BX", 250));
++  public Manifest findManifest(String code) {
++    return manifests.get(code);
++  }
++}
+diff --git a/src/example/DispatchPrinter.java b/src/example/DispatchPrinter.java
+--- a/src/example/DispatchPrinter.java
++++ b/src/example/DispatchPrinter.java
+@@ -1,8 +1,9 @@
+-package example;
+-
+-public final class DispatchPrinter {
+-  public String print(String code) {
+-    Manifest manifest = new CarrierLookup().findManifest(code);
+-    return manifest.code() + ":" + manifest.weightGrams() + "g";
+-  }
+-}
++package example;
++
++public final class DispatchPrinter {
++  public String print(String code) {
++    Manifest manifest = new CarrierLookup().findManifest(code);
++    if (manifest == null) return "UNKNOWN:0g";
++    return manifest.code() + ":" + manifest.weightGrams() + "g";
++  }
++}

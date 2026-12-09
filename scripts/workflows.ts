@@ -20,6 +20,12 @@ on:
       model-id:
         type: string
         required: true
+      verification-model-id:
+        type: string
+        default: ''
+      automatic-follow-up-limit:
+        type: string
+        default: '2'
     secrets:
       model-api-key:
         required: true
@@ -35,6 +41,8 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
+    outputs:
+      admission: \${{ steps.review.outputs.admission }}
     steps:
       - name: Review current PR
         id: review
@@ -43,6 +51,8 @@ jobs:
           mode: review
           config: \${{ inputs.config }}
           pr: \${{ inputs.pr }}
+          verification-model-id: \${{ inputs.verification-model-id }}
+          automatic-follow-up-limit: \${{ inputs.automatic-follow-up-limit }}
           model-api-key: \${{ secrets.model-api-key }}
         env:
           GITHUB_TOKEN: \${{ github.token }}
@@ -50,7 +60,7 @@ jobs:
           REVIEW_MODEL_BASE_URL: \${{ inputs.model-base-url }}
           REVIEW_MODEL_ID: \${{ inputs.model-id }}
       - name: Upload publication handoff
-        if: \${{ always() && !cancelled() }}
+        if: \${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}
         id: handoff
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -59,7 +69,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Upload replay evidence
-        if: \${{ always() && !cancelled() }}
+        if: \${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ai-code-review-replay-\${{ github.run_id }}-\${{ github.run_attempt }}
@@ -68,7 +78,7 @@ jobs:
           retention-days: 7
   publish:
     needs: review
-    if: \${{ always() && !cancelled() }}
+    if: \${{ always() && !cancelled() && needs.review.outputs.admission != 'pause' && needs.review.outputs.admission != 'ignore' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     permissions:
@@ -109,7 +119,9 @@ export function renderCallerWorkflow(workflowCommit: GitSha): string {
   return `name: Code review
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr:
@@ -122,9 +134,14 @@ permissions:
   actions: read
 jobs:
   review:
+    if: >-
+      \${{ github.event_name != 'issue_comment' ||
+          (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&
+           contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+           (github.event.comment.body == '/ai-review' || github.event.comment.body == '/ai-review run')) }}
     uses: PulseInjector/ai-code-review/.github/workflows/review.yml@${workflowCommit}
     with:
-      pr: \${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || inputs.pr }}
+      pr: \${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}
       config: review.config.json
       model-provider-id: \${{ vars.REVIEW_MODEL_PROVIDER_ID }}
       model-base-url: \${{ vars.REVIEW_MODEL_BASE_URL }}

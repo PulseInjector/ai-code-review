@@ -1,0 +1,362 @@
+{
+  "reviewFrames": [
+    {
+      "version": 1,
+      "writerId": "10000000-0000-4000-8000-000000000003",
+      "sequence": 0,
+      "operationId": "10000000-0000-4000-8000-000000000010",
+      "event": {
+        "kind": "run-finished",
+        "evidence": {
+          "runId": "10000000-0000-4000-8000-000000000002",
+          "at": "2026-12-07T00:00:00Z",
+          "repository": {
+            "path": "/frozen-c4"
+          },
+          "result": {
+            "runId": "10000000-0000-4000-8000-000000000002",
+            "snapshot": {
+              "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "mergeBaseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "scope": {
+              "kind": "full",
+              "fromSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "toSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "priorCheckpointHead": null,
+              "reviewFingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "fallbackReason": "no-checkpoint",
+              "diagnostics": [
+                "no-checkpoint"
+              ]
+            },
+            "status": "complete",
+            "issues": [
+              {
+                "candidate": {
+                  "id": "C-1",
+                  "changeLocation": {
+                    "side": "head",
+                    "path": "A.java",
+                    "startLine": 1,
+                    "endLine": 1,
+                    "excerpt": "broken();"
+                  },
+                  "trigger": "trigger",
+                  "consequence": "failure",
+                  "rootCause": "cause",
+                  "citations": [
+                    {
+                      "side": "head",
+                      "path": "A.java",
+                      "startLine": 1,
+                      "endLine": 1,
+                      "excerpt": "broken();"
+                    }
+                  ]
+                },
+                "verification": {
+                  "candidateId": "C-1",
+                  "reason": "source confirms the failure",
+                  "decision": "keep",
+                  "evidence": [
+                    {
+                      "side": "head",
+                      "path": "A.java",
+                      "startLine": 1,
+                      "endLine": 1,
+                      "excerpt": "broken();"
+                    }
+                  ],
+                  "match": {
+                    "kind": "existing",
+                    "findingId": "Gdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-1",
+                    "reason": "same root"
+                  }
+                }
+              }
+            ],
+            "coverage": {
+              "includedPaths": [
+                "A.java"
+              ],
+              "omittedPaths": [],
+              "unverifiedCandidateIds": [],
+              "notes": []
+            },
+            "stageErrors": [],
+            "usage": {
+              "kind": "known",
+              "inputTokens": 10,
+              "outputTokens": 5
+            },
+            "versions": {
+              "program": "frozen-c4",
+              "sdk": "2.2.7",
+              "config": "config-v1",
+              "discoverPrompt": "discovery-v1",
+              "verifyPrompt": "verification-v1"
+            },
+            "durationMs": 100
+          },
+          "resultDigest": "6c09421e453917345ab9be0275159b85cda40045a70041ea16d09436c684295a",
+          "candidates": [
+            {
+              "id": "C-1",
+              "changeLocation": {
+                "side": "head",
+                "path": "A.java",
+                "startLine": 1,
+                "endLine": 1,
+                "excerpt": "broken();"
+              },
+              "trigger": "trigger",
+              "consequence": "failure",
+              "rootCause": "cause",
+              "citations": [
+                {
+                  "side": "head",
+                  "path": "A.java",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "excerpt": "broken();"
+                }
+              ]
+            }
+          ],
+          "verifications": [
+            {
+              "candidateId": "C-1",
+              "reason": "source confirms the failure",
+              "decision": "keep",
+              "evidence": [
+                {
+                  "side": "head",
+                  "path": "A.java",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "excerpt": "broken();"
+                }
+              ],
+              "match": {
+                "kind": "existing",
+                "findingId": "Gdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-1",
+                "reason": "same root"
+              }
+            }
+          ],
+          "configuration": {},
+          "timing": {},
+          "sessions": [],
+          "terminalFailure": "none"
+        }
+      },
+      "redacted": false,
+      "originalDigest": "6d2419ac330da6643c24c00e6a08001e14ff024a5b63ef999e6f3c3a2fb1d49d",
+      "digest": "190efd4ea15da7a1149bee1fe47a60d9637ecf0aada102ed58cb9f86f20766a5"
+    }
+  ],
+  "evalFrames": [
+    {
+      "version": 1,
+      "writerId": "10000000-0000-4000-8000-000000000003",
+      "sequence": 0,
+      "operationId": "10000000-0000-4000-8000-000000000010",
+      "event": {
+        "kind": "batch-started",
+        "batch": {
+          "schemaVersion": 1,
+          "batchId": "10000000-0000-4000-8000-000000000001",
+          "at": "2026-12-07T00:00:00Z",
+          "suite": "dev",
+          "viewsDirectory": "/nonexistent-frozen-c4-v1",
+          "truthDigest": "361ae0a27c3e88e476f02e3601de933a11d0cecc4b8756d5a538fc1ed2048fbf",
+          "config": {
+            "schemaVersion": 1,
+            "experiment": "standard",
+            "repeats": 3,
+            "rules": {
+              "minPrecisionGain": 0,
+              "maxRecallDrop": 0,
+              "maxWallRatio": 1,
+              "maxTokenRatio": 1
+            }
+          },
+          "configDigest": "5cbdba8429d90adcfc54a6b6d9719f114de67a0cef0664d8562fdc3014605f06",
+          "prices": {
+            "schemaVersion": 1,
+            "entries": []
+          },
+          "schedule": [
+            {
+              "observationId": "89121c40a5b6155078e8af2d8e64019a6d231a57c262eca4c401d8cf7c906e72",
+              "caseId": "defect",
+              "familyId": "family",
+              "repeat": 1,
+              "arm": "standard",
+              "normal": false,
+              "roots": [
+                {
+                  "rootId": "root-1",
+                  "impact": "high-functional",
+                  "businessRule": "rule",
+                  "trigger": "trigger",
+                  "rootCause": "cause",
+                  "consequence": "failure",
+                  "paths": [
+                    "A.java"
+                  ]
+                }
+              ],
+              "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ],
+          "provenance": {
+            "gitRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "dirtyWorktree": false,
+            "programDigest": "7ab0093c811e66787a8be6ea7d5f550b49f321e50472ddcc2ce74054c8941bd1",
+            "promptDigests": {
+              "discovery": "4daa7dffc356eadc7443662af3e94a4f696b035ffaf7cb79fde22bcab25b2e3e",
+              "verification": "898c74c2eed0452b1e51e567f237c37f1caa1e52f747466d56e76e15d07dc331"
+            },
+            "model": {
+              "providerId": "local",
+              "modelId": "model",
+              "endpoint": "http://localhost/v1"
+            },
+            "budgetPolicy": "segment-3-budget-v1",
+            "acceptance": "not-applicable"
+          }
+        }
+      },
+      "redacted": false,
+      "originalDigest": "a674d2356b8615acc5872f418ef0affddb1555aba1b63358f575be874650ccea",
+      "digest": "6d9541a84866814ce72b1d4acf5c8b159a20ac1e37628d8e29f6f4dfda6c3b22"
+    },
+    {
+      "version": 1,
+      "writerId": "10000000-0000-4000-8000-000000000003",
+      "sequence": 1,
+      "operationId": "10000000-0000-4000-8000-000000000011",
+      "event": {
+        "kind": "observation-finished",
+        "observation": {
+          "batchId": "10000000-0000-4000-8000-000000000001",
+          "observationId": "89121c40a5b6155078e8af2d8e64019a6d231a57c262eca4c401d8cf7c906e72",
+          "at": "2026-12-07T00:00:00Z",
+          "physicalRunId": "10000000-0000-4000-8000-000000000002",
+          "status": "complete",
+          "failureCode": null,
+          "candidates": [
+            {
+              "id": "C-1",
+              "changeLocation": {
+                "side": "head",
+                "path": "A.java",
+                "startLine": 1,
+                "endLine": 1,
+                "excerpt": "broken();"
+              },
+              "trigger": "trigger",
+              "consequence": "failure",
+              "rootCause": "cause",
+              "citations": [
+                {
+                  "side": "head",
+                  "path": "A.java",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "excerpt": "broken();"
+                }
+              ]
+            }
+          ],
+          "verifications": [
+            {
+              "candidateId": "C-1",
+              "reason": "source confirms the failure",
+              "decision": "keep",
+              "evidence": [
+                {
+                  "side": "head",
+                  "path": "A.java",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "excerpt": "broken();"
+                }
+              ],
+              "match": {
+                "kind": "existing",
+                "findingId": "Gdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd-1",
+                "reason": "same root"
+              }
+            }
+          ],
+          "displayedIds": [
+            "C-1"
+          ],
+          "duplicateIds": [],
+          "cappedIds": [],
+          "candidateCap": [],
+          "candidateDigest": "e84846833b629c487b165e7fdea6750a7b390592d010a17133cac379c1ec54c9",
+          "wallMs": 100,
+          "sessionWorkMs": 80,
+          "stages": [
+            {
+              "stage": "discover",
+              "ms": 80
+            }
+          ],
+          "usage": {
+            "kind": "known",
+            "inputTokens": 10,
+            "outputTokens": 5
+          },
+          "physicalUsage": {
+            "kind": "known",
+            "inputTokens": 10,
+            "outputTokens": 5
+          },
+          "evidence": {
+            "sessions": [],
+            "readBudget": null
+          },
+          "rechecks": [],
+          "digest": "22ef01976d430d5eec775158cbd6a1c88f0c0a28d473952cb75163c89e22aa0d"
+        }
+      },
+      "redacted": false,
+      "originalDigest": "a0d60e7982170dac6b706585d5acb023e3353b05b89dbc7ff7b61a547e0e66e1",
+      "digest": "85acac35b7c8e13d3fe3d6fc95d5d6b7a739fa508f258cdf39dd11dd50dab7d3"
+    },
+    {
+      "version": 1,
+      "writerId": "10000000-0000-4000-8000-000000000003",
+      "sequence": 2,
+      "operationId": "10000000-0000-4000-8000-000000000012",
+      "event": {
+        "kind": "judgement",
+        "judgement": {
+          "judgementId": "10000000-0000-4000-8000-000000000004",
+          "batchId": "10000000-0000-4000-8000-000000000001",
+          "observationId": "89121c40a5b6155078e8af2d8e64019a6d231a57c262eca4c401d8cf7c906e72",
+          "observationDigest": "22ef01976d430d5eec775158cbd6a1c88f0c0a28d473952cb75163c89e22aa0d",
+          "candidateId": "C-1",
+          "predecessors": [],
+          "decision": "tp",
+          "rootId": "root-1",
+          "knownInFrozenTruth": true,
+          "actor": "maintainer",
+          "reason": "oracle and source",
+          "at": "2026-12-07T00:00:00Z"
+        }
+      },
+      "redacted": false,
+      "originalDigest": "aa2c1b7fc88ad70e9b3ea30bd5de917c2dbb59a9cd769b8c7760404ddc3e888e",
+      "digest": "de5a31ac9bcd70680a6289ccdc3565e7603d86127ce0504ea39d58969a9933f1"
+    }
+  ],
+  "inputsDigest": "1acf20123095be1ef7b2cc9c65e387208998df1663aa6a6d13b497f81cc75102"
+}

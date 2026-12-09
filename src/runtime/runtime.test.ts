@@ -1,3 +1,4 @@
+import { resolveModelRouting } from "../model-routing"
 import { describe, expect, test } from "bun:test"
 import { applyReadBudget, clampReadLimit } from "./context-limits"
 import { emptyReadBudget, defaultReadLimits, workerInputSchema } from "./contracts"
@@ -9,7 +10,7 @@ import { OpenCode } from "@opencode/sdk"
 import type { Submission, WorkerProgress } from "./contracts"
 
 const config: WorkerOptions = {
-  model: { providerID: "local-model", baseURL: "http://127.0.0.1:8080/v1", modelID: "model-a" },
+  routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local-model", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:8080/v1", REVIEW_MODEL_ID: "model-a" } }),
   apiKey: "secret-sentinel", runDirectory: "/tmp/review-runtime", materialDirectory: "/tmp/review-material", timeoutMs: 300_000,
   readLimits: defaultReadLimits, prompts: [{ name: "discover", text: "Review this snapshot" }, { name: "verify", text: "Check each candidate" }],
 }
@@ -71,7 +72,7 @@ describe("controlled model runtime", () => {
     expect(env).toEqual({ ...buildWorkerEnvironment(config, {}), ...proxy })
   })
   test("accepts the existing four-field provider configuration and rejects credentials in endpoint URLs", () => {
-    expect(loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "axonhub", REVIEW_MODEL_BASE_URL: "https://example.com/v1", REVIEW_MODEL_ID: "vendor/model", REVIEW_MODEL_API_KEY: "key" }).model.providerID).toBe("axonhub")
+    expect(loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "axonhub", REVIEW_MODEL_BASE_URL: "https://example.com/v1", REVIEW_MODEL_ID: "vendor/model", REVIEW_MODEL_API_KEY: "key" }).routing.discovery.providerId).toBe("axonhub")
     expect(() => loadModelConfiguration({})).toThrow()
     expect(() => loadModelConfiguration({ REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "https://user:password@example.com", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "key" })).toThrow()
   })
@@ -292,6 +293,90 @@ describe("controlled model runtime", () => {
   })
 })
 
+test("pins the OpenAI-compatible package on the provider and both configured models", async () => {
+  const routing = resolveModelRouting({ env: {
+    REVIEW_MODEL_PROVIDER_ID: "opencode-go", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/inference/go/openai/v1",
+    REVIEW_MODEL_ID: "claude-haiku-5-5", REVIEW_VERIFICATION_MODEL_ID: "qwen3.8-flash",
+  } })
+  const input = workerInputSchema.parse(JSON.parse(serializeWorkerInput({ ...config, routing }, workerPhaseDeadlines(createBudget(systemClock, 300_000)))))
+  const previousKey = process.env.OPENAI_API_KEY
+  let content: unknown
+  try {
+    process.env.OPENAI_API_KEY = "model-package-test-key"
+    await runRuntime(input, new AbortController().signal, () => {}, undefined, async (options) => {
+      content = JSON.parse(options?.config?.content ?? "{}")
+      throw new Error("stop after capturing the isolated provider configuration")
+    })
+    expect(content).toMatchObject({ providers: { "opencode-go": {
+      package: "aisdk:@ai-sdk/openai-compatible",
+      models: {
+        "claude-haiku-5-5": { package: "aisdk:@ai-sdk/openai-compatible" },
+        "qwen3.8-flash": { package: "aisdk:@ai-sdk/openai-compatible" },
+      },
+    } } })
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = previousKey
+  }
+})
+
+test.each([
+  { input: 7, output: 11, reasoning: 19, cache: { read: 13, write: 17 }, expectedInput: 37, expectedOutput: 30 },
+  { input: 0, output: 0, reasoning: 19, cache: { read: 13, write: 17 }, expectedInput: 30, expectedOutput: 19 },
+])("a colliding catalog model uses chat completions and counts cached input and reasoning output ($input uncached)", async (tokens) => {
+  const { mkdtemp, mkdir, rm } = await import("node:fs/promises")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const root = await mkdtemp(join(tmpdir(), "review-model-package-"))
+  const paths: string[] = []
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const path = new URL(request.url).pathname
+    paths.push(path)
+    if (request.method !== "POST" || path !== "/inference/go/openai/v1/chat/completions") return new Response(null, { status: 404 })
+    const chunk = (delta: unknown, finish: string | null) => `data: ${JSON.stringify({
+      id: "catalog-collision", object: "chat.completion.chunk", created: 0, model: "claude-haiku-5-5",
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    })}\n\n`
+    return new Response(chunk({ content: "OK" }, null) + chunk({}, "stop") + "data: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    })
+  } })
+  const previousKey = process.env.OPENAI_API_KEY
+  try {
+    const materialDirectory = join(root, "material")
+    const configDirectory = join(root, "config")
+    await mkdir(materialDirectory)
+    await mkdir(configDirectory)
+    process.env.OPENAI_API_KEY = "catalog-collision-test-key"
+    const routing = resolveModelRouting({ env: {
+      REVIEW_MODEL_PROVIDER_ID: "opencode-go", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/inference/go/openai/v1`,
+      REVIEW_MODEL_ID: "claude-haiku-5-5",
+    } })
+    const input = workerInputSchema.parse(JSON.parse(serializeWorkerInput({
+      ...config, routing, materialDirectory, runDirectory: root, prompts: [{ name: "smoke", text: "Reply with OK. Do not use tools." }],
+    }, workerPhaseDeadlines(createBudget(systemClock, 60_000)))))
+    const result = await runRuntime(input, AbortSignal.timeout(20_000), () => {}, undefined, async (options) => {
+      const host = await OpenCode.create(options)
+      return { ...host, sessions: { ...host.sessions, get: async (request) => ({
+        ...await host.sessions.get(request),
+        tokens: { input: tokens.input, output: tokens.output, reasoning: tokens.reasoning, cache: tokens.cache },
+      }) } }
+    })
+    expect(paths).toEqual(["/inference/go/openai/v1/chat/completions"])
+    expect(paths.filter((path) => path.endsWith("/messages"))).toHaveLength(0)
+    expect(result.status).toBe("complete")
+    expect(result.sessions[0]).toMatchObject({ status: "complete", text: "OK" })
+    expect(result.sessions[0]?.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
+    expect(result.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
+    expect(result.cleanup.hostClosed).toBe(true)
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = previousKey
+    await server.stop(true)
+    await rm(root, { recursive: true, force: true })
+  }
+}, 30_000)
+
 test("an initialization that reaches the preparation deadline is cut off with runtime-init", async () => {
   // A real in-process SDK boot raced against an already-passed preparation cap: the timer wins
   // before the host can finish starting, and the abandoned host closes when it settles later.
@@ -307,7 +392,8 @@ test("an initialization that reaches the preparation deadline is cut off with ru
   process.env.OPENAI_API_KEY = "init-deadline-key"
   try {
     const input = workerInputSchema.parse({
-      model: { providerID: "scripted", baseURL: "http://127.0.0.1:9/v1", modelID: "scripted-model" },
+      purpose: "verified-review",
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "scripted-model" } }),
       materialDirectory,
       configDirectory,
       phaseDeadlines: {
@@ -376,3 +462,13 @@ test("a fatal setup outcome is durable before the SDK host closes", async () => 
     await rm(root, { recursive: true, force: true })
   }
 }, 15_000)
+
+test("the shared read arbiter admits the exact 512 KiB boundary and no byte beyond it", async () => {
+  const budget = emptyReadBudget()
+  const chunk = "x".repeat(32 * 1024)
+  const delivered = await Promise.all(Array.from({ length: 16 }, async () => applyReadBudget(chunk, defaultReadLimits, budget)))
+  expect(delivered.reduce((sum, value) => sum + Buffer.byteLength(value), 0)).toBe(512 * 1024)
+  expect(budget.consumedBytes).toBe(512 * 1024)
+  expect(budget.exhausted).toBe(true)
+  expect(applyReadBudget("one byte too many", defaultReadLimits, budget)).toBe("")
+})

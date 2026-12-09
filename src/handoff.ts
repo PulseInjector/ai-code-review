@@ -1,6 +1,7 @@
+import { modelRoutingSchema, type ModelRouting } from "./model-routing"
 import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
 import { buildStateProposal, stateProposalSchema, stateCoreSchema, commentReceiptSchema, type StateProposal } from "./state"
-import { createReviewFingerprint, normalizeCredentialFreeEndpoint } from "./state"
+import { createReviewFingerprint } from "./state"
 import { reviewFingerprintInputSchema, type ReviewFingerprintInput } from "./scope"
 import { canonicalJson, hashJson } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
@@ -51,12 +52,6 @@ export const configRecordSchema = z.discriminatedUnion("kind", [
   }),
 ])
 
-export const modelRecordSchema = z.strictObject({
-  providerId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
-  modelId: z.string().trim().min(1).max(256),
-  endpoint: z.string().transform(normalizeCredentialFreeEndpoint),
-})
-
 export const backupReceiptSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("absent") }),
   z.strictObject({ kind: z.literal("captured"), commentId: commentIdSchema, bodyDigest: digestSchema, updatedAt: instantSchema }),
@@ -71,7 +66,7 @@ export const capturedSnapshotSchema = z.strictObject({
 })
 
 export const reviewResultFileSchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -88,13 +83,13 @@ export const resultReceiptSchema = z.strictObject({
 })
 
 export const runManifestFileSchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(4),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
   versions: versionRecordSchema,
   config: configRecordSchema.nullable(),
-  model: modelRecordSchema.nullable(),
+  routing: modelRoutingSchema.nullable(),
   result: resultReceiptSchema,
   proposalDigest: digestSchema.nullable(),
   fingerprintInput: reviewFingerprintInputSchema.nullable(),
@@ -118,7 +113,7 @@ export type PrHandoffInput = {
   fingerprintInput: ReviewFingerprintInput | null
   effectiveLimits: ReviewLimits | null
   configSource: FixedRepository["configSource"] | null
-  model: z.infer<typeof modelRecordSchema> | null
+  routing: ModelRouting | null
   artifactName: string | null
   replayArtifactName: string | null
   completedAt: string
@@ -209,8 +204,7 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
         manifest.fingerprintInput.discoverPromptDigest !== manifest.versions.discoverPrompt || manifest.fingerprintInput.verifyPromptDigest !== manifest.versions.verifyPrompt ||
         manifest.fingerprintInput.budgetPolicyVersion !== "segment-3-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
         manifest.config === null || canonicalJson(manifest.fingerprintInput.limits) !== canonicalJson(manifest.config.limits) ||
-        manifest.model !== null && (manifest.fingerprintInput.modelId !== manifest.model.modelId || manifest.fingerprintInput.providerId !== manifest.model.providerId ||
-        manifest.fingerprintInput.endpoint !== manifest.model.endpoint)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, model, and scope")
+        manifest.routing === null || canonicalJson(manifest.fingerprintInput.routing) !== canonicalJson(manifest.routing)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, routing, and scope")
     }
   } else if (result.proposal !== null) fail("artifact-invalid", "failed and skipped analysis cannot apply state proposals")
   if (result.completedAt !== manifest.completedAt) fail("artifact-invalid", "result and manifest completion times differ")
@@ -226,8 +220,8 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
       fail("artifact-invalid", "the replay artifact name must derive from the workflow run ID and attempt")
     }
   }
-  if (manifest.execution.kind === "actions" && manifest.model === null) {
-    fail("artifact-invalid", "an Actions manifest requires a non-null model record")
+  if (manifest.execution.kind === "actions" && manifest.routing === null) {
+    fail("artifact-invalid", "an Actions manifest requires a non-null routing record")
   }
   const outcomeSnapshot = result.outcome.kind === "reviewed" ? result.outcome.result.snapshot : result.outcome.snapshot
   if (outcomeSnapshot !== null && result.captured === null) {
@@ -297,7 +291,7 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
     reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result,
   }) : null
   return reviewResultFileSchema.parse({
-    schemaVersion: 2, identity: input.identity, execution: input.execution, captured: input.captured,
+    schemaVersion: 3, identity: input.identity, execution: input.execution, captured: input.captured,
     outcome, backup: input.backup, proposal, completedAt: input.completedAt,
   })
 }
@@ -585,7 +579,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       const programHash = await hashProductSources()
       assertActive()
       const manifest = runManifestFileSchema.parse({
-        schemaVersion: 2,
+        schemaVersion: 4,
         identity: input.identity,
         execution: input.execution,
         captured: input.captured,
@@ -598,7 +592,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
           ...promptHashes,
         },
         config: configRecordFor(input, outcome),
-        model: input.model,
+        routing: input.routing,
         result: { name: HANDOFF_RESULT_FILE_NAME, bytes: resultBytes.byteLength, sha256: sha256(resultBytes) },
         proposalDigest: resultFile.proposal === null ? null : hashJson(resultFile.proposal),
         fingerprintInput: outcome.kind === "reviewed" ? input.fingerprintInput : null,
@@ -722,7 +716,7 @@ function identityViolation(result: ReviewResultFile, manifest: RunManifestFile, 
 
 function versionViolation(result: ReviewResultFile, manifest: RunManifestFile, expected: ExpectedPublication, prompts: { discoverPrompt: Sha256; verifyPrompt: Sha256 }, actualProgramHash: Sha256): HandoffViolation | null {
   const versions = manifest.versions
-  if (manifest.model === null) return { code: "artifact-invalid", message: "an Actions manifest requires the configured model identity" }
+  if (manifest.routing === null) return { code: "artifact-invalid", message: "an Actions manifest requires the configured model identity" }
   if (versions.productCommit !== expected.productCommit || versions.programHash !== expected.programHash || versions.programHash !== actualProgramHash) {
     return { code: "artifact-provenance", message: "the manifest product source does not match this publisher" }
   }
@@ -809,7 +803,7 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
   } catch (error) {
     return classifyAdmissionError(error)
   }
-  const expectedEvent = expected.execution.trigger.kind === "pull-request" ? "pull_request" : "workflow_dispatch"
+  const expectedEvent = expected.execution.trigger.kind === "comment" ? "issue_comment" : expected.execution.trigger.kind === "pull-request" ? "pull_request" : "workflow_dispatch"
   if (observation.repositoryId !== expected.identity.repositoryId || observation.runId !== expected.execution.workflowRunId || observation.event !== expectedEvent) {
     return admissionForFailure("identity-mismatch", "the current Actions run does not match the expected repository and trigger")
   }

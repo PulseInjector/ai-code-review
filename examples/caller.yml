@@ -1,7 +1,9 @@
 name: Code review
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr:
@@ -14,9 +16,14 @@ permissions:
   actions: read
 jobs:
   review:
-    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@f356647220ab611389a18f5fe3657175f0785329
+    if: >-
+      ${{ github.event_name != 'issue_comment' ||
+          (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&
+           contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+           (github.event.comment.body == '/ai-review' || github.event.comment.body == '/ai-review run')) }}
+    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@9397ac5b96da6414a01055948782dd6a7da4a227
     with:
-      pr: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || inputs.pr }}
+      pr: ${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}
       config: review.config.json
       model-provider-id: ${{ vars.REVIEW_MODEL_PROVIDER_ID }}
       model-base-url: ${{ vars.REVIEW_MODEL_BASE_URL }}

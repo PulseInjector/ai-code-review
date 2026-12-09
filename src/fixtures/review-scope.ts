@@ -1,11 +1,12 @@
+import { resolveModelRouting } from "../model-routing"
 import type { Snapshot } from "../contracts"
 import { digestSchema } from "../identity"
 import { createReviewFingerprint, selectReviewScope, type ReviewFingerprintInput } from "../state"
 
 export function fingerprintFixture(overrides: Partial<ReviewFingerprintInput> = {}): ReviewFingerprintInput {
   return {
-    productSourceDigest: digestSchema.parse("b".repeat(64)), sdkVersion: "2.2.7", providerId: "openai",
-    endpoint: "https://example.invalid/v1", modelId: "gpt-test", discoverPromptDigest: digestSchema.parse("c".repeat(64)),
+    productSourceDigest: digestSchema.parse("b".repeat(64)), sdkVersion: "2.2.7", fingerprintVersion: 2, orchestration: { kind: "monolithic" },
+    routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "openai", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "gpt-test" } }), discoverPromptDigest: digestSchema.parse("c".repeat(64)),
     verifyPromptDigest: digestSchema.parse("d".repeat(64)), baseRulesDigest: null,
     limits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 },
     budgetPolicyVersion: "segment-3-budget-v1", effectiveReviewMs: 600_000, ...overrides,

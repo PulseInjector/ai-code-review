@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "experiment": "control-b",
+  "repeats": 5,
+  "rules": {
+    "minPrecisionGain": 0.01,
+    "maxRecallDrop": 0,
+    "maxWallRatio": 1,
+    "maxTokenRatio": 1
+  },
+  "discovery": {
+    "kind": "monolithic"
+  }
+}

@@ -55,6 +55,7 @@ type CallSlot = { lastAttempt: number; retrying: boolean; logicalCall?: number; 
 
 export type RequestPolicy = {
   plugin: Plugin.Plugin
+  register(input: { sessionId: string; phase: PhaseState }): void
   // The terminal failure code a stopped or retry-exhausted session should carry, or null when the
   // policy made no decision for this session.
   stopCode(sessionId: string): Failure["code"] | null
@@ -63,14 +64,13 @@ export type RequestPolicy = {
 
 export function createRequestPolicyPlugin(options: {
   ledger: RequestLedger
-  phase: () => PhaseState
   onChange: () => void
   wallTime?: () => string
   now?: () => number
   suppressTitle?: boolean
   limits?: { requestMs: number; sendAdmissionMs: number }
 }): RequestPolicy {
-  const { ledger, phase, onChange } = options
+  const { ledger, onChange } = options
   const wallTime = options.wallTime ?? (() => new Date().toISOString())
   const now = options.now ?? (() => Date.now())
   const limits = options.limits ?? requestLimits
@@ -84,8 +84,13 @@ export function createRequestPolicyPlugin(options: {
   const stops = new Map<string, { code: Failure["code"]; error?: SessionRequestError; message?: string }>()
   const phases = new Map<string, PhaseState>()
   const phaseFor = (sessionId: string): PhaseState => {
-    let state = phases.get(sessionId)
-    if (state === undefined) { state = { ...phase() }; phases.set(sessionId, state) }
+    const state = phases.get(sessionId)
+    if (state === undefined) {
+      const message = "model request requires a registered session"
+      stops.set(sessionId, { code: "model-config", message })
+      onChange()
+      throw new RequestPolicyStop("model-config", message)
+    }
     return state
   }
   const stopRequest = (event: { sessionID: string; kind: RequestRecord["kind"] }, code: Failure["code"], message: string): never => {
@@ -234,6 +239,10 @@ export function createRequestPolicyPlugin(options: {
   }
 
   return {
+    register({ sessionId, phase }) {
+      if (phases.has(sessionId)) throw new Error("a session registration is immutable")
+      phases.set(sessionId, { ...phase })
+    },
     plugin: Plugin.define({
       id: "review.request-policy",
       async setup(ctx) {

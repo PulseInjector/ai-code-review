@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseCandidate, parseDiscoveryOutput, parseReviewResult, parseSnapshot, parseVerification, parseVerificationOutput } from "./contracts"
+import { deriveKeepPublication, parseCandidate, parseDiscoveryOutput, parseReviewResult, parseSnapshot, parseVerification, parseVerificationOutput } from "./contracts"
 
 const sha = "a".repeat(40)
 const reference = { side: "head", path: "src/example/OrderService.java", startLine: 9, endLine: 9, excerpt: "return null;" }
@@ -76,4 +76,13 @@ test("rejects published issues without a matching keep decision", () => {
     coverage: { ...result.coverage, omittedPaths: [reference.path] },
   })).toThrow()
   expect(() => parseReviewResult({ ...result, status: "failed", issues: [{ candidate, verification }] })).toThrow()
+})
+
+test("keep publication reports exact duplicates separately from unpublished caps", () => {
+  const candidates = Array.from({ length: 7 }, (_, index) => parseCandidate({ ...candidate, id: `C-${index + 1}`, rootCause: index === 1 ? `  ${candidate.rootCause.toUpperCase()}  ` : index === 0 ? candidate.rootCause : `distinct cause ${index}` }))
+  const verifications = candidates.map(({ id }) => parseVerification({ ...verification, candidateId: id }))
+  const selected = deriveKeepPublication(candidates, verifications)
+  expect(selected.duplicateCandidateIds).toEqual(["C-2"])
+  expect(selected.unpublishedCandidateIds).toEqual(["C-7"])
+  expect(selected.published.map(({ candidate }) => candidate.id)).toEqual(["C-1", "C-3", "C-4", "C-5", "C-6"])
 })

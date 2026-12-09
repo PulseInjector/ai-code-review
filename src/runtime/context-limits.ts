@@ -106,14 +106,14 @@ export function createContextLimitsPlugin(options: {
             const lastLine = lineNumbers.at(-1)
             if (record.truncated) record.nextOffset = lastLine === undefined ? firstLine : lastLine + 1
             for (const previous of budget.records) {
-              if (!previous.pending || previous.tool !== "read" || previous.path !== record.path || previous.nextOffset === undefined) continue
+              if (previous.sessionID !== record.sessionID || !previous.pending || previous.tool !== "read" || previous.path !== record.path || previous.nextOffset === undefined) continue
               if (firstLine > previous.nextOffset || (lastLine !== undefined && lastLine < previous.nextOffset)) continue
               if (record.truncated) previous.nextOffset = record.nextOffset
               else previous.pending = false
             }
           } else if (!record.truncated) {
             for (const previous of budget.records) {
-              if (previous.tool === record.tool && previous.path === record.path && previous.pattern === record.pattern) previous.pending = false
+              if (previous.sessionID === record.sessionID && previous.tool === record.tool && previous.path === record.path && previous.pattern === record.pattern) previous.pending = false
             }
           }
           event.result = { content: [{ type: "text", text: output }], metadata: { ...event.result.metadata, truncated: record.truncated } }

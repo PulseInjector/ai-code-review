@@ -1,3 +1,5 @@
+import { redactFloor } from "./redact"
+import { nextUnconvergedAutoRuns } from "./churn-guard"
 import { buildStateProposal, coreOf, initializeState, stateProposalSchema, confirmReport, createCheckpointWrite, confirmCheckpointWrite,
   type StateProposal, type ConfirmedReport, type CheckpointReceipt, type CompleteCheckpoint } from "./state"
 import { hashJson, hashText } from "./canonical-json"
@@ -51,10 +53,10 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
   if (run.outcome.kind !== "reviewed") throw new Error("a usable report is required")
   const result = run.outcome.result
   const issues = result.issues.map((issue, index): ReportSummary["issues"][number] => {
-    const trigger = truncateSummary(issue.candidate.trigger, 240)
-    const consequence = truncateSummary(issue.candidate.consequence, 240)
-    const rootCause = truncateSummary(issue.candidate.rootCause, 240)
-    const verification = truncateSummary(issue.verification.reason, 240)
+    const trigger = truncateSummary(redactFloor(issue.candidate.trigger), 240)
+    const consequence = truncateSummary(redactFloor(issue.candidate.consequence), 240)
+    const rootCause = truncateSummary(redactFloor(issue.candidate.rootCause), 240)
+    const verification = truncateSummary(redactFloor(issue.verification.reason), 240)
     const { excerpt: _, ...location } = issue.candidate.changeLocation
     return { ordinal: index + 1, trigger: trigger.text, consequence: consequence.text, rootCause: rootCause.text, verification: verification.text,
       findingId: run.proposal?.draft.findings.find((finding) => finding.path === issue.candidate.changeLocation.path && finding.rootCause === issue.candidate.rootCause)?.id ?? null,
@@ -144,7 +146,13 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
     }
     const core = proposal?.draft ?? (previous.kind === "valid" ? coreOf(previous.state) : initializeState({
       identity: expected.identity, receipt: { kind: "absent" }, execution: run?.execution ?? expected.execution }))
-    const state: CommentState = { schemaVersion: 2, identity: expected.identity, ...core, lastReport, lastAttempt: published,
+    const consecutiveUnconvergedAutoRuns = nextUnconvergedAutoRuns({
+      priorCount: previous.kind === "valid" ? previous.state.consecutiveUnconvergedAutoRuns : 0,
+      trigger: execution.trigger, resultStatus: published.status,
+      openFindingCount: core.findings.filter(({ tracking }) => tracking.state === "open").length,
+      sameRun: previous.kind === "valid" && previous.state.lastAttempt.execution.workflowRunId === execution.workflowRunId,
+    })
+    const state: CommentState = { schemaVersion: 3, identity: expected.identity, ...core, consecutiveUnconvergedAutoRuns, lastReport, lastAttempt: published,
       duplicateCommentIds: previous.duplicateIds.slice(0, 20).map((id) => commentIdSchema.parse(id)), additionalDuplicateCount: Math.max(0, previous.duplicateIds.length - 20) }
     const references = new Map(run?.outcome.kind === "reviewed" ? run.outcome.result.issues.map((issue, index) => [index + 1, issue.candidate.changeLocation]) : [])
     const rendered = renderComment(state, references)
@@ -252,7 +260,8 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
   }
   const active = async () => {
     const workflow = await github.readWorkflow({ repository: expected.identity.repository, runId: expected.execution.workflowRunId, budget, stage: "publish" })
-    if (workflow.repositoryId !== expected.identity.repositoryId || workflow.runId !== expected.execution.workflowRunId || workflow.event !== (expected.execution.trigger.kind === "manual" ? "workflow_dispatch" : "pull_request")) throw new GitHubError("the active workflow identity differs", "identity-mismatch")
+    const event = expected.execution.trigger.kind === "comment" ? "issue_comment" : expected.execution.trigger.kind === "manual" ? "workflow_dispatch" : "pull_request"
+    if (workflow.repositoryId !== expected.identity.repositoryId || workflow.runId !== expected.execution.workflowRunId || workflow.event !== event) throw new GitHubError("the active workflow identity differs", "identity-mismatch")
     if (workflow.currentAttempt !== expected.execution.attempt || workflow.status !== "in_progress") throw new GitHubError("the publication attempt is no longer active", "writer-attempt-inactive")
   }
   const capture = async () => {
@@ -426,7 +435,7 @@ async function reconcileComment(input: { decision: PublishDecision; previous: Co
 }
 
 function sanitizePublicationText(value: string): string {
-  let text = value
+  let text = redactFloor(value)
   for (const secret of [process.env.GITHUB_TOKEN, process.env.REVIEW_MODEL_API_KEY]) {
     if (secret !== undefined && secret !== "") text = text.replaceAll(secret, "[redacted]")
   }

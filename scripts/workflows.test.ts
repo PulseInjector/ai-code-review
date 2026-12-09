@@ -18,6 +18,8 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
           "model-provider-id": { type: "string", required: true },
           "model-base-url": { type: "string", required: true },
           "model-id": { type: "string", required: true },
+          "verification-model-id": { type: "string", default: "" },
+          "automatic-follow-up-limit": { type: "string", default: "2" },
         },
         secrets: { "model-api-key": { required: true } },
       },
@@ -32,6 +34,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
         "runs-on": "ubuntu-24.04",
         "timeout-minutes": 15,
         permissions: { contents: "read", "pull-requests": "read", actions: "read" },
+        outputs: { admission: "${{ steps.review.outputs.admission }}" },
         steps: [
           {
             name: "Review current PR",
@@ -41,6 +44,8 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
               mode: "review",
               config: "${{ inputs.config }}",
               pr: "${{ inputs.pr }}",
+              "verification-model-id": "${{ inputs.verification-model-id }}",
+              "automatic-follow-up-limit": "${{ inputs.automatic-follow-up-limit }}",
               "model-api-key": "${{ secrets.model-api-key }}",
             },
             env: {
@@ -52,7 +57,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
           },
           {
             name: "Upload publication handoff",
-            if: "${{ always() && !cancelled() }}",
+            if: "${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}",
             id: "handoff",
             uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             with: {
@@ -64,7 +69,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
           },
           {
             name: "Upload replay evidence",
-            if: "${{ always() && !cancelled() }}",
+            if: "${{ always() && !cancelled() && steps.review.outputs.admission != 'pause' && steps.review.outputs.admission != 'ignore' }}",
             uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             with: {
               name: "ai-code-review-replay-${{ github.run_id }}-${{ github.run_attempt }}",
@@ -77,7 +82,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
       },
       publish: {
         needs: "review",
-        if: "${{ always() && !cancelled() }}",
+        if: "${{ always() && !cancelled() && needs.review.outputs.admission != 'pause' && needs.review.outputs.admission != 'ignore' }}",
         "runs-on": "ubuntu-24.04",
         "timeout-minutes": 4,
         permissions: { contents: "read", "pull-requests": "write", actions: "read" },
@@ -124,7 +129,8 @@ test("the caller pins the workflow and passes one explicit secret without anothe
   expect(safeLoad(renderCallerWorkflow(workflowCommit))).toEqual({
     name: "Code review",
     on: {
-      pull_request: { types: ["opened", "synchronize", "reopened", "ready_for_review", "edited"] },
+      pull_request: { types: ["opened", "reopened", "ready_for_review"] },
+      issue_comment: { types: ["created"] },
       workflow_dispatch: {
         inputs: { pr: { description: "Pull request number to review", type: "string", required: true } },
       },
@@ -132,9 +138,10 @@ test("the caller pins the workflow and passes one explicit secret without anothe
     permissions: { contents: "read", "pull-requests": "write", actions: "read" },
     jobs: {
       review: {
+        if: "${{ github.event_name != 'issue_comment' ||\n    (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&\n     contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) &&\n     (github.event.comment.body == '/ai-review' || github.event.comment.body == '/ai-review run')) }}",
         uses: "PulseInjector/ai-code-review/.github/workflows/review.yml@1234567890abcdef1234567890abcdef12345678",
         with: {
-          pr: "${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || inputs.pr }}",
+          pr: "${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}",
           config: "review.config.json",
           "model-provider-id": "${{ vars.REVIEW_MODEL_PROVIDER_ID }}",
           "model-base-url": "${{ vars.REVIEW_MODEL_BASE_URL }}",

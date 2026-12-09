@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "familyId": "dev-computed",
+  "suite": "dev",
+  "sentinel": "S4_TRUTH_CONTROLLER_ONLY_dev-computed",
+  "adjudicator": {
+    "name": "Codex, authorized maintainer",
+    "kind": "agent-maintainer",
+    "date": "2026-12-07",
+    "basis": "Operator-authorized source walkthrough and external Java behavioral oracle. No independent human participation is claimed."
+  },
+  "cases": [
+    {
+      "caseId": "dev-computed:defect",
+      "expected": "defect",
+      "rationale": "Integer division of usedDays by totalDays truncates before multiplication.",
+      "roots": [
+        {
+          "rootId": "dev-computed:root-1",
+          "impact": "high-functional",
+          "businessRule": "Prorated cents equal monthly cents times used days divided by total days.",
+          "trigger": "A customer uses 10 days of a 30-day month costing 3000 cents.",
+          "rootCause": "Integer division of usedDays by totalDays truncates before multiplication.",
+          "consequence": "The customer is charged zero rather than 1000 cents.",
+          "paths": [
+            "src/example/ProrationCalculator.java"
+          ]
+        }
+      ]
+    },
+    {
+      "caseId": "dev-computed:normal",
+      "expected": "normal",
+      "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
+      "roots": []
+    },
+    {
+      "caseId": "dev-computed:fix",
+      "expected": "fixed",
+      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
+      "roots": []
+    }
+  ]
+}

@@ -12,7 +12,7 @@ const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "c".repeat(40) }
 const digest = "d".repeat(64)
 function rawState(status: "complete" | "partial" = "complete") {
-  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 2, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
+  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
     coverage: { included: 2, omitted: 0, unverified: 0, unpublished: 0 }, usage: { kind: "known", inputTokens: 10, outputTokens: 20 }, durationMs: 25, summarized: false },
   lastAttempt: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest, artifactDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
 }
@@ -72,7 +72,8 @@ test("only unambiguous owned damage authorizes rebuilding", () => {
   expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\nbroken`, identity, [])).toBe(true)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), nextFindingNumber: 0 }), identity, [])).toBe(true)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 1 }), identity, [])).toBe(false)
-  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 3 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 2 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 4 }), identity, [])).toBe(false)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), identity: { ...identity, pr: 18 } }), identity, [])).toBe(false)
   expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, ["502"])).toBe(false)
   expect(canRebuildOwnedComment(`${markerLine(identity)}\n${markerLine(identity)}`, identity, [])).toBe(false)
@@ -347,4 +348,13 @@ test("the bounded summary reserves enough room for a stale annotation without ch
   expect(annotated.state.lastAttempt.execution).toEqual(initial.state.lastAttempt.execution)
   expect(annotated.state.lastAttempt.resultDigest).toBe(initial.state.lastAttempt.resultDigest)
   expect(Buffer.byteLength(canonicalJson(annotated.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
+})
+
+test("comment rendering scrubs tokens split with control bytes before shortening prose", () => {
+  const text = "ghp_abcdefgh\u0007ijklmnop sk-abcdefgh\u001bijklmnop AKIA12345678\u000012345678"
+  const rendered = renderComment(withIssues([issue(1, text)]))
+  expect(rendered.body).not.toContain("ghp_")
+  expect(rendered.body).not.toContain("sk-")
+  expect(rendered.body).not.toContain("AKIA")
+  expect(sanitizeCommentText(text)).toContain("redacted")
 })
