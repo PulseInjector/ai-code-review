@@ -106,7 +106,7 @@ uses these totals; missing dated prices still mean tokens-only reporting.
 bun run smoke:model
 ```
 
-`bun run smoke:review` runs three full live reviews against the Java defect, guarded, and incomplete-material cases. The incomplete case makes the supporting caller exceed the snapshot limit. Successful and failed run artifacts remain under the printed temporary directory for inspection. To keep a run permanently on disk, place it under `~/.local/share/ai-code-review/runs/<date>-<case>/` (for example `~/.local/share/ai-code-review/runs/20261120-defect/`). That user-local directory sits outside any target repository (so SDK tools cannot load ambient `AGENTS.md` instructions) and is the planned root for Segment 4's append-only local JSONL run history.
+`bun run smoke:review` runs three full live reviews against the Java defect, guarded, and incomplete-material cases. The incomplete case makes the supporting caller exceed the snapshot limit. Successful and failed run artifacts remain under the printed temporary directory for inspection. To keep a run permanently on disk, place it under `~/.local/share/ai-code-review/runs/<date>-<case>/` (for example `~/.local/share/ai-code-review/runs/20261120-defect/`). That user-local directory sits outside any target repository, so SDK tools cannot load ambient `AGENTS.md` instructions. Local `review` runs also append durable JSONL history under this directory by default; see [Local durable history](#local-durable-history).
 
 `bun run verify --live` runs the model smoke check first and, on success, runs the three-case acceptance. Both steps make live API calls and can incur charges. `bun run verify doctor --live` only checks that the four settings have the expected format; it does not contact the provider or validate credentials.
 
@@ -126,6 +126,10 @@ PR reviews also record the selected discovery range, review fingerprint, fallbac
 
 The source checkout is never used as the material directory. `REVIEW.md`, when present, is read from the fixed base commit as an explicitly sourced instruction in the manifest. Target `AGENTS.md`, runtime configuration directories, secrets, binary files, and symbolic links are not copied into searchable material.
 
+The 600-second budget covers preparation, worker initialization, old-finding rechecks, discovery, candidate verification, cleanup, and reporting. Analysis stops at second 570. Worker cleanup ends by second 590, leaving the final 10 seconds for parent evidence writes. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
+
+The command writes one JSON summary to stdout. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
+
 Run artifacts include:
 
 | File | Contents |
@@ -136,9 +140,17 @@ Run artifacts include:
 | `candidates.json`, `verifications.json`, `sessions.json` | Structured decisions, canonical phase JSON, and bounded accepted/rejected tool submissions with errors and explicit diagnostic truncation. |
 | `coverage.json`, `tool-trace.json`, `timing.json`, `usage.json`, `cleanup.json` | Unfinished work, tool reads and pending pages, phase timing, settled or unknown token usage, and host shutdown. |
 
-The 600-second budget covers preparation, worker initialization, old-finding rechecks, discovery, candidate verification, cleanup, and reporting. Analysis stops at second 570. Worker cleanup ends by second 590, leaving the final 10 seconds for parent evidence writes. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
+### Trace a failed or partial review
 
-The command writes one JSON summary to stdout. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
+Keep the run directory; do not rerun into the same output path. Start with `result.json` and check `status`, `stageErrors`, and `coverage`. Exit code `0` covers `partial` and `skipped` too, so it does not prove a complete review.
+
+1. Read `manifest.json` and `coverage.json` for fixed commits, included and omitted files, and coverage limits.
+2. Read `candidates.json` and `verifications.json` for discovered findings and their verification decisions.
+3. Read `sessions.json` and `tool-trace.json` for model sessions, tool reads, and submitted results.
+4. Read `timing.json`, `usage.json`, and `cleanup.json` for the deadline, settled usage, and worker shutdown.
+5. Compare `versions.json` hashes before comparing two runs.
+
+`report.md` is the readable result, and `material/` holds the fixed snapshot and patches. A missing file, an omitted file, an unverified candidate, and a failed phase are different conditions; a report with no findings does not prove a complete review. For a verifier failure, keep the verifier's `summary.json` and the command's `.stdout.txt` and `.stderr.txt` files.
 
 ## Local durable history
 
@@ -273,11 +285,11 @@ The deployed form of these commands is in [GitHub Action and reusable workflow](
 
 ## GitHub Action and reusable workflow
 
-The root `action.yml` is a composite Action. It accepts `mode` (`review` or `publish`), `config`, `pr`, and `model-api-key`. It installs Bun `1.4.4`, runs `bun install --frozen-lockfile --ignore-scripts` in the product directory, and runs `src/action-entry.ts`. The review mode receives the model key. The publish mode does not. The Action outputs `admission`, `guard-reason`, `guard-used`, `guard-limit`, `status`, `run-directory`, `handoff-directory`, `handoff-artifact`, `replay-artifact`, and `comment-id`.
+The root `action.yml` is a composite Action. It accepts `mode` (`review` or `publish`), `config`, `pr`, `verification-model-id`, `automatic-follow-up-limit`, and `model-api-key`. It installs Bun `1.4.4`, runs `bun install --frozen-lockfile --ignore-scripts` in the product directory, and runs `src/action-entry.ts`. The review mode receives the model key. The publish mode does not. The Action outputs `admission`, `guard-reason`, `guard-used`, `guard-limit`, `status`, `run-directory`, `handoff-directory`, `handoff-artifact`, `replay-artifact`, and `comment-id`.
 
-`.github/workflows/review.yml` is a `workflow_call` workflow. It accepts `pr`, `config`, `model-provider-id`, `model-base-url`, and `model-id`, plus the `model-api-key` secret. The workflow sets `permissions: {}`. The review job has `contents: read`, `pull-requests: read`, and `actions: read`. The publish job has `contents: read`, `pull-requests: write`, and `actions: read`. Only the review job receives the model secret.
+`.github/workflows/review.yml` is a `workflow_call` workflow. It accepts `pr`, `config`, `model-provider-id`, `model-base-url`, `model-id`, `verification-model-id`, and `automatic-follow-up-limit`, plus the `model-api-key` secret. The workflow sets `permissions: {}`. The review job has `contents: read`, `pull-requests: read`, and `actions: read`. The publish job has `contents: read`, `pull-requests: write`, and `actions: read`. Only the review job receives the model secret.
 
-The workflow uses one concurrency group for the product, a repository, and a pull request, with `cancel-in-progress: false`. The review job uploads the handoff and replay artifacts with names that include the run ID and attempt, and keeps them for seven days. It uploads them even when the job fails. The publish job downloads only the current run's handoff and writes the summary comment. Actions artifacts are short-lived transport and diagnostic records only; they are never read back to reconstruct PR state after expiration. Durable PR-scoped state lives in the canonical PR comment (no database server is used in v1), while durable local run and evaluation history belongs under the user-local data directory (planned as append-only JSONL in Segment 4).
+The workflow uses one concurrency group for the product, a repository, and a pull request, with `cancel-in-progress: false`. The review job uploads the handoff and replay artifacts with names that include the run ID and attempt, and keeps them for seven days. It uploads them even when the job fails. The publish job downloads only the current run's handoff and writes the summary comment. Actions artifacts are short-lived transport and diagnostic records only; they are never read back to reconstruct PR state after expiration. Durable PR-scoped state lives in the canonical PR comment (no database server is used in v1), while durable local run and evaluation history lives under the user-local data directory as append-only JSONL; see [Local durable history](#local-durable-history).
 
 Callers pin the reusable workflow to a full commit SHA. The workflow pins the product Action to a full commit SHA in both jobs. The default caller uses `opened`, `reopened`, and `ready_for_review`, exact in-PR `/ai-review` or `/ai-review run` comments, and `workflow_dispatch`. Comment triggers require a non-bot actor with verified write or admin permission. Add `synchronize` to opt into push follow-ups. `automatic-follow-up-limit` defaults to `2` (range `0..20`) and allows the initial automatic run plus that many unconverged follow-ups. Excess synchronize runs stop before Git fetch or model calls and skip publication with zero comment writes. Manual dispatch and active comments bypass this pause. Complete reports with no open findings reset the counter. `renderCallerWorkflow` in `scripts/workflows.ts` generates `examples/caller.yml` from a workflow commit. Regenerate the example when the workflow commit changes.
 

@@ -1,10 +1,10 @@
 # How ai-code-review runs
 
-ai-code-review is a TypeScript review program with a local CLI and a GitHub Actions workflow. It reads fixed Git revisions, asks a model to find candidate defects, independently verifies those candidates, and saves the result with coverage and runtime evidence. The GitHub workflow publishes a bounded summary while keeping detailed run records in artifacts.
+ai-code-review is a TypeScript review program with a local CLI and a GitHub Actions workflow. It reads fixed Git revisions, asks a model to find candidate defects, independently verifies those candidates, and records the result with coverage, runtime evidence, durable local history, and a bounded PR summary comment. Hosted PR state lives in one canonical comment so finding identity and decisions survive artifact expiration.
 
 ## Follow a local review
 
-The local command starts at `src/cli.ts` and calls `runReview` in `src/review.ts`.
+The local command starts at `src/cli.ts` and calls `runReview` in `src/review.ts`. The reusable execution core is `src/review-engine.ts`; production reviews and evaluation observations run the same discovery and verification phases through it.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
     context --> fixed[Fixed commits and review material]
 ```
 
-If the snapshot contains included changes, `src/discovery.ts` runs discovery and verification through the isolated runtime. The worker uses read-only repository tools and a phase result tool. The parent validates the worker's result before it builds the final artifacts in `src/report.ts`.
+If the snapshot contains included changes, `src/discovery.ts` runs discovery and verification through the isolated runtime. `src/orchestration.ts` selects monolithic or specialist discovery, and `src/model-routing.ts` selects the model for each phase. The worker uses read-only repository tools and a phase result tool. The parent validates the worker's result before `src/report.ts` builds the final artifacts.
 
 ```mermaid
 flowchart LR
@@ -34,15 +34,16 @@ flowchart LR
     phases --> worker[Isolated SDK worker]
     worker --> parent[Validated phase results]
     parent --> output[Run artifacts and report]
+    output --> history[Local JSONL history]
 ```
 
-The output directory records the review result and its evidence. It includes the result, report, manifest, coverage, prompts, candidates, verification decisions, sessions, tool trace, timing, usage, and cleanup records. `result.json` distinguishes `complete`, `partial`, `skipped`, and `failed`. A successful process exit alone does not prove that the review was complete.
+The output directory records the review result and its evidence: the result, report, manifest, coverage, prompts, candidates, verification decisions, sessions, tool trace, timing, usage, and cleanup records. `result.json` distinguishes `complete`, `partial`, `skipped`, and `failed`. A successful process exit alone does not prove that the review was complete. The local CLI also appends an immutable run record to user-local JSONL history through `src/local-store.ts`, so past runs stay queryable after the output directory is deleted.
 
 The fixed snapshot keeps a review tied to the commits named by the caller. This is an inference from revision resolution and material preparation in `src/context.ts`. The verifier also checks that the generated snapshot matches the requested Git SHAs.
 
 ## Follow a GitHub review
 
-The PR path uses the same dispatcher. `src/pr-review.ts` captures the PR and creates a handoff package. The workflow then runs publication in a separate job.
+The PR path uses the same review core. `src/action-entry.ts` is the Action entry point. It resolves the trigger and asks `src/churn-guard.ts` to admit, pause, or ignore the run before any Git fetch or model call. `src/pr-review.ts` captures the PR and creates a handoff package. The workflow runs publication in a separate job.
 
 ```mermaid
 flowchart LR
@@ -63,56 +64,47 @@ flowchart LR
 
 The Action separates model credentials from permission to write comments. The Segment 2 design records this as a trust boundary. It also records why the workflow is the only comment writer: a second writer would break the single-writer guarantee for one repository and pull request. See [the workflow](../.github/workflows/review.yml) and [the Segment 2 design rationale](segment-2-design.md#8-rationale).
 
+## Run fixed evaluations
+
+`bun run eval` reuses the real review engine on frozen Java snapshots; evaluation never runs a parallel model pipeline. `src/eval.ts` freezes the case schedule, configuration, and prices before model work, stores observations and human adjudications in local history, and rebuilds batch reports from those durable records. `src/eval-metrics.ts` recomputes precision, recall, recheck accuracy, latency, and token use without I/O. Truth labels stay outside model material, and the acceptance suite is observed before its labels are read. See [the Segment 4 design](segment-4-design.md).
+
 ## Understand the design choices
 
-The current architecture runs locally through the CLI or inside GitHub Actions
-without a standalone server or database.
+The current architecture runs locally through the CLI or inside GitHub Actions without a standalone server or database.
 
-- **Shared read-only snapshot.** `src/context.ts` prepares fixed text snapshots,
-  numbered patches, and frozen base `REVIEW.md` rules once onto disk outside
-  the target checkout. Discovery, old-finding rechecks, independent
-  verification, and Segment 4's planned concurrent specialist sub-reviewers read
-  this shared material without copying full PR diffs into every prompt.
-- **Dual-tier persistence without a database server.**
-  - **PR-scoped state.** One canonical PR summary comment stores bounded
-    embedded state (`schemaVersion: 2`, implemented on `feat/segment-3` through
-    Checkpoints 1 to 4) so finding IDs, decisions, and checkpoints survive after
-    seven-day Actions artifacts expire. Run artifacts (`handoff`,
-    `replay-export`, `publish-evidence`) carry short-lived transport and
-    diagnostic data only.
-  - **Local durable history (planned in Segment 4).** Local CLI `review` and
-    `eval` runs append immutable JSONL records under a user-local data directory
-    outside any target repository (`~/.local/share/ai-code-review/`). Developers
-    and maintainers keep permanent local history and cross-version comparisons
-    without operating a database.
-- **Bounded PR-comment state and an I/O-free core.** Segment 3 completes the
-  PR-comment state-machine scope for the first release. Checkpoint 5 adds
-  capacity guards, damaged-state recovery, and two-layer live acceptance. Pure
-  state reducers (`src/state.ts`) and core review orchestration
-  (`src/review.ts`) perform no GitHub or storage I/O, keeping state transitions
-  deterministic, testable in memory, and isolated from the comment adapter.
+- Shared read-only snapshot. `src/context.ts` prepares fixed text snapshots, numbered patches, and frozen base `REVIEW.md` rules once onto disk outside the target checkout. Discovery, specialist sub-reviewers, old-finding rechecks, and independent verification read this shared material without copying full PR diffs into every prompt.
+- Independent verification. Candidate discovery never shares its reasoning with verification. Program validation checks exact fixed-snapshot citations before publication.
+- Dual-tier persistence without a database server.
+  - PR-scoped state. One canonical PR summary comment stores bounded embedded state, so finding IDs, decisions, and checkpoints survive after seven-day Actions artifacts expire. Run artifacts (`handoff`, `replay-export`, `publish-evidence`) carry short-lived transport and diagnostic data only.
+  - Local durable history. Local CLI `review` and `eval` runs append immutable JSONL records under a user-local data directory outside any target repository. Review journals have retention and pruning; evaluation journals stay pinned. Developers and maintainers keep permanent history and cross-version comparisons without operating a database.
+- Bounded comment state and an I/O-free core. The state reducers in `src/state.ts` perform no GitHub or storage I/O, and `runReview` stays history-free so hosted PR runs never touch local disk. Durable-history writes belong to the CLI layer. Each persisted format keeps one current schema and fails closed on an unsupported version.
 
 ## Find the owning code
 
-- `src/cli.ts` parses and dispatches local review, PR review, and publish commands.
+- `src/cli.ts` parses and dispatches local review, PR review, history, eval, and publish commands.
 - `src/review.ts` owns the local review budget, preparation, analysis, and artifact creation.
+- `src/review-engine.ts` is the restricted execution core shared by production reviews and eval observations.
 - `src/context.ts` owns Git revision resolution, shared read-only snapshot preparation, and coverage omissions.
 - `src/scope.ts` owns review fingerprints and incremental-versus-full scope selection.
-- `src/budget.ts` and `src/budget-policy.ts` own the shared 600-second review and 120-second publish deadlines.
+- `src/budget.ts` and `src/budget-policy.ts` own the shared review and publish deadlines.
 - `src/discovery.ts` connects prompts, worker execution, phase results, and validation.
-- `src/finding.ts` and `src/rechecks.ts` own due-finding ordering, four-item recheck batching, and current-head recheck validation.
+- `src/orchestration.ts` owns the specialist registry, change tiering, and discovery policy selection.
+- `src/model-routing.ts` owns per-phase model selection and dated price lookup.
+- `src/finding.ts` and `src/rechecks.ts` own due-finding ordering, recheck batching, and current-head recheck validation.
 - `src/feedback.ts` owns the fixed PR feedback command grammar and authorized event selection.
-- `src/state.ts` owns embedded comment state (`schemaVersion: 2`), generation and finding IDs, lifecycle transitions, duplicate links, and checkpoint eligibility without performing Git or network I/O.
+- `src/state.ts` owns embedded comment state, generation and finding IDs, lifecycle transitions, duplicate links, and checkpoint eligibility without performing Git or network I/O.
+- `src/churn-guard.ts` owns automatic follow-up admission and the unconverged-run counter.
 - `src/runtime/worker-process.ts` owns the isolated SDK process, deadline enforcement, and shutdown.
 - `src/report.ts` and `src/finding-report.ts` write local run records and shared finding state categories.
 - `src/github.ts` owns GitHub REST calls, comment pagination, and effective permission reads.
+- `src/action-entry.ts` owns Action inputs, admission, and command dispatch.
 - `src/pr-review.ts` captures a PR, runs the review, and writes the handoff and replay export.
 - `src/handoff.ts` validates and writes the package passed to publication.
 - `src/publish.ts` validates the package and reconciles confirmed report and checkpoint writes on the canonical comment.
-- `src/comment.ts` parses and renders canonical PR comment state (`schemaVersion: 2`).
+- `src/comment.ts` parses and renders canonical PR comment state.
+- `src/local-store.ts` owns append-only JSONL history, shard sealing, and pruning.
+- `src/eval.ts` owns frozen evaluation schedules, observations, adjudications, and batch reports.
+- `src/eval-metrics.ts` recomputes metrics without I/O.
 - `src/verification/` drives public CLI journeys and saves deterministic evidence.
 
-Start a change at the boundary that owns its input and invariant. For remaining
-Segment 3 work (Checkpoint 5), use [the Segment 3 design](segment-3-design.md).
-For Segment 4 (local JSONL history, concurrent specialist discovery, and
-eval-driven tuning) and Segment 5, see [PLAN.md](../PLAN.md).
+Start a change at the boundary that owns its input and invariant. Check [PLAN.md](../PLAN.md) for current segment status. Versioned contracts live in the latest `docs/segment-N-design.md`.
