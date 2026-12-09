@@ -10,7 +10,8 @@ on:
         default: review.config.json
       model-provider-id:
         type: string
-        required: true
+        required: false
+        default: openai-compatible
       model-base-url:
         type: string
         required: true

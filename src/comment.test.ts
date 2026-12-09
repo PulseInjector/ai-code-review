@@ -1,4 +1,7 @@
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
+import { findingSummary } from "./finding-report"
+import { createFinding, findingIdSchema, findingSchema, generationIdSchema } from "./state"
+import { parseFeedback } from "./feedback"
 import { initializeState } from "./state"
 import { expect, test } from "bun:test"
 import { assertCommentCapacity, canRebuildOwnedComment, COMMENT_CODE_POINT_LIMIT, canonicalJson, COMMENT_BYTE_LIMIT, commentStateSchema, compareExecutions, encodeStateBlock, ENCODED_STATE_BYTE_LIMIT, markerLine, parseStateBlock, referenceDigest, renderComment, renderCommentBody, runUrl, sanitizeCommentText, scanProductComments, STATE_BYTE_LIMIT, truncateSummary, VISIBLE_BYTE_LIMIT, type CommentState } from "./comment"
@@ -46,6 +49,35 @@ test("renderer state round trips exactly and is deterministic", () => {
   expect(first).toContain("src&#47;OrderService&#46;java:42-45 (head)")
   expect(first).not.toContain(reference.excerpt)
   expect(first).toContain(`/blob/${snapshot.headSha}/src/OrderService.java#L42-L45`)
+})
+
+test("open findings include a copyable disposition command accepted by the feedback parser", () => {
+  const generation = generationIdSchema.parse(`G${"a".repeat(64)}`)
+  const id = findingIdSchema.parse(`${generation}-1`)
+  const finding = createFinding({ id, generation, snapshot, issue: {
+    candidate: { id: "C-1", changeLocation: reference, citations: [reference], rootCause: "Returns null", trigger: "Empty input", consequence: "Caller fails" },
+    verification: { candidateId: "C-1", decision: "keep", evidence: [reference], reason: "Caller does not check" },
+  } })
+  const lines = findingSummary([finding], sanitizeCommentText)
+  const command = lines.find((line) => line.includes(`/ai-review ${id} false-positive`))
+  expect(command).toBe(`  /ai-review ${id} false-positive <reason>`)
+  expect(parseFeedback(`/ai-review ${id} false-positive known risk`)).toMatchObject({ findingId: id, command: "false-positive" })
+  expect(lines.join("\n")).toContain("1–240 code points for its reason")
+})
+
+test("closed-only finding summaries keep the existing reopen line and have no disposition legend", () => {
+  const generation = generationIdSchema.parse(`G${"a".repeat(64)}`)
+  const id = findingIdSchema.parse(`${generation}-1`)
+  const openFinding = createFinding({ id, generation, snapshot, issue: {
+    candidate: { id: "C-1", changeLocation: reference, citations: [reference], rootCause: "Returns null", trigger: "Empty input", consequence: "Caller fails" },
+    verification: { candidateId: "C-1", decision: "keep", evidence: [reference], reason: "Caller does not check" },
+  } })
+  const closedFinding = findingSchema.parse({ ...openFinding, tracking: { state: "closed", closedAt: instant, reason: "false-positive",
+    source: { kind: "manual", commentId: "501", updatedAt: instant, bodyDigest: digest, actorId: "7", actorLogin: "reviewer",
+      permission: "write", appliedAt: instant, command: "false-positive", reason: "known risk" } } })
+  const summary = findingSummary([closedFinding], sanitizeCommentText)
+  expect(summary).toContain(`  Reopen: \`/ai-review ${id} reopen <reason>\``)
+  expect(summary.some((line) => line.includes("Disposition commands"))).toBe(false)
 })
 
 test.each([-1, 0, 1])("whole-comment capacity checks both exact boundaries (%i)", (delta) => {
