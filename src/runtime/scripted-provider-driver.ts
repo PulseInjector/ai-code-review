@@ -1,5 +1,6 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs"
 import { OpenCode } from "@opencode/sdk"
+import { requestLimits } from "../budget-policy"
 import { createContextLimitsPlugin } from "./context-limits"
 import { createRequestPolicyPlugin, modelTransportFetch, type PhaseState } from "./request-policy"
 import { completedTurn, listMessages, readOnlyPermissions, submitPromptExactlyOnce } from "./opencode-v227"
@@ -20,12 +21,16 @@ type Scenario =
   | "compaction-retry-cap"
   | "compaction-terminal"
   | "stream-retry"
+  | "attempt-timeout-retry"
 
 type DriverConfig = {
   scenario: Scenario
   baseURL: string
   configDirectory: string
   materialDirectory: string
+  phaseMs?: number
+  requestMs?: number
+  sendAdmissionMs?: number
 }
 
 const configPath = process.argv[2]
@@ -35,9 +40,17 @@ const config: DriverConfig = JSON.parse(readFileSync(configPath, "utf8"))
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 const ledger = emptyRequestLedger()
-const phaseState: PhaseState = { phase: "discovery", deadlineEpochMs: Date.now() + 120_000 }
+const phaseState: PhaseState = { phase: "discovery", deadlineEpochMs: Date.now() + (config.phaseMs ?? 120_000) }
 const submissions: Submission[] = []
-const policy = createRequestPolicyPlugin({ ledger, onChange: () => {}, suppressTitle: config.scenario !== "kinds" && config.scenario !== "title-failure" })
+const policy = createRequestPolicyPlugin({
+  ledger,
+  onChange: () => {},
+  suppressTitle: config.scenario !== "kinds" && config.scenario !== "title-failure",
+  limits: {
+    requestMs: config.requestMs ?? requestLimits.requestMs,
+    sendAdmissionMs: config.sendAdmissionMs ?? requestLimits.sendAdmissionMs,
+  },
+})
 
 type Observation = {
   scenario: Scenario

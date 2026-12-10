@@ -20,6 +20,16 @@ test("routing normalizes one connection and selects verification and recheck tog
   expect(modelRoutingSchema.safeParse({ ...routing, recheck: { ...routing.recheck, id: "other" } }).success).toBe(false)
 })
 
+test("the optional provider ID defaults to openai-compatible with a stable fingerprint", () => {
+  const defaults = resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: env.REVIEW_MODEL_BASE_URL, REVIEW_MODEL_ID: env.REVIEW_MODEL_ID } })
+  const explicit = resolveModelRouting({ env: { ...env, REVIEW_MODEL_PROVIDER_ID: "openai-compatible" } })
+  const blank = resolveModelRouting({ env: { ...env, REVIEW_MODEL_PROVIDER_ID: "  " } })
+  expect(defaults).toEqual(explicit)
+  expect(blank).toEqual(explicit)
+  const fingerprint = (routing: typeof defaults) => createReviewFingerprint(fingerprintFixture({ routing }))
+  expect(fingerprint(defaults)).toBe(fingerprint(explicit))
+})
+
 test("fingerprint v2 changes on phase configuration and stays stable on key-only changes", () => {
   const fingerprint = (values: typeof env & { REVIEW_MODEL_API_KEY?: string; REVIEW_VERIFICATION_MODEL_ID?: string }) =>
     createReviewFingerprint(fingerprintFixture({ routing: resolveModelRouting({ env: values }) }))

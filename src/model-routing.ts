@@ -14,6 +14,7 @@ const endpointSchema = z.url().refine((value) => {
 }, "expected a credential-free HTTP(S) endpoint").transform(normalizeCredentialFreeEndpoint)
 const modelIdSchema = z.string().trim().min(1).max(256)
 const providerIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u)
+export const DEFAULT_MODEL_PROVIDER_ID = "openai-compatible"
 export const modelRouteTargetSchema = z.strictObject({
   providerId: providerIdSchema, endpoint: endpointSchema, id: modelIdSchema,
   parameters: z.strictObject({ kind: z.literal("sdk-default-v227") }),
@@ -34,7 +35,7 @@ export function resolveModelRouting({ env }: { env: Readonly<Record<string, stri
       if (env[`REVIEW_${phase}_MODEL_${field}`]?.trim()) throw new Error("cross-provider, cross-endpoint, and separate recheck overrides are unsupported")
     }
   }
-  const discovery = modelRouteTargetSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID, endpoint: env.REVIEW_MODEL_BASE_URL,
+  const discovery = modelRouteTargetSchema.parse({ providerId: env.REVIEW_MODEL_PROVIDER_ID?.trim() || DEFAULT_MODEL_PROVIDER_ID, endpoint: env.REVIEW_MODEL_BASE_URL,
     id: env.REVIEW_MODEL_ID, parameters: { kind: "sdk-default-v227" } })
   const verification = { ...discovery, id: env.REVIEW_VERIFICATION_MODEL_ID?.trim() || discovery.id }
   return modelRoutingSchema.parse({ version: "phase-routing-v1", discovery, verification, recheck: verification })

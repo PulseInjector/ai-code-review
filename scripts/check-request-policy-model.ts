@@ -96,15 +96,16 @@ try {
   await checkModel("concurrent-shared-registration", concurrentConfig, replaceOnce(concurrentModel,
     "registry EXCEPT ![i] = Stage(i)", "registry EXCEPT ![1] = Stage(i)"), ["registry"], "ConcurrentSessions")
   await checkModel("broken", brokenConfig, model, ["wireAttempts = 4", "approvals = 3"])
-  await checkModel("renewed-deadline", config, replaceOnce(model,
-    "IF s.retrying THEN s.requestDeadline ELSE s.now + RequestSeconds", "s.now + RequestSeconds"), ["requestDeadline |-> 61"])
+  await checkModel("unbounded-attempt-deadline", phaseConfig, replaceOnce(model,
+    "AttemptDeadlineForSend == Min(SessionDeadline, s.now + RequestSeconds)",
+    "AttemptDeadlineForSend == s.now + RequestSeconds"), ["attemptDeadline |-> 60"])
   await checkModel("borrowed-phase", phaseConfig, replaceOnce(model,
-    "IF s.sessionDeadline = 0 THEN s.activeDeadline ELSE s.sessionDeadline", "s.activeDeadline"), ["sessionDeadline |-> 90"])
+    "!.sessionDeadline = SessionDeadline", "!.sessionDeadline = s.activeDeadline"), ["sessionDeadline |-> 90"])
   await checkModel("skipped-backoff", config, replaceOnce(model,
     's.phase = "backoff" /\\ s.now >= s.backoffUntil', 's.phase = "backoff"'), ["delaySafe |-> FALSE"])
   await checkModel("skipped-readmission", config, replaceOnce(model,
-    "s.now + AdmissionSeconds <= Deadline /\\ (NextAttempt = 1 \\/ s.retrying)",
-    "(NextAttempt > 1 \\/ s.now + AdmissionSeconds <= Deadline) /\\ (NextAttempt = 1 \\/ s.retrying)"),
+    "s.now + AdmissionSeconds <= AttemptDeadlineForSend /\\ (NextAttempt = 1 \\/ s.retrying)",
+    "(NextAttempt > 1 \\/ s.now + AdmissionSeconds <= AttemptDeadlineForSend) /\\ (NextAttempt = 1 \\/ s.retrying)"),
     ["admissionSafe |-> FALSE", "wireAttempts = 2"])
 
   const tests = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], repositoryDirectory)
@@ -122,15 +123,16 @@ try {
       "const MAX_ATTEMPTS = 3", "const MAX_ATTEMPTS = 4"),
       "const RETRY_DELAYS_MS = [1_000, 2_000]", "const RETRY_DELAYS_MS = [1_000, 2_000, 3_000]"),
       failure: "(fail) per-call attempt cap > a fourth wire attempt" },
-    { name: "product-renewed-deadline", source: replaceOnce(source,
-      "if (!slot.retrying) {", "slot.deadline = now() + limits.requestMs\n    if (!slot.retrying) {"),
-      failure: "(fail) request admission > the 60-second request deadline" },
+    { name: "product-unbounded-attempt-deadline", source: replaceOnce(source,
+      "const attemptDeadline = Math.min(now() + limits.requestMs, state.deadlineEpochMs)",
+      "const attemptDeadline = now() + limits.requestMs"),
+      failure: "(fail) request admission > each retry gets a fresh request deadline" },
     { name: "product-borrowed-phase", source: replaceOnce(source,
       "phases.set(sessionId, { ...phase })", "phases.set(sessionId, phase)"),
       failure: "(fail) request admission > a late request cannot borrow" },
     { name: "product-skipped-readmission", source: replaceOnce(source,
-      "if (now() + limits.sendAdmissionMs > deadline)", "if (attempt === 1 && now() + limits.sendAdmissionMs > deadline)"),
-      failure: "(fail) request admission > the 60-second request deadline" },
+      "if (now() + limits.sendAdmissionMs > attemptDeadline)", "if (attempt === 1 && now() + limits.sendAdmissionMs > attemptDeadline)"),
+      failure: "(fail) request admission > a retry rechecks send admission after backoff" },
   ]
   for (const mutation of mutations) {
     const directory = join(evidenceDirectory, mutation.name)

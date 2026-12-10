@@ -43,6 +43,18 @@ export function isRetriableRequestError(error: SessionRequestError): boolean {
   return error.status !== undefined && RETRIABLE_STATUSES.has(error.status)
 }
 
+export function classifyRequestError(error: SessionRequestError): NonNullable<RequestRecord["failureClass"]> {
+  if (error.type === "provider.auth" || error.status === 401 || error.status === 403) return "auth"
+  if (["provider.quota", "provider.free-limit", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit", "provider.chatgpt-limit"].includes(error.type)) return "quota"
+  if (error.type === "provider.content-filter") return "content-filter"
+  if (["provider.invalid-request", "provider.invalid-output", "provider.unsupported-operation", "provider.no-route"].includes(error.type) || [400, 404, 422].includes(error.status ?? -1)) return "invalid-request"
+  if (error.type === "provider.rate-limit" || error.status === 429) return "rate-limit"
+  if (error.type === "provider.timeout" || error.status === 408 || error.status === 504) return "timeout"
+  if (error.type === "provider.transport") return "transport"
+  if ([500, 502, 503, 529].includes(error.status ?? -1)) return "server-error"
+  return "other"
+}
+
 // The thrown error's code is also recorded synchronously in the stop map, because a defect raised
 // inside an SDK hook may not keep its message on the way to the terminal session error.
 export class RequestPolicyStop extends Error {
@@ -51,7 +63,7 @@ export class RequestPolicyStop extends Error {
   }
 }
 
-type CallSlot = { lastAttempt: number; retrying: boolean; logicalCall?: number; deadline?: number; record?: RequestRecord }
+type CallSlot = { lastAttempt: number; retrying: boolean; logicalCall?: number; record?: RequestRecord }
 
 export type RequestPolicy = {
   plugin: Plugin.Plugin
@@ -114,7 +126,6 @@ export function createRequestPolicyPlugin(options: {
     // The SDK prepares each primary attempt anew. Keep the slot when the retry hook authorized it.
     if (!slot.retrying) {
       slot.lastAttempt = 0
-      slot.deadline = now() + limits.requestMs
       slot.logicalCall = ++logicalCall
       delete slot.record
     }
@@ -128,13 +139,12 @@ export function createRequestPolicyPlugin(options: {
     }
     const state = phaseFor(event.sessionID)
     const slot = slotFor(event.sessionID, event.kind)
-    slot.deadline ??= now() + limits.requestMs
-    const deadline = Math.min(slot.deadline, state.deadlineEpochMs)
+    const attemptDeadline = Math.min(now() + limits.requestMs, state.deadlineEpochMs)
     const attempt = slot.lastAttempt + 1
     if (attempt > MAX_ATTEMPTS) {
       stopRequest(event, "retry-exhausted", "a logical model call cannot exceed three attempts on the wire")
     }
-    if (now() + limits.sendAdmissionMs > deadline) {
+    if (now() + limits.sendAdmissionMs > attemptDeadline) {
       stopRequest(event, stageTimeoutCode(state.phase), "the active phase deadline stops a new model request")
     }
     if (attempt > 1 && !slot.retrying) {
@@ -151,7 +161,7 @@ export function createRequestPolicyPlugin(options: {
       kind: event.kind,
       attempt,
       logicalCall: slot.logicalCall ?? ++logicalCall,
-      deadlineEpochMs: Math.floor(deadline),
+      deadlineEpochMs: Math.floor(attemptDeadline),
       startedAt: wallTime(),
       finishedAt: null,
       status: null,
@@ -167,7 +177,7 @@ export function createRequestPolicyPlugin(options: {
     }
     if (typeof event.request === "object" && event.request !== null) openRecords.set(event.request, record)
     if (event.request instanceof Request) {
-      event.request.headers.set(DEADLINE_HEADER, String(deadline))
+      event.request.headers.set(DEADLINE_HEADER, String(attemptDeadline))
     }
     onChange()
   }
@@ -205,9 +215,12 @@ export function createRequestPolicyPlugin(options: {
     const slot = kind === undefined ? undefined : slotFor(event.sessionID, kind)
     const record = slot?.record
     const streamTransportError = record?.status === 200 && (event.error.type === "provider.transport" || event.error.type === "provider.timeout")
-    if (record && (record.outcome === "started" || streamTransportError)) {
-      record.finishedAt = wallTime()
-      record.outcome = "transport-error"
+    if (record !== undefined) {
+      record.failureClass = classifyRequestError(event.error)
+      if (record.outcome === "started" || streamTransportError) {
+        record.finishedAt = wallTime()
+        record.outcome = isRetriableRequestError(event.error) ? "transport-error" : "unknown"
+      }
       onChange()
     }
     if (!isRetriableRequestError(event.error)) {
@@ -229,7 +242,7 @@ export function createRequestPolicyPlugin(options: {
     }
     const state = phaseFor(event.sessionID)
     const delay = Math.max(RETRY_DELAYS_MS[delayIndex]!, event.error.retryAfterMs ?? 0)
-    if (now() + delay + limits.sendAdmissionMs > Math.min(state.deadlineEpochMs, slot?.deadline ?? now() + limits.requestMs)) {
+    if (now() + delay + limits.sendAdmissionMs > state.deadlineEpochMs) {
       stops.set(event.sessionID, { code: stageTimeoutCode(state.phase), error: event.error })
       event.decision = { retry: false }
       return

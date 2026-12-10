@@ -19,7 +19,7 @@ It runs type checking, unit tests, SDK lifecycle, Java toolchain, and the `revie
 bun run verify --live
 ```
 
-It requires the four `REVIEW_MODEL_*` settings described in `ENVIRONMENT.md`, sends a model smoke request and runs the three-case review acceptance. This may incur provider charges. `bun run verify doctor --live` checks only that the values parse; it does not prove connectivity or key validity.
+It requires the three `REVIEW_MODEL_*` settings described in `ENVIRONMENT.md`, sends a model smoke request and runs the three-case review acceptance. The provider identifier is optional. This may incur provider charges. `bun run verify doctor --live` checks only that the values parse; it does not prove connectivity or key validity.
 
 ## Doctor
 

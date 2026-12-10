@@ -132,7 +132,7 @@ test("trivial review uses a six-step session without skipping model work", async
 
 test("one specialist cannot clear another specialist's unread page", async () => {
   const root = await mkdtemp(join(tmpdir(), "specialist-pending-page-")), material = join(root, "material")
-  await mkdir(join(material, "head"), { recursive: true }); await writeFile(join(material, "head/A.java"), "first\nsecond\nthird\n")
+  await mkdir(join(material, "head"), { recursive: true }); await writeFile(join(material, "head/A.java"), `${"x".repeat(2_500)}\nsecond\nthird\n`)
   const steps = new Map<string, number>(), boundaryRead = Promise.withResolvers<void>()
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const text = await request.text(), role = SPECIALISTS.find(({ id }) => text.includes(`ROLE_${id}`))?.id
@@ -141,7 +141,7 @@ test("one specialist cannot clear another specialist's unread page", async () =>
     if (role === "boundary" && step === 1) boundaryRead.resolve()
     if (step === 0 && role !== "contract") {
       if (role === "logic") await boundaryRead.promise
-      return resultToolResponse("read", JSON.stringify({ path: "head/A.java", offset: 1, limit: role === "boundary" ? 1 : 100 }))
+      return resultToolResponse("read", JSON.stringify({ path: "head/A.java", offset: role === "boundary" ? 1 : 2, limit: role === "boundary" ? 1 : 100 }))
     }
     if (step === (role === "contract" ? 0 : 1)) return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
     return done()
@@ -156,7 +156,7 @@ test("one specialist cannot clear another specialist's unread page", async () =>
     expect(result.status).toBe("complete")
     const boundary = result.submissions.find(({ name }) => name === "discover-boundary")!.sessionId
     const logic = result.submissions.find(({ name }) => name === "discover-logic")!.sessionId
-    expect(result.readBudget.records.find(({ sessionID }) => sessionID === boundary)?.pending).toBe(true)
+    expect(result.readBudget.records.find(({ sessionID }) => sessionID === boundary)).toMatchObject({ pending: true, truncationKind: "line-limit" })
     expect(result.readBudget.records.find(({ sessionID }) => sessionID === logic)?.pending).toBe(false)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)

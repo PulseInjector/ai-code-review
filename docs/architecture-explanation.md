@@ -108,3 +108,38 @@ The current architecture runs locally through the CLI or inside GitHub Actions w
 - `src/verification/` drives public CLI journeys and saves deterministic evidence.
 
 Start a change at the boundary that owns its input and invariant. Check [PLAN.md](../PLAN.md) for current segment status. Versioned contracts live in the latest `docs/segment-N-design.md`.
+
+## Debugging map
+
+| Symptom | Owning code | Evidence to inspect |
+| --- | --- | --- |
+| Missing or invalid model configuration | `src/model-routing.ts`, `src/runtime/worker-process.ts` | Named environment fields, `configuration.json`, `bun run verify doctor --live` |
+| Review is partial after tool reads | `src/runtime/context-limits.ts`, `src/review-engine.ts` | `tool-trace.json` pending records and `truncationKind`, `coverage.json` |
+| Model retry or phase timeout | `src/runtime/request-policy.ts`, `src/budget-policy.ts` | `requests.json` attempt deadlines and `failureClass`, `timing.json`, `sessions.json` |
+| PR run produces no usable report | `src/action-entry.ts`, `src/publish.ts` | Action error annotation, step summary, handoff presence, `publish-result.json` |
+| Incremental discovery falls back to a full range | `src/scope.ts`, `src/state.ts` | Report discovery range, fingerprint, checkpoint, and fallback conditions |
+| Finding stays open after feedback or a fix | `src/feedback.ts`, `src/rechecks.ts`, `src/state.ts` | Feedback rejections, code assessment, attempted snapshot, tracking revision |
+| Local history or automatic output is refused | `src/local-store.ts`, `src/cli.ts` | Root path, permissions, symlink components, `REVIEW_HISTORY_DIRECTORY` |
+| Evaluation report has unknown metrics | `src/eval-metrics.ts`, `src/eval.ts` | Frozen batch, terminal states, missing usage, adjudication tips, prices |
+
+Normal bounded `read` pagination records `truncationKind: pagination` with
+`pending: false`. Byte-budget, line-length, and search limits remain pending
+until the missing work is resolved. A zero-finding partial report therefore
+does not establish full coverage.
+
+## Trust boundaries
+
+| Boundary | Enforcing owner | Contract |
+| --- | --- | --- |
+| Target repository to snapshot | `src/context.ts` | Fixed commit resolution, explicit base `REVIEW.md`, excluded secrets and ambient instructions, no symlink or binary material |
+| Model to review result | `src/runtime/review-output.ts`, `src/phase-validation.ts` | Structured submission and exact citations against fixed material |
+| Tools to prepared material | `src/runtime/context-limits.ts`, `src/runtime/isolation.ts` | Read-only tools, path confinement, shared byte caps, isolated worker directories |
+| Provider to retry policy | `src/runtime/request-policy.ts` | Structured error classes, three attempts, fresh attempt deadlines within immutable session deadlines, no model redirects |
+| Review job to publish job | `src/handoff.ts`, `src/publish.ts` | Current strict schemas, fixed product identity, package hashes, run and attempt identity, freshness checks |
+| Comment to lifecycle state | `src/comment.ts`, `src/feedback.ts` | Owned canonical state, bounded bytes, exact IDs, actor-bound write or admin permission |
+| CLI to private history | `src/local-store.ts` | Private directories and files outside checkouts, no symlink components, redacted append-only frames |
+
+The review job receives the model API key and read permissions. Publication
+receives PR write permission without the model key. History I/O belongs to the
+CLI and evaluation adapters; the review engine and state reducers do not write
+local journals or GitHub comments.

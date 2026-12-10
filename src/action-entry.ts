@@ -8,6 +8,7 @@ import { readProductIdentity } from "./product-identity"
 import { readReviewAdmission, type GitHubReaderDeps } from "./github"
 import { createBudget, systemClock } from "./budget"
 import { admissionNotice, automaticFollowUpLimitSchema } from "./churn-guard"
+import { redactFloor } from "./redact"
 
 export type ActionCommand = { argv: string[]; cwd: string; env: NodeJS.ProcessEnv }
 type CommandResult = { exitCode: number; stdout: string }
@@ -41,7 +42,7 @@ function failureMessage(error: unknown, env: NodeJS.ProcessEnv): string {
     .filter((value): value is string => value !== undefined && value !== "")
     .sort((left, right) => right.length - left.length)
   for (const credential of credentials) message = message.replaceAll(credential, "[redacted]")
-  message = message.replaceAll("::", ": :").replace(/[\r\n]+/gu, " ")
+  message = redactFloor(message.replace(/[\r\n]+/gu, " "), credentials).replaceAll("::", ": :")
   let bounded = ""
   let bytes = 0
   for (const character of message) {
@@ -51,6 +52,15 @@ function failureMessage(error: unknown, env: NodeJS.ProcessEnv): string {
     bytes += characterBytes
   }
   return bounded || "the Action command failed"
+}
+
+async function writeFailureSummary(path: unknown, failure: { code: string; message: string }): Promise<void> {
+  const parsed = absolutePath.safeParse(path)
+  if (!parsed.success) return
+  try {
+    const message = failure.message.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    await appendFile(parsed.data, `## AI code review failed\n\n**${failure.code}**: ${message}\n\n`)
+  } catch { /* The summary is supplemental; retain the primary Action failure. */ }
 }
 
 async function execute({ argv, cwd, env }: ActionCommand): Promise<CommandResult> {
@@ -86,8 +96,7 @@ export async function runAction(env: NodeJS.ProcessEnv = process.env, deps: Acti
       "handoff-artifact": mode === "review" ? `ai-code-review-handoff-${runId}-${attempt}` : "",
       "replay-artifact": mode === "review" ? `ai-code-review-replay-${runId}-${attempt}` : "",
       "comment-id": "",
-      admission: mode === "review" && env.GITHUB_EVENT_NAME === "issue_comment" ? "ignore"
-        : mode === "review" && env.GITHUB_EVENT_NAME === "pull_request" ? "pause" : "admit",
+      admission: "",
       "guard-reason": "",
       "guard-used": "0",
       "guard-limit": "",
@@ -150,6 +159,8 @@ export async function runAction(env: NodeJS.ProcessEnv = process.env, deps: Acti
       message: failureMessage(error, env),
     })
     stderr(`[${failure.code}] ${failure.message}\n`)
+    stdout(`::error::[${failure.code}] ${failure.message}\n`)
+    await writeFailureSummary(env.GITHUB_STEP_SUMMARY, failure)
     return 1
   }
 }

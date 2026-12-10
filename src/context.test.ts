@@ -2,7 +2,7 @@ import { gitShaSchema } from "./identity"
 import { completeCheckpointSchema } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
-import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { parseReviewInput } from "./cli"
@@ -81,7 +81,7 @@ test("prepares fixed Git snapshots with rename, deletion, and excluded inputs", 
 
     const command = Bun.spawnSync(["bun", "run", "review", "--", "--repo", repo, "--base", base, "--head", head, "--out", join(root, "cli")], {
       cwd: join(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe",
-      env: { ...process.env, REVIEW_MODEL_API_KEY: "" },
+      env: { ...process.env, REVIEW_MODEL_API_KEY: "", REVIEW_HISTORY_DIRECTORY: join(await realpath(root), "history") },
     })
     expect(command.exitCode).toBe(1)
     expect(JSON.parse(new TextDecoder().decode(command.stdout)).result.status).toBe("failed")

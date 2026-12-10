@@ -88,7 +88,7 @@ test("production worker independently rechecks five IDs in two batches before di
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
 
-test.each(["headers", "stream"])("the installed SDK stops stalled %s within the logical request deadline", async (mode) => {
+test.each(["headers", "stream"])("the installed SDK retries stalled %s within per-attempt deadlines", async (mode) => {
   const root = await mkdtemp(join(tmpdir(), "request-deadline-"))
   const material = join(root, "material")
   await mkdir(material)
@@ -110,10 +110,14 @@ test.each(["headers", "stream"])("the installed SDK stops stalled %s within the 
         requestLimits: { requestMs: 300, sendAdmissionMs: 100, batchMs: 2_000, batchAdmissionMs: 100 } },
       prompts: [{ name: "smoke", text: "Reply once." }],
     })
-    expect(count).toBe(1)
+    expect(count).toBe(3)
     expect(result.status).not.toBe("complete")
-    expect(Date.now() - start).toBeLessThan(5_000)
-    expect(result.requests.records).toHaveLength(1)
-    expect(result.requests.records[0]?.deadlineEpochMs).toBeLessThan(start + 5_000)
+    expect(Date.now() - start).toBeLessThan(7_000)
+    const attempts = result.requests.records.filter(({ kind }) => kind === "primary")
+    expect(attempts).toHaveLength(3)
+    expect(attempts.map(({ attempt }) => attempt)).toEqual([1, 2, 3])
+    expect(attempts.map(({ outcome, failureClass }) => ({ outcome, failureClass }))).toEqual(Array(3).fill({ outcome: "transport-error", failureClass: "transport" }))
+    expect(attempts[1]?.deadlineEpochMs).toBeGreaterThan(attempts[0]?.deadlineEpochMs ?? Number.POSITIVE_INFINITY)
+    expect(attempts[2]?.deadlineEpochMs).toBeGreaterThan(attempts[1]?.deadlineEpochMs ?? Number.POSITIVE_INFINITY)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 15_000)

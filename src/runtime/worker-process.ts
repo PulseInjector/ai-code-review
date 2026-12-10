@@ -28,7 +28,31 @@ export type WorkerOptions = z.input<typeof workerOptionsSchema>
 // The non-secret model identity resolves once at initialization so a zero-request run records
 // its configured model without ever loading the credential.
 export function loadModelConfiguration(env: NodeJS.ProcessEnv = process.env) {
-  const routing = resolveModelRouting({ env })
+  const missing = (["REVIEW_MODEL_BASE_URL", "REVIEW_MODEL_ID", "REVIEW_MODEL_API_KEY"] as const)
+    .filter((name) => !env[name]?.trim())
+  if (missing.length > 0) {
+    throw new Error(`missing model configuration: ${missing.join(", ")}. Copy .env.example to .env.local, set these values, then run bun run verify doctor --live to check their formats.`)
+  }
+  let routing: ReturnType<typeof resolveModelRouting>
+  try {
+    routing = resolveModelRouting({ env })
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("cross-provider")) {
+      throw new Error("unsupported model overrides: REVIEW_VERIFICATION_MODEL_PROVIDER_ID, REVIEW_VERIFICATION_MODEL_BASE_URL, REVIEW_VERIFICATION_MODEL_API_KEY, and REVIEW_RECHECK_MODEL_ID are not supported. See .env.example for the supported fields.")
+    }
+    const variables = error instanceof z.ZodError
+      ? [...new Set(error.issues.flatMap(({ path }) => {
+        const parts = path.map(String)
+        const field = parts.at(-1)
+        if (field === "providerId") return ["REVIEW_MODEL_PROVIDER_ID"]
+        if (field === "endpoint") return ["REVIEW_MODEL_BASE_URL"]
+        if (field === "id") return [parts.includes("verification") || parts.includes("recheck") ? "REVIEW_VERIFICATION_MODEL_ID" : "REVIEW_MODEL_ID"]
+        return []
+      }))]
+      : []
+    const names = variables.length > 0 ? variables.join(", ") : "REVIEW_MODEL_PROVIDER_ID, REVIEW_MODEL_BASE_URL, REVIEW_MODEL_ID, and REVIEW_VERIFICATION_MODEL_ID"
+    throw new Error(`invalid model configuration (${names}). Check .env.example, then run bun run verify doctor --live to check the field formats.`)
+  }
   const apiKey = z.string().trim().min(1).parse(env.REVIEW_MODEL_API_KEY)
   return { routing, apiKey }
 }

@@ -19,6 +19,7 @@ type Scenario =
   | "compaction-retry-cap"
   | "compaction-terminal"
   | "stream-retry"
+  | "attempt-timeout-retry"
 
 type DriverObservation = {
   scenario: Scenario
@@ -84,7 +85,7 @@ function classifyKind(body: string): RequestKind {
   return "primary"
 }
 
-async function startScriptServer(script: (kind: RequestKind, kindIndex: number) => Response): Promise<ScriptServer> {
+async function startScriptServer(script: (kind: RequestKind, kindIndex: number) => Response | Promise<Response>): Promise<ScriptServer> {
   const counts: Record<RequestKind, number> = { primary: 0, compaction: 0, title: 0, generate: 0 }
   const times: ScriptServer["times"] = { primary: [], compaction: [], title: [], generate: [] }
   const paths: string[] = []
@@ -98,7 +99,7 @@ async function startScriptServer(script: (kind: RequestKind, kindIndex: number) 
       const kind = classifyKind(body)
       counts[kind] += 1
       times[kind].push(performance.now())
-      return script(kind, counts[kind])
+      return await script(kind, counts[kind])
     },
   })
   const port = server.port
@@ -106,7 +107,12 @@ async function startScriptServer(script: (kind: RequestKind, kindIndex: number) 
   return { port, counts: () => ({ ...counts }), times, paths, stop: () => server.stop(true) }
 }
 
-async function driveScenario(scenario: Scenario, script: (kind: RequestKind, kindIndex: number) => Response, timeoutMs = 90_000): Promise<DriverObservation & { serverCounts: Record<RequestKind, number>; times: ScriptServer["times"]; paths: string[] }> {
+async function driveScenario(
+  scenario: Scenario,
+  script: (kind: RequestKind, kindIndex: number) => Response | Promise<Response>,
+  timeoutMs = 90_000,
+  limits: { phaseMs?: number; requestMs?: number; sendAdmissionMs?: number } = {},
+): Promise<DriverObservation & { serverCounts: Record<RequestKind, number>; times: ScriptServer["times"]; paths: string[] }> {
   const root = await mkdtemp(join(tmpdir(), "scripted-provider-"))
   const server = await startScriptServer(script)
   try {
@@ -121,6 +127,7 @@ async function driveScenario(scenario: Scenario, script: (kind: RequestKind, kin
       baseURL: `http://127.0.0.1:${server.port}/v1`,
       configDirectory: join(home, "config"),
       materialDirectory: material,
+      ...limits,
     }), { mode: 0o600 })
     const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "scripted-provider-driver.ts"), configPath, outputPath], {
       cwd: material,
@@ -207,6 +214,23 @@ test("a primary stream transport error keeps its retry record after HTTP 200", a
   expect(observation.serverCounts.title).toBe(0)
 }, 120_000)
 
+test("a stalled attempt retries with a fresh request deadline while phase time remains", async () => {
+  const observation = await driveScenario("attempt-timeout-retry", async (kind, index) => {
+    if (kind === "primary" && index === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1_500))
+      return streamResponse("late response")
+    }
+    return streamResponse("OK")
+  }, 120_000, { phaseMs: 20_000, requestMs: 500, sendAdmissionMs: 250 })
+  const attempts = observation.requests.records.filter(({ kind }) => kind === "primary")
+  expect(attempts.map(({ attempt }) => attempt)).toEqual([1, 2])
+  expect(attempts[0]).toMatchObject({ outcome: "transport-error", failureClass: "transport" })
+  expect(attempts[1]?.deadlineEpochMs).toBeGreaterThan(attempts[0]?.deadlineEpochMs ?? Number.POSITIVE_INFINITY)
+  expect(attempts[1]?.status).toBe(200)
+  expect(observation.turn?.outcome).toBe("succeeded")
+  expect(observation.serverCounts.primary).toBe(2)
+}, 120_000)
+
 test("a third retry never reaches the provider and the session fails with the transport error", async () => {
   const observation = await driveScenario("retry-exhausted", (kind) => kind === "primary" ? errorResponse(500, { error: "server unavailable" }) : streamResponse("OK"))
   const primary = observation.requests.records.filter((record) => record.kind === "primary")
@@ -286,7 +310,7 @@ test("a 429 insufficient_quota is classified provider.quota and never retries de
   const observation = await driveScenario("quota-conflict", (kind) => kind === "primary" ? insufficientQuotaResponse() : streamResponse("OK"))
   expect(observation.attemptsByKind?.primary).toEqual([1])
   expect(observation.serverCounts.primary).toBe(1)
-  expect(observation.requests.records.find((record) => record.kind === "primary")?.status).toBe(429)
+  expect(observation.requests.records.find((record) => record.kind === "primary")).toMatchObject({ status: 429, failureClass: "quota" })
   expect(observation.turn?.outcome).toBe("failed")
   expect(observation.turn?.errorType).toBe("provider.quota")
 }, 120_000)
@@ -295,6 +319,7 @@ test("primary ignores a provider retry hint on HTTP 401", async () => {
   const observation = await driveScenario("retry-exhausted", authWithRetryHint)
   expect(observation.serverCounts.primary).toBe(1)
   expect(observation.attemptsByKind?.primary).toEqual([1])
+  expect(observation.requests.records.find((record) => record.kind === "primary")?.failureClass).toBe("auth")
   expect(observation.turn).toEqual({ outcome: "failed", errorType: "provider.auth" })
 }, 120_000)
 

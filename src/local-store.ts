@@ -97,6 +97,22 @@ export async function resolveStoreLocation(input: { env: Readonly<Record<string,
   return { root, forbiddenCheckouts: input.forbiddenCheckouts.map((path) => resolve(path)) }
 }
 
+export async function createAutoRunPath(input: { location: StoreLocation; runId: string; at?: Date }): Promise<string> {
+  const runId = uuid.parse(input.runId)
+  const { location } = input
+  await admit(location.root, location.forbiddenCheckouts)
+  await privateDirectory(location.root)
+  const runsDirectory = join(location.root, "runs")
+  await privateDirectory(runsDirectory)
+  await admit(runsDirectory, location.forbiddenCheckouts)
+  const timestamp = (input.at ?? new Date()).toISOString().replace(/[-:]|\.\d{3}/gu, "")
+  const shortRunId = runId.replaceAll("-", "").slice(0, 12)
+  const output = join(runsDirectory, `${timestamp}-${shortRunId}`)
+  if (await statIfPresent(output)) throw new Error("auto-generated review output already exists")
+  await admit(output, location.forbiddenCheckouts)
+  return output
+}
+
 type Json = z.infer<ReturnType<typeof z.json>>
 function scrub(value: Json, secrets: readonly string[]): Json {
   if (typeof value === "string") return redactFloor(value, secrets)

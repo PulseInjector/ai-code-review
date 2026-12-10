@@ -78,12 +78,17 @@ test.each([
 
 test("an entry preflight failure masks the key before its diagnostic", async () => {
   const f = await fixture()
+  f.env.GITHUB_EVENT_NAME = "pull_request"
+  f.env.GITHUB_STEP_SUMMARY = join(f.root, "summary.md")
   f.env.REVIEW_PRODUCT_COMMIT = "main"
   expect(await runAction(f.env, { execute: f.execute, stdout: (s) => f.logs.push(s), stderr: (s) => f.logs.push(s) })).toBe(1)
   expect(f.logs[0]).toStartWith("::add-mask::")
   expect(f.logs[1]).toContain("[input-invalid]")
   expect(f.logs[1]).not.toContain("main")
+  expect(f.logs[2]).toContain("::error::[input-invalid]")
   expect(f.calls).toHaveLength(0)
+  expect(await readFile(f.env.GITHUB_OUTPUT!, "utf8")).toContain("admission=\n")
+  expect(await readFile(f.env.GITHUB_STEP_SUMMARY!, "utf8")).toContain("AI code review failed")
 })
 
 test("an entry validation diagnostic names the rejected environment field without echoing its value", async () => {

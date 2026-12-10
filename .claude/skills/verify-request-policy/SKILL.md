@@ -34,14 +34,14 @@ The printed evidence directory retains `summary.json`, all `.out` files, the exa
 `PolicyInvariant` requires all of the following:
 
 - A logical call sends at most three requests, and every retry has an approval.
-- Every send leaves at least 15 seconds before the original request and session deadlines.
+- Every send leaves at least 15 seconds before its fresh per-attempt deadline and immutable session deadline.
 - A retry approval follows a retryable error and leaves room for its delay and admission window.
 - A retry waits at least its configured delay and the representative `Retry-After` value.
-- A retry preserves its logical-call deadline. An old session preserves its registered stage deadline when another session starts.
+- Each retry gets a fresh 60-second attempt deadline, bounded by the immutable session deadline. An old session preserves its registered stage deadline when another session starts.
 
-Extra requests waste provider cost. Renewed or borrowed deadlines allow work beyond the budget promised to that call or session.
+Extra requests waste provider cost. An attempt deadline above the registered session deadline allows work beyond the phase budget.
 
-The previous production admission minimum was 2 seconds. Checkpoint 3 intentionally changed it to 15 seconds and introduced the 60-second logical-call deadline. The contract is recorded in [the Segment 3 budget table](../../../docs/segment-3-design.md#budget-policy) and in commit `66c01979057067f8238df922379d86540728e587`. The attempt cap, retry classification, and 1-second and 2-second base delays remain unchanged.
+The previous production admission minimum was 2 seconds. Segment 3 changed it to 15 seconds and introduced a sticky 60-second logical-call deadline in commit `66c01979057067f8238df922379d86540728e587`. Segment 5 replaces that bound with a fresh 60-second deadline for each attempt, inside the immutable session deadline. The attempt cap, retry classification, and 1-second and 2-second base delays remain unchanged.
 
 ## Model and code mapping
 
@@ -49,13 +49,13 @@ The serial model describes one primary call after explicit registration, startin
 
 | Model action or value | Code owner and meaning |
 | --- | --- |
-| `ModelRequest` | [`modelHook` and `phaseFor`](../../../src/runtime/request-policy.ts) capture the session phase, start a fresh logical deadline, and preserve the slot for an approved retry. |
-| `SendRequest` and `RejectRequest*` | `requestHook` checks the cap, then the earliest deadline, then retry approval. A send increments the attempt and consumes the approval. `RejectAdmission` and `RejectUnapprovedRetry` model the other refusals. |
+| `ModelRequest` | [`modelHook` and `phaseFor`](../../../src/runtime/request-policy.ts) capture the immutable session phase and preserve the slot for an approved retry. |
+| `SendRequest` and `RejectRequest*` | `requestHook` computes a fresh `min(now + requestMs, sessionDeadline)` for every wire attempt, checks the cap and admission window, then checks retry approval. A send increments the attempt and consumes the approval. `RejectAdmission` and `RejectUnapprovedRetry` model the other refusals. |
 | `ReturnError` | The environment delivers a representative error to the retry hook. Provider parsing is outside the model. |
 | `RejectNonRetriable`, `RejectRetryCap`, `RejectRetryDelay`, `RejectRetryDeadline`, and `ApproveRetry` | `retryHook` makes these decisions in code order. Approval records a delay without advancing time. |
 | `Tick` and `FinishBackoff` | Time passes independently before, during, and after SDK backoff. `requestHook` checks admission again after the retry's `modelHook`. |
 | `AdvancePhase` | [`runRuntime`'s `runPhase`](../../../src/runtime/opencode-v227.ts) registers a later session while an old session can still receive a late hook. The old registration keeps its original deadline. |
-| `Deadline` | `Math.min(slot.deadline, state.deadlineEpochMs)`. `runPhase` supplies the minimum batch, stage, and analysis deadline as the session deadline. |
+| `SessionDeadline` and `AttemptDeadline` | The registration captures the minimum batch, stage, and analysis deadline. Each `http.request` computes `Math.min(now() + limits.requestMs, state.deadlineEpochMs)`; retry approval uses only the captured session deadline. |
 | `Expire` and `ReturnSuccess` | Abstract transport expiry and response completion. [`modelTransportFetch`](../../../src/runtime/request-policy.ts) supplies the absolute deadline to fetch. Actual header, body, and abort behavior require runtime tests. |
 | `AdmissionSeconds` and `RequestSeconds` | [`requestLimits`](../../../src/budget-policy.ts) owns the defaults. The runner checks their millisecond equivalents and `MODEL_ADMISSION_MS`. |
 | `MaxAttempts`, `RetryDelay2`, and `RetryDelay3` | `MAX_ATTEMPTS` and `RETRY_DELAYS_MS`. The real-hook tests check these private constants through observable behavior. |
@@ -63,11 +63,11 @@ The serial model describes one primary call after explicit registration, startin
 
 [`budget.ts`](../../../src/budget.ts), [`budget-policy.ts`](../../../src/budget-policy.ts), [`runtime/contracts.ts`](../../../src/runtime/contracts.ts), and [`worker-process.ts`](../../../src/runtime/worker-process.ts) construct or transport the deadline inputs. Read changes there even when `request-policy.ts` is unchanged. No other production module writes the policy's slots or cached session phases at the sync commit.
 
-The ghost booleans retain whether any send or approval violated the original bounds. They do not change the modeled policy's decisions. `DeadlineIdentity` checks original deadlines independently of the guards, so renewing a deadline cannot make the promise pass by moving its bound.
+The ghost booleans retain whether any send or approval violated the original bounds. They do not change the modeled policy's decisions. `DeadlineIdentity` separately requires every attempt deadline to stay within the captured session deadline.
 
 ## Bounds and assumptions
 
-Time uses integer seconds. The request-bound configuration starts with a 90-second session deadline, a 60-second logical deadline, and a later phase ending at second 120. The phase-bound configuration starts with a 30-second session deadline and registers a later session with a deadline at second 90. Both check every reachable state within their finite clock ranges. Neither configuration truncates the search with a state constraint.
+Time uses integer seconds. The request-bound configuration starts with a 90-second session deadline and a fresh 60-second attempt deadline, with a later phase ending at second 120. The phase-bound configuration starts with a 30-second session deadline and registers a later session with a deadline at second 90. Both check every reachable state within their finite clock ranges. Neither configuration truncates the search with a state constraint.
 
 The earlier model used a six-unit abstract budget, or ten units for its cap mutation. These bounds now use explicit seconds and two independent deadlines. No bound was reduced. The three-attempt contract, 11 representative errors, and `Retry-After` values `{0, 3}` are retained. The deliberately broken cap configuration permits four attempts and a third backoff delay while retaining the required cap of three.
 
@@ -89,7 +89,7 @@ read bytes, transport cancellation timing, scheduler reservations, and SDK
 internals. Installed runtime tests cover these concrete boundaries where stated.
 A passing bounded model does not prove the excluded behavior.
 
-The current scripted tests check stream disconnects and parent timeouts. They do not directly measure the full 60-second logical deadline across delayed headers and a slow or stalled response body. `Expire` assumes transport expiry, so the formal pass does not fill that test gap.
+The scripted-provider test also stalls the first attempt past a short configured request limit, then proves the SDK retries under a fresh attempt deadline while the phase still has time. `Expire` abstracts transport expiry; installed runtime checks cover the concrete abort and retry behavior.
 
 ## Sensitivity checks
 
@@ -98,7 +98,7 @@ The runner requires these intentional defects to fail:
 | Defect | Required evidence |
 | --- | --- |
 | Permit a fourth attempt and its delay | TLC reaches `wireAttempts = 4` after `approvals = 3`. The copied product fails the fourth-wire-attempt test. |
-| Renew the request deadline on a retry | TLC changes the deadline from second 60 to second 61. The copied product fails the 60-second request-deadline test. |
+| Let an attempt deadline exceed the registered session deadline | TLC reaches `attemptDeadline = 60` with a 30-second session deadline. The copied product fails the test that each retry gets a fresh request deadline bounded by its phase. |
 | Read the current phase again for an old session | TLC changes the captured deadline from second 30 to second 90. The copied product stops copying the registration and fails the late-session deadline test. |
 | Finish backoff immediately | TLC records `delaySafe = FALSE`. Installed SDK backoff behavior is checked separately by the runtime suite. |
 | Share one registration across concurrent sessions | The concurrent model violates immutable per-session registration. |
@@ -108,7 +108,8 @@ Mutation replacements require exactly one source match. If a refactor breaks a r
 
 ## Coverage record
 
-- Sync commit: `ce1543ef8af62e05246f10c3481235cccca5714a`.
+- Sync commit: `2bcf822` (Segment 5 C1).
+- Segment 5 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass. The per-attempt model replaces the old sticky logical-call deadline. Installed runtime checks pass with stalled header and stream retries, immutable session registration, and shared read limits.
 - C6 proof: both serial models, the concurrent model, six model mutations, and four real-hook mutations pass.
 - Previous sync commit: `5bdd14de7ec38b9103a9d34eb3c1691203a03088`.
 - Previous recorded baseline: `d63f9a102a5451ba2ed5e785c05dfdcfdafbe916`. The model also changed in `66c01979057067f8238df922379d86540728e587`, without moving that baseline to the checked commit.

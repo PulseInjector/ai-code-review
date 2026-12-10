@@ -51,6 +51,11 @@ export const submissionSchema = z.discriminatedUnion("kind", [
   }),
 ])
 export type Submission = z.infer<typeof submissionSchema>
+export const requestFailureClassSchema = z.enum([
+  "rate-limit", "timeout", "transport", "server-error", "auth", "quota", "invalid-request", "content-filter", "other",
+])
+export const truncationKindSchema = z.enum(["pagination", "line-limit", "search-limit", "read-budget"])
+export type TruncationKind = z.infer<typeof truncationKindSchema>
 export const requestRecordSchema = z.strictObject({
   sequence: z.int().positive(),
   phase: z.enum(["initialization", "discovery", "verification"]),
@@ -59,6 +64,7 @@ export const requestRecordSchema = z.strictObject({
   attempt: z.int().min(1).max(3),
   logicalCall: z.int().positive().optional(),
   deadlineEpochMs: z.int().positive().optional(),
+  failureClass: requestFailureClassSchema.optional(),
   startedAt: instantSchema,
   finishedAt: instantSchema.nullable(),
   status: z.int().min(100).max(599).nullable(),
@@ -109,7 +115,8 @@ export const readRecordSchema = z.strictObject({
   sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]),
   path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
   status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
-  truncated: z.boolean(), pending: z.boolean(), nextOffset: z.int().positive().optional(),
+  truncated: z.boolean(), pending: z.boolean(), truncationKind: truncationKindSchema.optional(),
+  nextOffset: z.int().positive().optional(),
 })
 export const readBudgetSchema = z.strictObject({
   consumedBytes: z.int().nonnegative(), truncated: z.boolean(), exhausted: z.boolean(),

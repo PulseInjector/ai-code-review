@@ -23,13 +23,18 @@ request #19 on 2026-12-06. Deterministic verification and both live acceptance
 layers passed on 2026-12-05 against `8cc0997`. See
 [docs/segment-3-design.md](docs/segment-3-design.md).
 
-Segment 4, local JSONL history, orchestration, and eval-driven tuning, has
-Checkpoints C1 through C8 complete on `feat/segment-4` and awaits integration
-review and merge in pull request #21. The frozen outcome keeps monolithic
-discovery and the primary route, restores the verification prompt, and marks
-the independent acceptance suite `acceptance-observed` after 36/36 reviews
-passed. [docs/segment-4-design.md](docs/segment-4-design.md) owns the checkpoint
-changelog and result links.
+Segment 4, local JSONL history, orchestration, and eval-driven tuning, is
+merged into `main` in pull request #21 (`846815e`). The frozen outcome keeps
+monolithic discovery and the primary route, restores the verification prompt,
+and marks the independent acceptance suite `acceptance-observed` after 36/36
+reviews passed. [docs/segment-4-design.md](docs/segment-4-design.md) owns the
+checkpoint changelog and result links.
+
+Segment 5 implementation and release acceptance are complete on
+`feat/segment-5`, pending integration review. C1–C3 deterministic checks, C4
+documentation, the complete offline suite, local live checks, and the pinned
+`v1.0.0` hosted lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md)
+and [release verification record](docs/segment-5-release-results.md).
 
 ## Goal and scope
 
@@ -43,7 +48,7 @@ comparison.
 
 The delivery includes the review program, an Action with a reusable workflow,
 the JSONL history store, prompts and orchestration, fixed cases with an eval
-program, onboarding docs, and one independent user trial.
+program, core-capability documentation, and verified release workflows.
 
 ### Foundational architecture
 
@@ -110,7 +115,7 @@ segments reuse the earlier entry points.
 | 2. Reliable feedback on a PR | Automatic and manual triggers, two-job trust boundary, one summary comment, failure and partial feedback, stale handling, and retries. |
 | 3. Incremental review and fix follow-up | Stable finding IDs, incremental checkpoints, due open rechecks, separate code and tracking state, capacity limits, and recovery (completes the PR-comment state machine). |
 | 4. Local JSONL history, orchestration, and eval-driven tuning | Local append-only JSONL run history, fixed-case evals, paired verification control, concurrent specialist discovery with change tiering, prompt tuning, tiered-model comparison, and loop guardrails. |
-| 5. Release and frictionless independent onboarding | A versioned release, zero-command default onboarding UX, one independent user trial, measured results, and the documented storage boundary. |
+| 5. Core hardening, onboarding polish, and release | Core runtime reliability fixes (bounded read pagination and three-level request deadlines), PR onboarding and interaction fixes, lightweight CLI defaults, core-capability documentation, and two-step SHA-pinned release verification. |
 
 ## Segment 1: one real review locally (completed)
 
@@ -185,8 +190,8 @@ alerts on 24 normal or fixed observations. The suite is marked
 `acceptance-observed` and cannot serve as unseen evidence for later tuning.
 
 Control B and the tiered route did not beat their baselines, so monolithic
-discovery and the primary model remain the defaults. The segment is complete on
-`feat/segment-4` and awaits integration review and merge in pull request #21.
+discovery and the primary model remain the defaults. The segment is merged into
+`main` in pull request #21 (`846815e`).
 The checkpoint changelog, contracts, and verification matrix are in
 [docs/segment-4-design.md](docs/segment-4-design.md), with frozen records in
 [Control A](docs/segment-4-control-a-results.md),
@@ -194,96 +199,105 @@ The checkpoint changelog, contracts, and verification matrix are in
 [C7](docs/segment-4-c7-results.md), and
 [C8](docs/segment-4-c8-results.md).
 
-## Segment 5: release and frictionless independent onboarding
+## Segment 5: core hardening, onboarding polish, and release
 
-The Segment 5 design document does not exist yet. This section remains the
-authority for scope and acceptance.
+[docs/segment-5-design.md](docs/segment-5-design.md) owns the detailed contracts,
+invariants, and checkpoint evidence for Segment 5. This section owns scope,
+checkpoint order, and acceptance criteria.
 
 ### Goal
 
-A person who never worked on this project, with repository configuration
-permission, onboards against a fixed version in minutes using the Mode 1
-default workflow. The person receives a report on PR open or ready, pushes a
-fix and triggers an `/ai-review` recheck, optionally enables `synchronize`
-follow-ups with the churn guardrail, optionally exercises a disposition
-command, and recovers from a failure. The maintainer holds one complete release
-and trial record, measured from this release and trial.
+Ship the first clean, reproducible open-source release (`v1.0.0`) of this
+zero-backend, CI-native AI code review product. Close the remaining Segment 4
+core runtime reliability and PR onboarding defects, reduce local CLI and Action
+setup friction, showcase the system's verified core capabilities and
+architecture clearly in `README.md` and `docs/`, and prove the final two-step
+SHA-pinned release across deterministic checks, local live-model smoke, and a
+real GitHub Actions PR lifecycle.
+
+This plan removes all fictional external-user trial, roleplay, and online
+trial-window statistics requirements; release verification uses standard
+open-source deterministic checks, local live smoke runs, and one hosted PR
+verification loop.
 
 ### Steps
 
-1. Polish the onboarding interface and release a fixed version. Complete
-   `README.md`, `examples/caller.yml`, and a configuration sample. Lead with the
-   Mode 1 loop: copy `caller.yml`, set the model key and variables, open a PR or
-   mark it ready, read 1 to 5 verified findings, push a fix, and comment
-   `/ai-review` for a recheck. Document the `synchronize` opt-in with
-   `automatic-follow-up-limit`, the `/ai-review <FINDING_ID> ...` disposition
-   commands with ready-to-copy examples beside open findings, and the triggers,
-   budget, caller-pays cost, common configuration errors, and rerun path. Link
-   [ENVIRONMENT.md](ENVIRONMENT.md) for command details and local history
-   pruning. State the storage boundary once: PR state in one canonical comment,
-   Actions artifacts as short-lived transport, local JSONL outside target
-   repositories, and no standalone backend. Ship and verify Action version A,
-   then reusable workflow version B that references A; callers pin B to a commit
-   SHA, and every third-party Action pins to a reviewed commit. The release pins
-   Bun, the OpenCode packages, the lockfile, the prompts, and the default model
-   configuration. Before release, run the regression and one full loop on a
-   real PR, and save the tag, SHA, and results.
+1. **C1 — Core runtime reliability hardening.** Separate self-describing `read`
+   pagination from runtime read-budget clipping and line truncation in
+   `src/runtime/context-limits.ts` so bounded slice reads do not downgrade
+   complete runs to `partial` or block incremental checkpoints. Decouple
+   per-attempt 60-second request deadlines from the immutable session/phase
+   deadline in `src/runtime/request-policy.ts`, add structured SDK-derived
+   `failureClass` on `RequestRecord`, and update the TLA+ formal model
+   (`RequestPolicy.tla`, `ConcurrentSessions.tla`), sensitivity mutations
+   (`scripts/check-request-policy-model.ts`), and the `verify-request-policy`
+   skill.
+2. **C2 — PR onboarding, workflow, and interaction fixes.** Fix preflight
+   failure visibility in `src/action-entry.ts` by stopping pre-writes of
+   `admission=pause` or `admission=ignore` and emitting sanitized `::error::` and
+   Step Summary output so `publish` surfaces failures on the canonical PR comment
+   without altering the two-job trust boundary. Make `REVIEW_MODEL_PROVIDER_ID`
+   and `model-provider-id` optional with default `openai-compatible`. Widen
+   `examples/caller.yml`'s `issue_comment` coarse gate to
+   `startsWith(github.event.comment.body, '/ai-review')` backed by
+   `src/feedback.ts`. Render single-line copyable disposition commands beside
+   open findings in `src/finding-report.ts`, and add mechanical 40-character SHA
+   pin verification across `action.yml`, `.github/workflows/*.yml`, and
+   `examples/caller.yml` in `scripts/workflows.test.ts`.
+3. **C3 — Lightweight local CLI ergonomics.** Keep `--base` explicit while
+   defaulting `--repo` to the current working directory, `--head` to `HEAD`,
+   and `--out` to a fresh private directory under `<storeRoot>/runs/` outside
+   Git checkouts (preserving full 4-flag backward compatibility). Surface
+   actionable, secret-free model-configuration diagnostics and a concise `stderr`
+   run summary while keeping `stdout` strictly single-line JSON.
+4. **C4 — Core-capability documentation, A-then-B release pinning, and release
+   verification.** Rewrite `README.md` leading with verified core capabilities
+   (CI-native OpenCode orchestration, shared read-only snapshot and per-file diff
+   directory, independent verification and fixed-snapshot citation validation,
+   incremental re-review and convergence guardrail, and the verified 36/36
+   acceptance results) alongside concise architecture rationale, storage
+   boundaries, and known limits. Add `docs/README.md` as the documentation index
+   and append compact debugging-map and trust-boundary tables to
+   [docs/architecture-explanation.md](docs/architecture-explanation.md). Align
+   [ENVIRONMENT.md](ENVIRONMENT.md) and `.env.example`. Ship the two-step
+   A-then-B SHA-pinned release (`v1.0.0`), run full offline verification, local
+   live-model smoke, and one hosted GitHub Actions PR lifecycle (auto-review on
+   PR open/ready, preflight failure/recovery, fix + `/ai-review` recheck,
+   finding disposition, and manual `workflow_dispatch`), and record the release
+   SHAs, tag, and live PR example link.
 
-2. Complete one independent onboarding and fix. The user configures the secret
-   and model in their own Java repository, adds the caller workflow, opens a
-   defect PR, reads the report, commits a fix or a fixed-format disposition,
-   triggers the recheck through `/ai-review` or automatic push when
-   `synchronize` is enabled, and reruns once with `workflow_dispatch`. Record
-   the onboarding window, help requests, configuration failure points, and the
-   final report. This is separate from single-review latency; the developer
-   provides docs and answers only. Only independent completion counts, and a
-   developer demo does not substitute.
+### Non-goals
 
-3. Fix one round from real feedback and regress it. Pick one real problem from
-   the trial and thread one run ID through the snapshot, the candidates, the
-   verification, the state merge, and the publishing. With no
-   offline-versus-live gap, exercise the diagnosis path with a clearly labeled
-   drill and never write it up as a real user incident. Fix the module that owns
-   the root cause, add the case to the development regression, rerun the
-   affected cases, and release the revision. Do not change the prompt, the
-   model, and the publishing logic at once over one feedback, or the cause is
-   lost.
-
-4. Produce measured conclusions from the raw records. The window runs from the
-   release candidate's first onboarding test to the end of this trial round.
-   Record the dates, repositories, deduplicated PR count, snapshot count, and
-   run count. Quality uses the Segment 4 adjudicated cases. Online coverage is
-   the share of in-scope PRs whose latest matching snapshot has a complete
-   report at observation time. Feedback latency runs from trigger to successful
-   report write, split into queue, prepare, analyze, and publish. Failed,
-   cancelled, and stale requests report their own terminal state and latency,
-   and their cost counts too. Adoption and fixes count only with an explicit
-   disposition and enough observation time; `defer` is not a code fix. Without
-   a comparable human-review experiment, never claim saved hours. A small
-   sample reports raw counts and medians, not a team-wide gain.
+- No external-user recruitment, roleplay, or online trial-window saved-hours
+  statistics.
+- No reopening of Segment 4's `acceptance-observed` suite or C-layer eval
+  metrics and cache-aware pricing rework (documented concisely under known
+  limits).
+- No `--preview` CLI dry-run flag, mid-stream SSE idle timeout, standalone
+  binaries or Docker images, backend server, fork PRs, or `src/` directory
+  restructuring.
 
 ### Acceptance
 
 | Input or action | Expected result | Evidence |
 | --- | --- | --- |
-| The user onboards from an empty configuration against the pinned SHA. | Without touching the product source, the user receives a first valid report for the current commit. | The caller workflow, versions, configuration records, and the first report. |
-| The user commits a fix, adds a disposition, and reruns manually. | The original number is rechecked, the disposition applies, and a rerun never creates a duplicate summary comment. | PR commits, replies, state, and comment IDs. |
-| The user hits a configuration, model, or publishing failure and recovers by the docs. | The error source and the rerun entry are findable, and the last result and current state stay clear. | Help requests, failure points, and the recovered workflow run. |
-| One piece of feedback, or one labeled drill, is traced and regressed. | The root cause lands in one stage, the fix has matching verification, and the record says whether it was a real usage problem. | The original run, the revision commit, and the regression batch. |
-| The outward results recompute from the raw batch and trial records. | Sample sizes, windows, denominators, endpoints, and data sources agree, and the conclusions map to implementation. | Eval reports, Actions timings, PR records, and commits. |
+| Bounded `read` pagination vs. hard read-budget/line truncation, plus a stalled attempt-1 retry within remaining phase budget. | Normal paginated slice reads stay `complete` without `pending` pages, hard truncation still downgrades to `partial`, and attempt-2 retry gets a fresh 60s request deadline bounded by phase deadline. | Unit tests, scripted-provider runtime tests, `bun run scripts/check-request-policy-model.ts`, and `bun run verify --area runtime`. |
+| PR preflight configuration failure, whitespace-tolerant `/ai-review` comment, optional `model-provider-id`, open-finding disposition copy block, and pinned workflows. | Preflight errors surface in Actions annotations and the canonical PR comment, `/ai-review` with trailing whitespace triggers active review, omitting `model-provider-id` defaults cleanly, open findings include valid single-line commands, and all `uses:` entries pass 40-char SHA verification. | `src/action-entry.test.ts`, `src/finding-report` / `src/comment.test.ts`, `scripts/workflows.test.ts`, and `bun run verify --area github`. |
+| Local CLI invocation with `--base` only (default `--repo`, `--head`, `--out`), legacy 4-flag invocation, and missing model configuration. | Minimal and legacy forms both succeed, auto-created `--out` sits privately outside Git checkouts, missing config prints secret-free guidance naming only variable names, `stdout` emits one JSON line, and `stderr` prints a compact summary. | `src/cli.test.ts`, `src/local-store.test.ts`, and `bun run verify --area cli --area snapshot`. |
+| Complete offline release verification and local live-model smoke after final C4 code/doc changes. | Toolchain doctor, typecheck + boundary checks, full unit/integration verification, TLC request-policy checks, live model smoke, and 3-case local live review acceptance all exit `0`. | `bun run verify doctor`, `bun run verify`, `bun run scripts/check-request-policy-model.ts`, `bun run smoke:model`, and `bun run smoke:review`. |
+| Two-step A-then-B pinned `v1.0.0` hosted GitHub Actions PR lifecycle on a real PR. | PR open/ready posts canonical findings, a preflight failure is visible and recoverable, a push + `/ai-review` recheck converges open findings, a disposition command applies, `workflow_dispatch` reruns without duplicate comments, and `README.md` records the `v1.0.0` SHAs and live PR link. | Release commit SHAs A and B, tag `v1.0.0`, workflow run URLs, canonical PR comment ID, and updated `README.md`. |
 
 ### Entry constraints from Segment 4
 
 - Current workflow and caller pins remain at the C7 hosted-acceptance baseline
   (`12597ef` and `9397ac5`), which predates C8's token-accounting fix
-  `c447411`. Step 1's two-step A-then-B release pin must advance past C8 and any
+  `c447411`. C4's two-step A-then-B release pin must advance past C8 and all
   Segment 5 changes.
-- Segment 4's independent acceptance set is marked `acceptance-observed`. Any
-  Step 3 or post-Segment 4 tuning confirmation requires a new retained
-  scenario.
+- Segment 4's independent acceptance set is marked `acceptance-observed` and
+  cannot serve as unseen evidence for post-Segment 4 prompt or routing tuning.
 - `evals/prices.json` has no dated prices and settled input merges cache
-  tokens. Step 4 cost reporting relies on actual provider or gateway billing
-  records.
+  tokens; cost remains `unavailable` in eval metrics until cache-aware pricing
+  or gateway billing rates exist.
 
 The full technical handoff is in
 [the Segment 4 design](docs/segment-4-design.md#12-handoff-to-segment-5-frozen-baseline-and-known-limits).

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { readFile } from "node:fs/promises"
+import { readFile, readdir } from "node:fs/promises"
+import { join } from "node:path"
 import { safeLoad } from "js-yaml"
 import { gitShaSchema } from "../src/identity"
 import { renderCallerWorkflow, renderReusableWorkflow } from "./workflows"
@@ -15,7 +16,7 @@ test("the reusable workflow preserves the two-job privilege boundary and failure
         inputs: {
           pr: { type: "string", required: true },
           config: { type: "string", default: "review.config.json" },
-          "model-provider-id": { type: "string", required: true },
+          "model-provider-id": { type: "string", required: false, default: "openai-compatible" },
           "model-base-url": { type: "string", required: true },
           "model-id": { type: "string", required: true },
           "verification-model-id": { type: "string", default: "" },
@@ -138,12 +139,11 @@ test("the caller pins the workflow and passes one explicit secret without anothe
     permissions: { contents: "read", "pull-requests": "write", actions: "read" },
     jobs: {
       review: {
-        if: "${{ github.event_name != 'issue_comment' ||\n    (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&\n     contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) &&\n     (github.event.comment.body == '/ai-review' || github.event.comment.body == '/ai-review run')) }}",
+        if: "${{ github.event_name != 'issue_comment' ||\n    (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&\n     contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.comment.author_association) &&\n     startsWith(github.event.comment.body, '/ai-review')) }}",
         uses: "PulseInjector/ai-code-review/.github/workflows/review.yml@1234567890abcdef1234567890abcdef12345678",
         with: {
           pr: "${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}",
           config: "review.config.json",
-          "model-provider-id": "${{ vars.REVIEW_MODEL_PROVIDER_ID }}",
           "model-base-url": "${{ vars.REVIEW_MODEL_BASE_URL }}",
           "model-id": "${{ vars.REVIEW_MODEL_ID }}",
         },
@@ -161,7 +161,7 @@ for (const { name, render, occurrences } of [
     for (const commit of [actionCommit, workflowCommit]) {
       const first = render(commit)
       expect(Buffer.from(render(commit))).toEqual(Buffer.from(first))
-      expect(first.match(new RegExp(`@${commit}(?=\\n)`, "g"))).toHaveLength(occurrences)
+      expect(first.match(new RegExp(`@${commit}(?= # v1\\.0\\.0)?(?=\\n)`, "g"))).toHaveLength(occurrences)
       expect(first).not.toContain(commit === actionCommit ? workflowCommit : actionCommit)
       expect(first).toEndWith("\n")
       expect(first).not.toContain("\r")
@@ -175,4 +175,29 @@ test("the committed reusable workflow uses one immutable Action pin and matches 
   expect(pins).toHaveLength(2)
   expect(pins[0]).toBe(pins[1])
   expect(committed).toEqual(Buffer.from(renderReusableWorkflow(pins[0]!)))
+})
+
+test("the tagged caller keeps a full SHA and adds only a human-readable release annotation", () => {
+  const workflow = renderCallerWorkflow(workflowCommit, "v1.0.0")
+  expect(workflow).toContain(`uses: PulseInjector/ai-code-review/.github/workflows/review.yml@${workflowCommit} # v1.0.0`)
+  expect(safeLoad(workflow)).toEqual(safeLoad(renderCallerWorkflow(workflowCommit)))
+})
+
+test("every action and workflow uses a full immutable 40-character commit SHA", async () => {
+  const workflowDirectory = join(import.meta.dir, "../.github/workflows")
+  const workflows = (await readdir(workflowDirectory)).filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+  const paths = [join(import.meta.dir, "../action.yml"), ...workflows.map((name) => join(workflowDirectory, name)), join(import.meta.dir, "../examples/caller.yml")]
+  for (const path of paths) {
+    const source = await readFile(path, "utf8")
+    const references = source.split("\n").filter((line) => /^\s*(?:-\s+)?uses:/u.test(line)).map((line) => line.replace(/^\s*(?:-\s+)?uses:\s*/u, ""))
+    expect(references.length, path).toBeGreaterThan(0)
+    for (const reference of references) expect(reference, `${path}: ${reference}`).toMatch(/^[^@\s]+@[0-9a-f]{40}(?:\s+#\s+v\d+(?:\.\d+){0,2})?$/u)
+  }
+})
+
+test("the committed caller is generated from its pinned workflow SHA", async () => {
+  const committed = await readFile(new URL("../examples/caller.yml", import.meta.url), "utf8")
+  const pin = /^\s+uses: PulseInjector\/ai-code-review\/\.github\/workflows\/review\.yml@([0-9a-f]{40})(?: # (v\d+\.\d+\.\d+))?$/mu.exec(committed)
+  expect(pin).not.toBeNull()
+  expect(committed).toBe(renderCallerWorkflow(gitShaSchema.parse(pin![1]), pin![2]))
 })

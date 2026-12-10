@@ -13,7 +13,8 @@ on:
         default: review.config.json
       model-provider-id:
         type: string
-        required: true
+        required: false
+        default: openai-compatible
       model-base-url:
         type: string
         required: true
@@ -115,7 +116,7 @@ jobs:
 `
 }
 
-export function renderCallerWorkflow(workflowCommit: GitSha): string {
+export function renderCallerWorkflow(workflowCommit: GitSha, tag?: string): string {
   return `name: Code review
 on:
   pull_request:
@@ -138,12 +139,11 @@ jobs:
       \${{ github.event_name != 'issue_comment' ||
           (github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' &&
            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-           (github.event.comment.body == '/ai-review' || github.event.comment.body == '/ai-review run')) }}
-    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@${workflowCommit}
+           startsWith(github.event.comment.body, '/ai-review')) }}
+    uses: PulseInjector/ai-code-review/.github/workflows/review.yml@${workflowCommit}${tag ? ` # ${tag}` : ""}
     with:
       pr: \${{ github.event.pull_request.number && format('{0}', github.event.pull_request.number) || github.event.issue.number && format('{0}', github.event.issue.number) || inputs.pr }}
       config: review.config.json
-      model-provider-id: \${{ vars.REVIEW_MODEL_PROVIDER_ID }}
       model-base-url: \${{ vars.REVIEW_MODEL_BASE_URL }}
       model-id: \${{ vars.REVIEW_MODEL_ID }}
     secrets:
