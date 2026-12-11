@@ -1,7 +1,8 @@
 # Segment 6 design: review correctness, coverage, runtime reliability, and telemetry
 
-Status: draft on `feat/segment-6`, pending design review. This document defines
-implementation contracts. No acceptance result is claimed here.
+Status: C1 implemented on `feat/segment-6` with its required deterministic checks
+passing. C2 and full segment acceptance remain pending. This document defines
+the current implementation contracts.
 
 ## 1. Inherited baseline and proposed change
 
@@ -101,8 +102,8 @@ An incomplete tail stays explicit and does not count as a completed run.
 
 | Owner | Responsibility and boundary |
 | --- | --- |
-| `src/context.ts` | Resolves fixed commits, classifies changed paths, calculates patch provenance, and prepares bounded material. Git output and repository content remain untrusted until parsed. |
-| `src/github.ts` | Fetches authorized fixed snapshots and rereads publication citations. It uses the same bounded blob reader and coverage policy as local preparation. |
+| `src/context.ts` | `analyzeContext` resolves commits, base rules/configuration/attributes, path admission, and bounded in-memory material without creating an output directory. `prepareContext` exports that result atomically. Git output and repository content remain untrusted until parsed. |
+| `src/github.ts` | Fetches authorized fixed snapshots and rereads publication citations. It uses the same bounded blob reader and read-only context analysis as local preparation; publication does not export temporary material. |
 | Proposed `src/git-blobs.ts` | Owns asynchronous batch framing, size admission, process cleanup, and bounded output. It accepts validated object IDs rather than revision expressions from model text. |
 | Proposed `src/coverage.ts` | Owns pure exclusion precedence, force-review rules, disjoint coverage records, and skip derivation. It performs no Git or model I/O. |
 | `src/contracts.ts`, `src/phase-validation.ts` | Own candidate structure, fixed-source checks, exact excerpts, verification completeness, and valid deletion anchors. |
@@ -125,7 +126,12 @@ Every changed path has a canonical record tied to its snapshot and diff range.
 The record contains its old path, new path, change status, source object IDs,
 patch digest, and changed line intervals on each side. Renames preserve both
 paths. Incremental discovery records its selected range separately from the
-full PR range. Publication validates the anchor against the relevant fixed diff.
+full PR range. Each change records nullable `fullDeletedPath` and full-range `fullDeletedLines`.
+The full merge-base-to-head diff and merge-base-to-checkpoint rename mapping
+identify the original path across checkpoint renames, including later deletions.
+The admitted original path is exported under `merge-base/`; discovery and
+publication validate the same full-range deletion anchor. Required-path and
+missing-required handling keeps the Segment 3 semantics.
 
 `excludedPaths` contains intentional policy exclusions with rule IDs and source
 provenance. `incompletePaths` contains unavailable or unfinished material with
@@ -161,8 +167,14 @@ The force-review allowlist overrides every generated, vendored, and noise rule:
 
 The registry defines explicit globs and bounded content recognizers for these
 classes. Kubernetes recognition checks manifest structure without executing
-YAML tags. Helm recognition includes chart templates and values. Ambiguous
-infrastructure files remain admitted. A paired manifest cannot inherit a
+YAML tags. The classifier indexes lockfile directories and Helm/Kustomize roots
+once per policy. For noisy YAML/JSON without a path force rule, context analysis
+inspects regular fixed-tree text only when its byte size fits the snapshot limit,
+using at most the first 65,536 characters. It checks head and checkpoint content
+before merge-base content. Sensitive and unsafe paths are never content-probed.
+Plain structured noise stays excluded. Root `Chart.yaml` covers only chart
+metadata, values, templates, charts, and CRDs; root Kustomize covers its marker.
+A paired manifest cannot inherit a
 lockfile's noise exclusion. Every match records a stable rule ID. The minimum registry is:
 
 | Rule | Required patterns or recognition |
@@ -171,13 +183,17 @@ lockfile's noise exclusion. Every match records a stable rule ID. The minimum re
 | Workflows and ownership | `.github/workflows/**` and any file whose basename is `CODEOWNERS`. |
 | Terraform | `**/*.tf`, `**/*.tf.json`, `**/*.tfvars`, and `**/*.tfvars.json`. |
 | Kubernetes | YAML or JSON with Kubernetes `apiVersion` and `kind`, plus `kustomization.yaml`, `kustomization.yml`, and resources under declared kustomization roots. |
-| Helm | `Chart.yaml`, `Chart.lock`, `values*.yaml`, `values*.yml`, and all files under a directory identified by `Chart.yaml`. |
+| Helm | `Chart.yaml`, `Chart.lock`, `values*.yaml`, `values*.yml`, and all files under a non-root directory identified by `Chart.yaml`; a root marker covers only chart-specific paths. |
 | Manifests | The dependency manifests listed above, plus `Gemfile`, `composer.json`, `requirements*.txt`, `Pipfile`, `setup.py`, `setup.cfg`, and workspace manifests adjacent to recognized lockfiles. |
 | Attributes | Any file whose basename is `.gitattributes`. |
 
 The allowlist overrides noise policy, not path confinement, secret handling,
 or byte limits. An allowlisted file blocked by those boundaries is incomplete,
 with the force-review match still recorded.
+
+The base `review.config.json` can set `migrationRoots` to at most 128 normalized
+relative paths. Only these base-commit roots enter the force-review policy.
+Malformed roots grant no exclusion.
 
 Attribute exclusions, when available, use only
 `git check-attr --source=<baseSha>` for `linguist-generated` and
@@ -196,7 +212,9 @@ verification. It retains every raw candidate occurrence and a mapping to its
 canonical identity. Stable ordering uses snapshot, side, path, line range,
 normalized root cause, and content digest. It excludes model IDs and arrival
 order. Exact duplicates share a canonical group but retain separate occurrence
-IDs. Duplicate counts therefore preserve raw multiplicity before display dedup.
+IDs. Model IDs remain submission labels. Program-owned canonical and occurrence
+IDs are supplied separately to verification and retained with raw occurrences
+in history. Duplicate counts therefore preserve raw multiplicity before display dedup.
 
 `allocateFindingIds` retains the existing generation and increasing-number
 format. Its deterministic tie-break uses canonical candidate content.
@@ -247,6 +265,13 @@ Compaction receipts retain finding ID, snapshot, source digest, and the reason
 that full details were removed. Compaction cannot turn unknown code state into
 addressed state or reuse a finding number.
 
+Verification resolves occurrence identities once over the complete raw discovery
+set. Monolithic batches consume that mapping one candidate instance at a time;
+specialist batches reuse the full raw merge identities. Batching cannot renumber
+an occurrence. Follow-up publication bounds coverage after appending recheck and
+pending-match entries. A matching `all-paths-excluded` skip preserves the prior
+report, open findings, and unconverged-run counter.
+
 ### 4.5 Metering and deadline salvage
 
 Usage retains `uncachedInput`, `cacheRead`, `cacheWrite`, `visibleOutput`, and
@@ -255,6 +280,11 @@ field that is absent remains `null`. The adapter retains field-presence evidence
 before any SDK defaulting. An SDK aggregate that cannot distinguish an absent
 field from zero is unavailable for that category. It cannot establish raw usage. An unsettled session has `kind: "unknown"`
 and a reason. A fully settled session can still have unavailable categories.
+Interrupted sessions preserve completed response subtotals in `unknown.settled`,
+with one missing count per unsettled response; an interruption with no completed
+response has no synthetic settled subtotal. Explicit compatible cache aliases
+must agree. Missing aliases remain null. JSON metering buffers at most 1 MiB;
+SSE retains its 65,536-character line cap and resumes at the next newline.
 Aggregates contain known subtotals and missing-category counts. They do not
 substitute zero for missing data or report a partial subtotal as a total.
 
@@ -262,7 +292,15 @@ Session evidence records observed step counts and their source. Unavailable
 step counts remain null. `ReadRecord.firstLine` and `ReadRecord.lastLine` describe
 only numbered lines actually returned after clipping. Both are null for empty,
 failed, or non-line tool output. Pagination remains non-pending. A clipped
-line does not prove that its complete source text reached the model.
+line does not prove that its complete source text reached the model. A line-limit
+record points to the first clipped line and stays pending until an untruncated
+read covers that same line; reading its successor cannot settle it.
+
+C1 reserves at most 24 `acceptedOutputs` and 256 `breakerEvents`, with explicit
+`acceptedOutputsCapped` and `breakerEventsCapped` flags (both false in C1).
+Accepted salvage stores `textDigest`, referencing the accepted output instead of
+duplicating its text. Frame version 2 requires both flags. C2 implements the
+following acceptance and salvage behavior.
 
 Validated `review_submit_*` output is captured at acceptance and included in
 the next atomic progress record. On a phase deadline, salvage consumes only
@@ -333,8 +371,10 @@ Both framing modes receive the same adversarial fixture tests.
 
 The async `Bun.spawn` reader drains stdout and stderr concurrently while it
 writes stdin. Backpressure cannot postpone the absolute preparation deadline.
-After input closes or cancellation starts, the reader allows at most five
-seconds for pipes and process exit, bounded by the remaining cleanup deadline.
+The absolute preparation deadline covers input writes, all output framing, and
+blob digest checks. Only after validated stdout EOF, or on exception cleanup,
+does the reader allow at most five seconds for pipe and process settlement,
+bounded by the remaining deadline.
 It then forces termination and records cleanup failure separately. It never
 returns partially framed blobs. Read-only retries reuse the same object IDs
 and never extend the run deadline. Snapshot transport failure remains explicit.

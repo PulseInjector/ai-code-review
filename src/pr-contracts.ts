@@ -1,8 +1,8 @@
 import { z } from "zod"
 import {
-  completeResultCoversAllWork, deriveReviewStatus, discoveryOutputSchema, deriveKeepPublication, identifierSchema,
-  relativePathSchema, reviewResultObjectSchema, snapshotSchema, terminalResultPublishesNoIssues,
-  textSchema, verificationOutputSchema, type DiscoveryOutput, type PublishedIssue,
+  completeResultCoversAllWork, validSkipState, coverageSchema, deriveReviewStatus, discoveryOutputSchema, deriveKeepPublication,
+  reviewResultObjectSchema, snapshotSchema, terminalResultPublishesNoIssues,
+  verificationOutputSchema, type DiscoveryOutput, type PublishedIssue,
 } from "./contracts"
 import { attemptSchema, commentIdSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
 import { reviewScopeSchema } from "./scope"
@@ -48,10 +48,10 @@ export const localExecutionSchema = z.strictObject({
 
 export const executionSchema = z.discriminatedUnion("kind", [actionsExecutionSchema, localExecutionSchema])
 
-export const skipReasonSchema = z.enum(["draft", "closed", "fork", "no-changes"])
+export const skipReasonSchema = z.enum(["draft", "closed", "fork", "no-changes", "all-paths-excluded"])
 
 export const failureCodeSchema = z.enum([
-  "input-invalid", "github-auth", "github-forbidden", "github-not-found", "github-rate-limit", "github-unavailable",
+  "breaker-open", "input-invalid", "github-auth", "github-forbidden", "github-not-found", "github-rate-limit", "github-unavailable",
   "snapshot-fetch", "config-invalid", "isolation-rejected", "prepare-timeout", "runtime-init", "model-auth", "model-config",
   "model-refusal", "model-format", "citation-invalid", "candidate-set-invalid", "retry-exhausted", "acceptance-unknown",
   "discovery-timeout", "verification-timeout", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
@@ -76,13 +76,7 @@ export const typedStageErrorSchema = z.strictObject({
 // Stage errors widen beyond the legacy five stages, because a recoverable stop such as a cleanup
 // failure happens after verification and must ride the accepted partial. The base object carries
 // the shared refinements, and the local schema itself stays unbounded and open.
-const prBoundedCoverageSchema = z.strictObject({
-  includedPaths: z.array(relativePathSchema).max(2_000),
-  omittedPaths: z.array(z.string().min(1)).max(2_000),
-  unverifiedCandidateIds: z.array(identifierSchema).max(8),
-  unpublishedCandidateIds: z.array(identifierSchema).max(8).default([]),
-  notes: z.array(textSchema).max(128),
-})
+const prBoundedCoverageSchema = coverageSchema.refine((coverage) => coverage.includedPaths.length <= 2_000 && coverage.excludedPaths.length <= 2_000 && coverage.incompletePaths.length <= 2_000 && coverage.unverifiedCandidateIds.length <= 8 && coverage.unpublishedCandidateIds.length <= 8 && coverage.notes.length <= 128, "coverage exceeds publication limits")
 export const prReviewResultSchema = reviewResultObjectSchema
   .extend({
     followUp: followUpSchema.default(emptyFollowUp),
@@ -92,7 +86,7 @@ export const prReviewResultSchema = reviewResultObjectSchema
   })
   .refine(completeResultCoversAllWork, {
     message: "complete results cannot have uncovered work or stage errors",
-  }).refine(terminalResultPublishesNoIssues, {
+  }).refine(validSkipState, { message: "invalid skip state" }).refine(terminalResultPublishesNoIssues, {
     message: "failed and skipped results cannot publish issues",
   }).refine((result) => result.followUp.due.length === result.followUp.rechecks.length &&
     result.followUp.rechecks.every((recheck) => result.followUp.due.includes(recheck.findingId) &&
@@ -350,7 +344,7 @@ export function reduceTerminalReview(input: {
       if (usable.data.issues.length > 0) {
         return reject("candidate-set-invalid", "a partial without a discovery checkpoint cannot carry issues")
       }
-      if (usable.data.coverage.omittedPaths.length === 0) {
+      if (usable.data.coverage.incompletePaths.length === 0) {
         return reject("input-invalid", "an all-omitted partial must name its omissions in coverage")
       }
       return reviewed("partial")

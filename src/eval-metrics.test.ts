@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { randomUUID } from "node:crypto"
@@ -12,7 +13,7 @@ export function vector() {
   const ref = { side: "head", path: "A.java", startLine: 1, endLine: 1, excerpt: "broken();" }
   const candidate = candidateSchema.parse({ id: "C-1", changeLocation: ref, trigger: "trigger", consequence: "failure", rootCause: "cause", citations: [ref] })
   const observation = (index: number, patch: Partial<Observation> = {}) => {
-    const body = { batchId: batch.batchId, observationId: batch.schedule[index]!.observationId, at: batch.at, physicalRunId: randomUUID(), status: "complete", failureCode: null, candidates: [candidate], verifications: [], displayedIds: [candidate.id], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([candidate]), wallMs: 100, sessionWorkMs: 80, stages: [{ stage: "discover", ms: 80 }], usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, physicalUsage: { kind: "known", inputTokens: 10, outputTokens: 5 }, evidence: {}, rechecks: [], ...patch }
+    const body = { batchId: batch.batchId, observationId: batch.schedule[index]!.observationId, at: batch.at, physicalRunId: randomUUID(), status: "complete", failureCode: null, candidates: [candidate], verifications: [], displayedIds: [candidate.id], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([candidate]), wallMs: 100, sessionWorkMs: 80, stages: [{ stage: "discover", ms: 80 }], usage: knownUsage(10, 5), physicalUsage: knownUsage(10, 5), evidence: {}, rechecks: [], ...patch }
     const { digest: _digest, ...withoutDigest } = body
     return observationSchema.parse({ ...withoutDigest, digest: hashJson(withoutDigest) })
   }
@@ -73,7 +74,7 @@ test("new high-impact misses retain the baseline and incompatible truth cannot c
 
 function comparedVector(decisions: ("tp" | "fp" | "none")[] = ["tp", "tp", "tp", "tp", "none"], wallMs = 100, tokens = 10) {
   const { batch, observation, judge } = vector()
-  const observations = decisions.map((decision, index) => observation(index, { wallMs, usage: { kind: "known", inputTokens: tokens, outputTokens: 0 }, physicalUsage: { kind: "known", inputTokens: tokens, outputTokens: 0 }, ...(decision === "none" ? { candidates: [], displayedIds: [], candidateDigest: hashJson([]) } : {}) }))
+  const observations = decisions.map((decision, index) => observation(index, { wallMs, usage: knownUsage(tokens, 0), physicalUsage: knownUsage(tokens, 0), ...(decision === "none" ? { candidates: [], displayedIds: [], candidateDigest: hashJson([]) } : {}) }))
   const judgements = observations.flatMap((item, index) => decisions[index] === "none" ? [] : [judge(item, decisions[index] === "fp" ? { decision: "fp", rootId: null, knownInFrozenTruth: false } : {})])
   return { batch, observations, judgements, metrics: computeMetrics(batch, observations, judgements) }
 }
@@ -233,7 +234,7 @@ test("tiered token attribution uses both model prices and refuses incomplete pha
   batch.schedule = [batch.schedule[0]!]
   batch.provenance.routing = resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_VERIFICATION_MODEL_ID: "verifier", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } })
   batch.prices.entries = ["model", "verifier"].map((modelId, index) => ({ providerId: "local", modelId, effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: index + 1, outputPerMillion: index + 2, basis: "test" }))
-  const sessions = [{ name: "discover", modelId: "model", usage: { kind: "known", inputTokens: 7, outputTokens: 3 } }, { name: "verify", modelId: "verifier", usage: { kind: "known", inputTokens: 3, outputTokens: 2 } }]
+  const sessions = [{ name: "discover", modelId: "model", usage: knownUsage(7, 3) }, { name: "verify", modelId: "verifier", usage: knownUsage(3, 2) }]
   const item = observation(0, { evidence: { sessions } })
   const metrics = computeMetrics(batch, [item], [judge(item)])
   expect(metrics.tokens.byModel).toEqual({ "local/model": { input: 7, output: 3 }, "local/verifier": { input: 3, output: 2 } })
@@ -273,4 +274,16 @@ test("matching failed defect slots with settled usage cannot justify promotion",
   expect(metrics.tokens.unknownRuns).toBe(0)
   expect(metrics.counts.failed).toBe(1)
   expect(compareMetrics({ batch, metrics }, { batch, metrics }).decision).toBe("inconclusive")
+})
+
+
+test("missing token categories block totals without changing evaluation contracts", () => {
+  const { batch, observation } = vector()
+  const item = observation(0)
+  if (item.usage.kind !== "known") throw new Error("fixture requires known usage")
+  const usage = { ...item.usage, cacheRead: null, missing: { ...item.usage.missing, cacheRead: 1 } }
+  const modified = observation(0, { usage, physicalUsage: usage })
+  const report = computeMetrics(batch, [modified], [])
+  expect(report.tokens.unknownRuns).toBe(1)
+  expect(report.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
 })

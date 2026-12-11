@@ -1,7 +1,9 @@
+import { emptyUsage, describeUsage } from "./usage"
+import { deriveSkip } from "./coverage"
 import { writeFilesBefore } from "./budget"
 import type { PrReviewResult } from "./pr-contracts"
 import { join } from "node:path"
-import { deriveReviewStatus, reviewResultSchema, type Candidate, type ReviewResult, type Verification } from "./contracts"
+import { canonicalizeCandidates, deriveReviewStatus, reviewResultSchema, type Candidate, type ReviewResult, type Verification } from "./contracts"
 import type { ContextManifest } from "./context"
 import type { DiscoveryVerificationResult } from "./discovery"
 import type { RuntimeResult } from "./runtime/contracts"
@@ -38,7 +40,8 @@ export function renderMarkdown(result: ReviewResult | PrReviewResult): string {
       `Unknown IDs: ${result.followUp.rechecks.filter(({ code }) => code.kind === "unknown").map(({ findingId }) => findingId).join(", ") || "none"}.`, "")
     for (const rejected of result.followUp.feedback.rejections) lines.push(`Rejected feedback ${rejected.commentId}: ${escapeMarkdown(rejected.reason)}.`)
   }
-  if (result.issues.length === 0) lines.push("No new verified findings.", "")
+  if (result.skip) lines.push(`Review skipped: ${result.skip.reason}. No clean-review claim.`, "")
+  else if (result.issues.length === 0) lines.push("No new verified findings.", "")
   if (result.scope !== null) lines.push(`Discovery range: ${result.scope.fromSha}..${result.scope.toSha} (${result.scope.kind}${result.scope.kind === "full" ? `; ${result.scope.fallbackReason}` : ""}).`,
     result.scope.diagnostics.length > 1 ? `Other fallback conditions: ${result.scope.diagnostics.slice(1).join(", ")}.` : "No additional fallback conditions.",
     `Review fingerprint: ${result.scope.reviewFingerprint}.`, `Prior checkpoint: ${result.scope.priorCheckpointHead ?? "none"}.`, "")
@@ -56,12 +59,13 @@ export function renderMarkdown(result: ReviewResult | PrReviewResult): string {
     lines.push("")
   }
   lines.push("## Coverage", "", `Included paths: ${result.coverage.includedPaths.length}.`,
-    `Omitted paths: ${result.coverage.omittedPaths.length ? result.coverage.omittedPaths.map(escapeMarkdown).join(", ") : "none"}.`,
+    `Excluded paths: ${result.coverage.excludedPaths.map(({ path, ruleId }) => `${escapeMarkdown(path)} (${escapeMarkdown(ruleId)})`).join(", ") || "none"}.`,
+    `Incomplete paths: ${result.coverage.incompletePaths.map(({ path, reason }) => `${escapeMarkdown(path)} (${reason})`).join(", ") || "none"}.`,
     `Unverified candidates: ${result.coverage.unverifiedCandidateIds.length ? result.coverage.unverifiedCandidateIds.join(", ") : "none"}.`,
     `Unpublished verified candidates: ${result.coverage.unpublishedCandidateIds.length ? result.coverage.unpublishedCandidateIds.join(", ") : "none"}.`, "")
   for (const note of result.coverage.notes) lines.push(`- ${escapeMarkdown(note)}`)
   lines.push("", "## Run", "", `Duration: ${result.durationMs} ms.`,
-    `Token usage: ${result.usage.kind === "known" ? `${result.usage.inputTokens} input, ${result.usage.outputTokens} output` : `unknown (${result.usage.reason})`}.`,
+    `Token usage: ${describeUsage(result.usage)}.`,
     `Run ID: \`${result.runId}\`.`, `Program: \`${result.versions.program}\`; SDK: \`${result.versions.sdk}\`.`,
     `Config: \`${result.versions.config}\`; prompts: \`${result.versions.discoverPrompt}\`, \`${result.versions.verifyPrompt}\`.`, "")
   for (const error of result.stageErrors) lines.push(`- ${error.stage} (${error.code}): ${escapeMarkdown(error.message)}`)
@@ -93,7 +97,7 @@ export function createRunArtifacts(options: {
     : discovery.candidates.filter(({ id }) => !acceptedKeepIds.has(id)).map(({ id }) => id)
   const notes = [
     ...(context.status === "partial" ? ["Prepared snapshot has omitted paths."] : []),
-    ...context.coverage.omittedPaths.map((path) => `${path}: ${context.files.find((file) => file.path === path && !file.included)?.reason ?? "not included"}.`),
+    ...context.coverage.incompletePaths.map(({ path, reason }) => `${path}: ${reason}.`),
     ...(discovery?.unknownCandidateIds.length ? [`Verification was inconclusive for: ${discovery.unknownCandidateIds.join(", ")}.`] : []),
     ...(discovery?.unreportedCandidateIds.length ? [`Verified findings exceeded the publication limit: ${discovery.unreportedCandidateIds.join(", ")}.`] : []),
     ...(discovery?.merge?.incompleteRoles.map(({ role, cause }) => `Specialist ${role} was incomplete: ${cause}.`) ?? []),
@@ -104,23 +108,34 @@ export function createRunArtifacts(options: {
   const stageErrors = options.error ? [{ stage: options.error.stage, code: "review-failed", message: options.error.message.slice(0, 2_000) }] : []
   if (context.changes.length === 0 && !discovery) notes.push("No changes between the merge base and head; model sessions were skipped.")
   else if (!discovery && !context.changes.some(({ included }) => included)) notes.push("No changed files could be included; model sessions were skipped.")
-  const status: ReviewResult["status"] = options.error ? "failed" : context.changes.length === 0 && !discovery && context.status === "complete" ? "skipped"
-    : deriveReviewStatus({ coverage: { omittedPaths: context.coverage.omittedPaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [], notes }, stageErrors })
+  const incompletePaths = [...context.coverage.incompletePaths]
+  for (const record of runtime?.readBudget.records.filter(({ pending }) => pending) ?? []) {
+    const path = context.files.find((file) => record.path.endsWith(`/${file.side}/${file.path}`))?.path
+    if (path && !incompletePaths.some((entry) => entry.path === path)) incompletePaths.push({ path, reason: "runtime-limit" })
+  }
+  if (discovery?.merge?.incompleteRoles.length || discovery?.merge?.dispositions.some(({ kind }) => kind === "candidate-cap")) incompletePaths.push({ path: "runtime/discovery", reason: "unfinished" })
+  if (runtime?.readBudget.exhausted || runtime?.readBudget.records.some(({ pending }) => pending) && incompletePaths.length === context.coverage.incompletePaths.length) incompletePaths.push({ path: "runtime/tool-pages", reason: "runtime-limit" })
+  const excludedPaths = context.coverage.excludedPaths.filter(({ path }) => !incompletePaths.some((entry) => entry.path === path))
+  const skip = options.error || discovery ? null : deriveSkip({ changedCount: context.changes.length, admittedCount: context.changes.filter(({ included }) => included).length, incompleteCount: incompletePaths.length })
+  const status: ReviewResult["status"] = options.error ? "failed" : skip ? "skipped"
+    : deriveReviewStatus({ coverage: { incompletePaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [] }, stageErrors }, runtime?.readBudget.records.filter(({ pending }) => pending).length ?? 0)
   const result = reviewResultSchema.parse({
     runId,
     snapshot: context.snapshot,
     scope: context.scope,
     status,
+    skip,
     issues: status === "failed" ? [] : issues,
     coverage: {
-      includedPaths: context.coverage.includedPaths,
-      omittedPaths: context.coverage.omittedPaths,
+      includedPaths: context.coverage.includedPaths.filter((path) => !incompletePaths.some((entry) => entry.path === path)),
+      excludedPaths,
+      incompletePaths,
       unverifiedCandidateIds,
       unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [],
       notes: notes.map((note) => note.slice(0, 2_000)),
     },
     stageErrors,
-    usage: runtime?.usage ?? (!options.error && !discovery ? { kind: "known", inputTokens: 0, outputTokens: 0 } : { kind: "unknown", reason: "model run did not produce settled usage" }),
+    usage: runtime?.usage ?? (!options.error && !discovery ? emptyUsage() : { kind: "unknown", reason: "model run did not produce settled usage" }),
     versions: {
       program: options.programVersion,
       sdk: options.sdkVersion,
@@ -157,10 +172,12 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     ["versions.json", `${JSON.stringify(result.versions, null, 2)}\n`],
     ["discovery-merge.json", `${JSON.stringify(options.discovery?.merge ?? null, null, 2)}\n`],
     ["candidates.json", `${JSON.stringify(options.discovery?.candidates ?? options.candidates ?? [], null, 2)}\n`],
+    ["candidate-identities.json", `${JSON.stringify(canonicalizeCandidates(options.discovery?.merge?.rawCandidates ?? options.discovery?.candidates ?? options.candidates ?? [], result.snapshot).occurrences, null, 2)}\n`],
     ["verifications.json", `${JSON.stringify(options.discovery?.verifications ?? options.verifications ?? [], null, 2)}\n`],
     ["tool-trace.json", `${JSON.stringify({ ...(runtime?.readBudget ?? { records: [], unavailable: true }), discoveryReadBytes, verificationReadBytes, ...requestEvidence }, null, 2)}\n`],
     // The request ledger is trace evidence: no request that reached the policy hooks is dropped,
     // and the cap that stopped further requests is recorded instead of hidden.
+    ["runtime-evidence.json", `${JSON.stringify({ acceptedOutputs: runtime?.acceptedOutputs ?? [], acceptedOutputsCapped: runtime?.acceptedOutputsCapped ?? false, breakerPolicy: runtime?.breakerPolicy ?? null, breakerEvents: runtime?.breakerEvents ?? [], breakerEventsCapped: runtime?.breakerEventsCapped ?? false }, null, 2)}\n`],
     ["requests.json", `${JSON.stringify(requestEvidence, null, 2)}\n`],
     ["sessions.json", `${JSON.stringify(runtime?.sessions ?? [], null, 2)}\n`],
     ["usage.json", `${JSON.stringify({ ...result.usage, phases: runtime?.sessions.map(({ name, modelId, usage }) => ({ phase: name, modelId: modelId ?? null, usage })) ?? [] }, null, 2)}\n`],

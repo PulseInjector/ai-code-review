@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson } from "./canonical-json"
-import { historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
+import { historySessionsSchema, historyRuntimeEvidenceSchema, historyCandidateOccurrenceSchema, historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 import { redactFloor } from "./redact"
 
@@ -14,7 +14,8 @@ const repositorySchema = z.strictObject({ path: z.string().min(1) })
 const runEvidenceSchema = z.strictObject({
   runId: uuid, at: instantSchema, repository: repositorySchema,
   result: historyReviewResultSchema, resultDigest: digestSchema, candidates: z.array(historyCandidateSchema), verifications: z.array(historyVerificationSchema),
-  configuration: z.json(), timing: z.json(), sessions: z.json(),
+  configuration: z.json(), timing: z.json(), sessions: historySessionsSchema,
+  candidateOccurrences: z.array(historyCandidateOccurrenceSchema).default([]), runtimeEvidence: historyRuntimeEvidenceSchema.nullable().default(null),
   terminalFailure: z.enum(["none", "budget-truncated", "run-failed"]),
 }).refine((value) => value.runId === value.result.runId, "run identity mismatch")
 const earlyFailureSchema = z.strictObject({ runId: uuid, at: instantSchema, repository: repositorySchema, code: z.string(), message: z.string() })
@@ -45,7 +46,7 @@ export type PrunePlan = { applied: boolean; summary: { review: { shards: number;
 
 const FRAME_CAP = 4 * 1024 * 1024
 const shardName = /^\d{8}T\d{6}Z-\d+-[0-9a-f-]{36}\.jsonl$/u
-const frameSchema = z.strictObject({ version: z.literal(1), writerId: uuid, sequence: z.int().nonnegative(), operationId: uuid, event: eventSchema, redacted: z.boolean(), originalDigest: digestSchema, digest: digestSchema })
+const frameSchema = z.strictObject({ version: z.literal(2), writerId: uuid, sequence: z.int().nonnegative(), operationId: uuid, event: eventSchema, redacted: z.boolean(), originalDigest: digestSchema, digest: digestSchema })
 const missing = (error: unknown) => error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT"
 const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === "" || path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) }
 async function statIfPresent(path: string) { try { return await lstat(path) } catch (error) { if (missing(error)) return undefined; throw error } }
@@ -150,7 +151,7 @@ export async function openJournal(input: { location: StoreLocation; scope: Journ
     const cleaned = scrub(z.json().parse(original), input.secrets)
     const parsed = eventSchema.safeParse(cleaned)
     if (!parsed.success) throw new Error("secret-rejected")
-    const base = { version: 1, writerId, sequence, operationId: randomUUID(), event: parsed.data, redacted: canonicalJson(original) !== canonicalJson(parsed.data), originalDigest: hashJson(original) }
+    const base = { version: 2, writerId, sequence, operationId: randomUUID(), event: parsed.data, redacted: canonicalJson(original) !== canonicalJson(parsed.data), originalDigest: hashJson(original) }
     const digest = hashJson(base)
     const buffer = Buffer.from(`${canonicalJson({ ...base, digest })}\n`)
     if (buffer.byteLength > FRAME_CAP) throw new Error("history frame exceeds 4 MiB")
@@ -217,7 +218,7 @@ async function readShard(path: string): Promise<{ records: StoreEvent[]; integri
     for (const [sequence, line] of lines.entries()) {
       try {
         const json: unknown = JSON.parse(line)
-        if (json && typeof json === "object" && "version" in json && json.version !== 1) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); break }
+        if (json && typeof json === "object" && "version" in json && json.version !== 2) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); break }
         const frame = frameSchema.parse(json)
         const { digest, ...base } = frame
         writer ??= frame.writerId

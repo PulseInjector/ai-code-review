@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { modelRoutingSchema } from "./model-routing"
 import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
@@ -50,15 +51,15 @@ const reviewedResult = (overrides: Record<string, unknown> = {}) => ({
   scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
   status: "complete",
   issues: [],
-  coverage: { includedPaths: ["src/OrderService.java"], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
+  coverage: { includedPaths: ["src/OrderService.java"], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   stageErrors: [],
-  usage: { kind: "known", inputTokens: 10, outputTokens: 20 },
+  usage: knownUsage(10, 20),
   versions,
   durationMs: 25,
   ...overrides,
 })
 const rawResultFile = (outcome: Record<string, unknown> = { kind: "reviewed", result: reviewedResult() }) => ({
-  schemaVersion: 3,
+  schemaVersion: 4,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -116,7 +117,7 @@ test("the canonical serialization round trips byte for byte", () => {
 
 test("a canonical multibyte result file serializes to pinned exact bytes", () => {
   const file = reviewResultFileSchema.parse({
-    schemaVersion: 3,
+    schemaVersion: 4,
     identity,
     execution: rawActionsExecution,
     captured: null,
@@ -131,7 +132,7 @@ test("a canonical multibyte result file serializes to pinned exact bytes", () =>
   })
   const bytes = serializeHandoffFile(file)
   expect(bytes).toBe(`{
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "identity": {
     "repositoryId": "123456789",
     "repository": "PulseInjector/java-review",
@@ -247,7 +248,7 @@ test("a schema-valid result can serialize beyond the 512 KiB result cap", () => 
   const notes = Array.from({ length: 128 }, () => "注".repeat(2_000))
   const file = reviewResultFileSchema.parse(rawResultFile({
     kind: "reviewed",
-    result: reviewedResult({ status: "partial", coverage: { includedPaths: [], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes } }),
+    result: reviewedResult({ status: "partial", coverage: { includedPaths: [], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes } }),
   }))
   const bytes = Buffer.byteLength(serializeHandoffFile(file), "utf8")
   expect(bytes).toBeGreaterThan(HANDOFF_RESULT_BYTE_LIMIT)
@@ -488,7 +489,7 @@ function admissionReader(input: PrHandoffInput, overrides: Partial<GitHubReader>
       }
     },
     async readFixedSnapshot() {
-      return { mergeBaseSha: fixedMergeBase, baseRulesDigest: null, configuration: input.configSource?.kind === "base-blob" ? { path: input.configSource.path, bytes: Buffer.from(JSON.stringify(input.effectiveLimits)) } : null, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
+      return { mergeBaseSha: fixedMergeBase, baseRulesDigest: null, configuration: input.configSource?.kind === "base-blob" ? { path: input.configSource.path, bytes: Buffer.from(JSON.stringify(input.effectiveLimits)) } : null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
     },
     async readFixedLines() { return sourceReference.excerpt },
     ...overrides,
@@ -801,4 +802,24 @@ test("a stalled handoff write returns at the deadline and never commits when sto
     await Promise.resolve()
     expect(await lstat(join(root, "handoff")).then(() => true, () => false)).toBe(false)
   } finally { resume(); await rm(root, { recursive: true, force: true }) }
+})
+
+test("publication independently rejects deletion anchors outside the fixed diff", async () => {
+  const base = await validHandoffInput()
+  if (base.outcome.kind !== "reviewed") throw new Error("fixture requires reviewed outcome")
+  const reference = { ...base.outcome.result.issues[0]!.candidate.changeLocation, side: "merge-base" as const }
+  const original = base.outcome.result.issues[0]!
+  const issue = { candidate: { ...original.candidate, changeLocation: reference, citations: [reference] }, verification: { ...original.verification, evidence: [reference] } }
+  const outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...base.outcome.result, issues: [issue] } })
+  const input = await validHandoffInput({ outcome })
+  const fixture = await committedPackage(input)
+  try {
+    const reader = admissionReader(input)
+    const fixed = await reader.readFixedSnapshot({ identity: identitySchema.parse(identity), baseSha: gitShaSchema.parse(sha), headSha: gitShaSchema.parse(sha), budget: createBudget(systemClock, 10_000) })
+    const source = { side: reference.side, path: reference.path, text: reference.excerpt }
+    const accept: GitHubReader = { ...reader, async readFixedSnapshot() { return { ...fixed, changedHeadPaths: [], sources: [source], deletedAnchors: [{ path: reference.path, sourceSha: sha, intervals: [{ startLine: reference.startLine, endLine: reference.endLine }] }] } } }
+    expect((await admitHandoff(fixture.directory, expectedPublication(input), accept, createBudget(systemClock, 10_000))).kind).toBe("valid")
+    const reject: GitHubReader = { ...accept, async readFixedSnapshot() { const value = await accept.readFixedSnapshot({ identity: identitySchema.parse(identity), baseSha: gitShaSchema.parse(sha), headSha: gitShaSchema.parse(sha), budget: createBudget(systemClock, 10_000) }); return { ...value, deletedAnchors: [{ path: reference.path, sourceSha: sha, intervals: [{ startLine: reference.endLine + 1, endLine: reference.endLine + 1 }] }] } } }
+    expect(await admitHandoff(fixture.directory, expectedPublication(input), reject, createBudget(systemClock, 10_000))).toMatchObject({ kind: "rejected", failure: { code: "citation-invalid" } })
+  } finally { await rm(fixture.root, { recursive: true, force: true }) }
 })

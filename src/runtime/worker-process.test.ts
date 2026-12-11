@@ -1,3 +1,4 @@
+import { knownUsage } from "../fixtures/usage"
 import { resolveModelRouting } from "../model-routing"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
@@ -38,7 +39,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
     const options = {
       runDirectory: root, materialDirectory: material, apiKey: "proxy-test-key", timeoutMs: 8_000, cleanupGraceMs: 500,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://review-model.invalid/v1", REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover through the configured proxy." }],
     }
     const proxyUrl = `http://127.0.0.1:${proxy.port}`
@@ -103,7 +104,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
       const result = await runIsolatedWorker({
         runDirectory: root, materialDirectory: material, apiKey: "submission-test-key",
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-        phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
         prompts: [{ name: "discover", text: "Discover the change through the result tool." }],
       })
       const phase = result.sessions[0]
@@ -116,7 +117,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         if (phase?.status !== "complete") throw new Error("expected complete discovery")
         expect(JSON.parse(phase.text)).toEqual(valid)
         expect(phase.outputSubmissions?.records.map((record) => record.status)).toEqual(scenario === "duplicate" ? ["accepted", "accepted"] : scenario === "required-choice" ? ["accepted"] : ["rejected", "accepted"])
-        expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "not present in the prepared" : "accepted")
+        expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
         expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests.at(-1)!)).tool_choice).toBe("none")
       }
       expect(result.requests.records).toHaveLength(requests.length)
@@ -164,7 +165,7 @@ test("validated empty discovery skips all verify sessions and requests, using sc
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "structured-test-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover structured result" }, { name: "verify", text: "Verify structured result" }],
     })
     expect(result).toMatchObject({ status: "complete", cleanup: { hostClosed: true, forced: false }, sessions: [
@@ -208,7 +209,7 @@ test("nonempty discovery still verifies every candidate in ordinary four-item ba
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "nonempty-batch-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })
     expect(result.status).toBe("complete")
@@ -233,7 +234,7 @@ for (const scenario of ["failed", "malformed"] as const) {
       await mkdir(material)
       const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "invalid-discovery-key",
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-        phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
       })
       expect(result.status).toBe("failed")
@@ -314,7 +315,7 @@ test.each(["specialists", "verify-session", "verify-submission"] as const)("sett
   const material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
   const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: started + 150_000, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
   const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
-    sessions: (settledBy === "specialists" ? SPECIALISTS.map(({ id }) => specialistSessionName(id)) : settledBy === "verify-session" ? ["verify-0"] : []).map((name) => ({ name, status: "complete", text: "{}", usage: { kind: "known", inputTokens: 1, outputTokens: 1 } })),
+    sessions: (settledBy === "specialists" ? SPECIALISTS.map(({ id }) => specialistSessionName(id)) : settledBy === "verify-session" ? ["verify-0"] : []).map((name) => ({ name, status: "complete", text: "{}", usage: knownUsage(1, 1) })),
     submissions: settledBy === "verify-submission" ? [{ name: "verify", sessionId: "verify-session", submission: { kind: "not-submitted" } }] : [],
   }
   let pending: ReturnType<typeof runIsolatedWorker> | undefined
@@ -358,7 +359,7 @@ for (const conflictingFinal of [false, true]) {
     const script = join(root, "worker.ts")
     const started = Date.now()
     const phaseDeadlines = { prepareInitEpochMs: started + 900, discoveryEpochMs: null, analysisStopEpochMs: started + 1_000, workerKillEpochMs: started + 1_300, finalEpochMs: started + 3_000 }
-    const usage = { kind: "known", inputTokens: 11, outputTokens: 7 } as const
+    const usage = knownUsage(11, 7)
     const progress = {
       ...runtimeFailure("runtime is in progress", "interrupted", false, "run-interrupted"),
       checkpointSequence: 4, usage, phaseDeadlines,
@@ -415,7 +416,7 @@ await import(${JSON.stringify(workerPath)})
       runDirectory: root, materialDirectory: material, apiKey: "late-model-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
     }, { workerPath: script, clock: deadlineClock })
     expect(requests).toEqual(["discover"])
     expect(result).toMatchObject({ status: "timeout", code: "discovery-timeout", sessions: [{ name: "discover", status: "timeout" }] })
@@ -481,7 +482,7 @@ await import(${JSON.stringify(workerPath)})
         runDirectory: root, materialDirectory: material, apiKey: "late-validation-key", phaseDeadlines,
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
-        phaseValidation: { changedHeadPaths: [location.path], includedFiles: [location, evidence].map(({ side, path }) => ({ side, path })) },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [location.path], includedFiles: [location, evidence].map(({ side, path }) => ({ side, path })) },
       }, { workerPath: script, clock: deadlineClock })
       for (let attempt = 0; attempt < 350 && !await Bun.file(ready).exists(); attempt++) await Bun.sleep(20)
       expect(await Bun.file(ready).exists()).toBe(true)
@@ -551,7 +552,7 @@ test("a rejected model citation keeps its bounded raw phase output for replay", 
         prepareInitEpochMs: started + 5_000, discoveryEpochMs: null, analysisStopEpochMs: started + 20_000,
         workerKillEpochMs: started + 25_000, finalEpochMs: started + 26_000,
       },
-      phaseValidation: { changedHeadPaths: [changed.path], includedFiles: [changed, baseline].map(({ side, path }) => ({ side, path })) },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [changed.path], includedFiles: [changed, baseline].map(({ side, path }) => ({ side, path })) },
       prompts: [{ name: "discover", text: "Discover this change." }, { name: "verify", text: "Verify this candidate." }],
     }, { workerPath, clock: deadlineClock })
     expect(result).toMatchObject({ status: "failed", code: "citation-invalid", sessions: [
@@ -682,7 +683,7 @@ test("the installed SDK corrects a foreign root-cause match in the same verifica
   try {
     const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, timeoutMs: 60_000,
       apiKey: "local-match-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "match" } }),
-      phaseValidation: { changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
       prompts: [{ name: "discover", text: "Find defects." }, { name: "verify", text: "Independent matching phase. Verify the candidate and match the retained root." }],
     })
     expect(result.status).toBe("complete")

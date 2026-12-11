@@ -24,6 +24,8 @@ export const findingEvidenceSchema = z.union([detailedEvidenceSchema, z.strictOb
   reference: z.strictObject(referenceShape).refine((reference) => reference.endLine >= reference.startLine, "endLine must be at least startLine"),
   summary: z.string().trim().min(1).max(240),
   detailsDigest: digestSchema,
+  findingId: findingIdSchema,
+  reason: z.enum(["closed-retention", "comment-capacity"]),
 })])
 
 export const codeAssessmentSchema = z.discriminatedUnion("kind", [

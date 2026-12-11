@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { expect, test } from "bun:test"
 import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -117,7 +118,7 @@ test("minimal local review defaults repo, head, and private output, then prints 
     const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
     const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "empty-review-test-key" }
     const stdout: string[] = [], stderr: string[] = []
-    const sessions = [{ name: "discover", status: "complete" as const, text: '{"candidates":[]}', usage: { kind: "known" as const, inputTokens: 11, outputTokens: 3 }, durationMs: 17 }]
+    const sessions = [{ name: "discover", status: "complete" as const, text: '{"candidates":[]}', usage: knownUsage(11, 3), durationMs: 17 }]
     process.chdir(repo)
     const exit = await dispatchCommand(["--base", commits.baseSha], {
       env, cwd: repo, stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
@@ -143,7 +144,7 @@ test("minimal local review defaults repo, head, and private output, then prints 
     expect((await lstat(join(scratch, "store", "runs"))).mode & 0o777).toBe(0o700)
     expect(summary.history.kind).toBe("committed")
     expect(summary.result).toMatchObject({ status: "complete", issues: [], usage: sessions[0]!.usage,
-      coverage: { omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [] })
+      coverage: { excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [] })
     const json = async (name: string) => JSON.parse(await readFile(join(out, name), "utf8"))
     expect(await json("sessions.json")).toEqual(sessions)
     expect((await json("timing.json")).phases).toEqual([{ name: "discover", durationMs: 17 }])

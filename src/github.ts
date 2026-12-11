@@ -1,3 +1,4 @@
+import { readGitBlobs, decodeTextBlob } from "./git-blobs"
 import { hashJson, hashText } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
@@ -6,7 +7,7 @@ import { join } from "node:path"
 import { z } from "zod"
 import { relativePathSchema, splitLines } from "./contracts"
 import { markerLine, parseStateBlock, PRODUCT_MARKER, PRODUCT_BOT_POLICY, scanProductComments, type CommentState } from "./comment"
-import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
+import { parseReviewConfiguration, analyzeContext, productReviewConfigPath, type ReviewLimits } from "./context"
 import {
   attemptSchema, canonicalPrInputSchema, commentIdSchema, gitShaSchema, instantSchema, prNumberSchema,
   repositoryIdSchema, repositoryNameSchema, runIdSchema, type GitSha, type Sha256,
@@ -175,7 +176,7 @@ export type CommentObservation = { comments?: FeedbackComment[] } & (
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
-export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; sources: FixedSource[] }
+export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; deletedAnchors: { path: string; sourceSha: string; intervals: { startLine: number; endLine: number }[] }[]; sources: FixedSource[] }
 
 export interface GitHubReader {
   capturePullRequest(input: { repository: string; pr: number; budget: ExecutionBudget; stage?: Stage }): Promise<PullRequestCapture>
@@ -374,11 +375,12 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
   function gitBytes(input: { args: string[]; env: Record<string, string>; budget: ExecutionBudget; stage: Stage; label: string; failureCode: Failure["code"] }): Uint8Array {
     const remaining = Math.floor(Math.min(input.budget.stageRemainingMs(input.stage), input.budget.remainingMs()))
     if (remaining <= 0) throw new GitHubError("the execution budget was exhausted before a Git command", "prepare-timeout")
-    deps.observeGit?.({ args: input.args, env: input.env })
+    const env = input.args.includes("fetch") ? input.env : Object.fromEntries(Object.entries(input.env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
+    deps.observeGit?.({ args: input.args, env })
     const result = Bun.spawnSync(["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", ...input.args], {
       stdout: "pipe",
       stderr: "pipe",
-      env: input.env,
+      env,
       timeout: Math.max(1, remaining),
       killSignal: "SIGKILL",
     })
@@ -433,7 +435,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
     const bytes = new Uint8Array(await readFile(productReviewConfigPath))
     let limits: ReviewLimits
     try {
-      limits = reviewLimitsSchema.parse(JSON.parse(strictDecoder.decode(bytes)))
+      limits = parseReviewConfiguration(JSON.parse(strictDecoder.decode(bytes)))
     } catch {
       throw new GitHubError("the product default configuration is invalid", "config-invalid")
     }
@@ -456,14 +458,11 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
     if (entry.mode !== "100644" && entry.mode !== "100755") {
       throw new GitHubError(`the configuration blob at ${requested} is not a regular file`, "config-invalid")
     }
-    const size = gitText({ args: ["-C", input.directory, "cat-file", "-s", entry.oid], env: input.env, budget: input.budget, stage: input.stage, label: "configuration size", failureCode: "snapshot-fetch" })
-    if (!/^[0-9]+$/u.test(size) || Number(size) > FIXED_CONFIG_BYTE_LIMIT) {
-      throw new GitHubError(`the configuration blob at ${requested} exceeds the ${FIXED_CONFIG_BYTE_LIMIT}-byte limit`, "config-invalid")
-    }
-    const bytes = gitBytes({ args: ["-C", input.directory, "cat-file", "blob", entry.oid], env: input.env, budget: input.budget, stage: input.stage, label: "configuration blob", failureCode: "snapshot-fetch" })
+    if (entry.bytes > FIXED_CONFIG_BYTE_LIMIT) throw new GitHubError("the configuration blob exceeds its byte limit", "config-invalid")
+    const bytes = (await fixedBlobs({ ...input, objects: [entry], maxBytes: FIXED_CONFIG_BYTE_LIMIT })).get(entry.oid)!
     let limits: ReviewLimits
     try {
-      limits = reviewLimitsSchema.parse(JSON.parse(strictDecoder.decode(bytes)))
+      limits = parseReviewConfiguration(JSON.parse(strictDecoder.decode(bytes)))
     } catch {
       throw new GitHubError(`the configuration blob at ${requested} is not valid limits JSON`, "config-invalid")
     }
@@ -508,28 +507,28 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
   // compared against the request so a Git pathspec cannot select a different blob. All entry
   // types are parsed here so a directory or gitlink reaches its caller's own classification
   // instead of surfacing as an unreadable Git read.
-  function literalTreeEntry(input: { directory: string; env: Record<string, string>; budget: ExecutionBudget; stage: Stage; sha: GitSha; path: string; label: string; failureCode: Failure["code"] }): { mode: string; type: "blob" | "tree" | "commit" | "tag"; oid: string } | null {
-    const bytes = gitBytes({
-      args: ["-C", input.directory, "ls-tree", "-z", input.sha, "--", `:(literal)${input.path}`],
-      env: input.env,
-      budget: input.budget,
-      stage: input.stage,
-      label: input.label,
-      failureCode: input.failureCode,
-    })
-    const fields = lenientDecoder.decode(bytes).split("\0").filter((field) => field !== "")
-    if (fields.length === 0) return null
-    if (fields.length > 1) throw new GitHubError(`the fixed ${input.label} returned more than one entry for ${input.path}`, input.failureCode)
-    const entry = fields[0]!
-    const tab = entry.indexOf("\t")
-    const match = /^(\d{6}) (blob|tree|commit|tag) ([0-9a-f]{40,64})$/u.exec(entry.slice(0, tab))
-    if (tab < 0 || match === null) {
-      throw new GitHubError(`the fixed ${input.label} returned an unreadable entry for ${input.path}`, input.failureCode)
+  const fixedTrees = new Map<string, Map<string, { mode: string; type: "blob" | "commit" | "tree"; oid: string; bytes: number }>>()
+  function literalTreeEntry(input: { directory: string; env: Record<string, string>; budget: ExecutionBudget; stage: Stage; sha: GitSha; path: string; label: string; failureCode: Failure["code"] }): { mode: string; type: "blob" | "commit" | "tree"; oid: string; bytes: number } | null {
+    const key = `${input.directory}\0${input.sha}`
+    let entries = fixedTrees.get(key)
+    if (!entries) {
+      entries = new Map()
+      const bytes = gitBytes({ args: ["-C", input.directory, "ls-tree", "-r", "-l", "-z", "--full-tree", input.sha], env: input.env, budget: input.budget, stage: input.stage, label: input.label, failureCode: input.failureCode })
+      for (const row of strictDecoder.decode(bytes).split("\0").filter(Boolean)) {
+        const tab = row.indexOf("\t"), match = /^(\d{6}) +(blob|commit) +([0-9a-f]{40,64}) +(\d+|-)$/u.exec(row.slice(0, tab))
+        if (!match || tab < 0) throw new GitHubError("invalid fixed Git tree", input.failureCode)
+        entries.set(row.slice(tab + 1), { mode: match[1]!, type: z.enum(["blob", "commit"]).parse(match[2]), oid: match[3]!, bytes: match[4] === "-" ? 0 : Number(match[4]) })
+      }
+      fixedTrees.set(key, entries)
     }
-    if (entry.slice(tab + 1) !== input.path) {
-      throw new GitHubError(`the fixed ${input.label} returned an entry whose name does not equal the requested path`, input.failureCode)
-    }
-    return { mode: match[1]!, type: match[2]! as "blob" | "tree" | "commit" | "tag", oid: match[3]! }
+    return entries.get(input.path) ?? ([...entries.keys()].some((path) => path.startsWith(`${input.path}/`)) ? { mode: "040000", type: "tree", oid: input.sha, bytes: 0 } : null)
+  }
+  async function fixedBlobs(input: { directory: string; env: Record<string, string>; budget: ExecutionBudget; stage: Stage; objects: { oid: string; bytes: number }[]; maxBytes: number }): Promise<Map<string, Uint8Array>> {
+    const env = Object.fromEntries(Object.entries(input.env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
+    deps.observeGit?.({ args: ["-C", input.directory, "cat-file", "--batch-check"], env })
+    deps.observeGit?.({ args: ["-C", input.directory, "cat-file", "--batch"], env })
+    try { return await readGitBlobs({ repo: input.directory, objects: input.objects, maxBytes: input.maxBytes, deadline: Date.now() + Math.min(input.budget.stageRemainingMs(input.stage), input.budget.remainingMs()), env }) }
+    catch (error) { throw new GitHubError(error instanceof Error ? error.message : "fixed Git batch failed", "snapshot-fetch") }
   }
 
   return {
@@ -584,6 +583,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
       const release = async (): Promise<void> => {
         if (released) return
         released = true
+        for (const key of fixedTrees.keys()) if (key.startsWith(`${join(parent, "repo.git")}\0`)) fixedTrees.delete(key)
         await rm(parent, { recursive: true, force: true })
       }
       try {
@@ -625,72 +625,47 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         if (mergeBase === "") throw new GitHubError("the fixed base and head share no merge base", "snapshot-fetch")
         if (from !== undefined && from !== mergeBase && gitText({ args: ["-C", directory, "merge-base", from, head], env, budget, stage,
           label: "discovery ancestor validation", failureCode: "snapshot-fetch" }) !== from) throw new GitHubError("discovery scope is not an ancestor of the frozen head", "artifact-provenance")
-        const changed = gitBytes({
-          args: ["-C", directory, "diff", "--name-only", "--diff-filter=ACMRT", "-z", from ?? mergeBase, head],
-          env, budget, stage, label: "fixed changed-path listing", failureCode: "snapshot-fetch",
-        })
-        const paths = strictDecoder.decode(changed).split("\0").filter((path) => path !== "")
         const rulesEntry = literalTreeEntry({ directory, env, budget, stage, sha: base, path: "REVIEW.md", label: "frozen base rules", failureCode: "snapshot-fetch" })
-        let baseRulesDigest: Sha256 | null = null
-        if (rulesEntry !== null && rulesEntry.type === "blob" && rulesEntry.mode === "100644") {
-          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", rulesEntry.oid], env, budget, stage, label: "frozen base rules text", failureCode: "snapshot-fetch" })
-          if (bytes.byteLength <= 16_384 && !bytes.includes(0)) {
-            try {
-              const text = strictDecoder.decode(bytes)
-              if (!/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) baseRulesDigest = hashText(text)
-            } catch { /* Invalid base rules cannot become fingerprint text. */ }
-          }
-        }
-        let configuration: FixedSnapshotEvidence["configuration"] = null
-        if (configurationPath !== undefined) {
-          const path = parseInput(relativePathSchema, configurationPath, "frozen configuration path")
-          const entry = literalTreeEntry({ directory, env, budget, stage, sha: base, path, label: "frozen configuration", failureCode: "snapshot-fetch" })
-          if (entry === null || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError("the frozen configuration is absent or not a regular file", "artifact-provenance")
-          const sizeText = gitText({ args: ["-C", directory, "cat-file", "-s", entry.oid], env, budget, stage, label: "frozen configuration size", failureCode: "snapshot-fetch" })
-          const size = Number(sizeText)
-          if (!/^[0-9]+$/u.test(sizeText) || size > FIXED_CONFIG_BYTE_LIMIT) throw new GitHubError("the frozen configuration exceeds its byte limit", "artifact-provenance")
-          const bytes = gitBytes({ args: ["-C", directory, "cat-file", "blob", entry.oid], env, budget, stage, label: "frozen configuration bytes", failureCode: "snapshot-fetch" })
-          if (bytes.byteLength !== size) throw new GitHubError("the frozen configuration size changed", "artifact-provenance")
-          configuration = { path, bytes }
-        }
-        const sourceFiles: FixedSource[] = []
-        const sourceCache = new Map<string, string>()
-        let totalBytes = 0
-        for (const source of sources) {
-          const path = parseInput(relativePathSchema, source.path, "citation source path")
-          const sha = source.side === "head" ? head : parseInput(gitShaSchema, mergeBase, "computed merge base")
-          const key = `${sha}\0${path}`
-          const cached = sourceCache.get(key)
-          if (cached !== undefined) {
-            sourceFiles.push({ ...source, text: cached })
-            continue
-          }
+        const configPath = configurationPath === undefined ? undefined : parseInput(relativePathSchema, configurationPath, "frozen configuration path")
+        const configEntry = configPath === undefined ? null : literalTreeEntry({ directory, env, budget, stage, sha: base, path: configPath, label: "frozen configuration", failureCode: "snapshot-fetch" })
+        if (configPath !== undefined && (!configEntry || configEntry.type !== "blob" || !["100644", "100755"].includes(configEntry.mode) || configEntry.bytes > FIXED_CONFIG_BYTE_LIMIT)) throw new GitHubError("the frozen configuration is absent, non-regular, or exceeds its byte limit", "artifact-provenance")
+        const requested = sources.map((source) => {
+          const path = parseInput(relativePathSchema, source.path, "citation source path"), sha = source.side === "head" ? head : parseInput(gitShaSchema, mergeBase, "computed merge base")
           const entry = literalTreeEntry({ directory, env, budget, stage, sha, path, label: "citation source", failureCode: "snapshot-fetch" })
-          if (entry === null || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) {
-            throw new GitHubError(`${path} is not a regular fixed source file`, "citation-invalid")
-          }
-          const sizeText = gitText({ args: ["-C", directory, "cat-file", "-s", entry.oid], env, budget, stage, label: "citation size", failureCode: "snapshot-fetch" })
-          const size = Number(sizeText)
-          if (!/^[0-9]+$/u.test(sizeText) || size > FIXED_LINES_FILE_BYTE_LIMIT || totalBytes + size > 16 * 1024 * 1024) {
-            throw new GitHubError("citation sources exceed the per-file or aggregate read cap", "citation-invalid")
-          }
-          totalBytes += size
-          const blob = gitBytes({ args: ["-C", directory, "cat-file", "blob", entry.oid], env, budget, stage, label: "citation blob", failureCode: "snapshot-fetch" })
-          if (blob.byteLength !== size) throw new GitHubError("the citation source size changed", "citation-invalid")
-          let text: string
-          try { text = strictDecoder.decode(blob) }
-          catch { throw new GitHubError(`${path} is not valid UTF-8 text`, "citation-invalid") }
-          sourceCache.set(key, text)
-          sourceFiles.push({ ...source, path, text })
-        }
+          if (!entry || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError(`${path} is not a regular fixed source file`, "citation-invalid")
+          if (entry.bytes > FIXED_LINES_FILE_BYTE_LIMIT) throw new GitHubError("citation source exceeds per-file read cap", "citation-invalid")
+          return { ...source, path, entry }
+        })
+        const objects = [...requested.map(({ entry }) => entry), ...(configEntry ? [configEntry] : []), ...(rulesEntry?.mode === "100644" && rulesEntry.bytes <= 16_384 ? [rulesEntry] : [])]
+        if ([...new Map(requested.map(({ side, path, entry }) => [`${side === "head" ? head : mergeBase}\0${path}`, entry.bytes])).values()].reduce((sum, bytes) => sum + bytes, 0) > 16 * 1024 * 1024) throw new GitHubError("citation sources exceed aggregate read cap", "citation-invalid")
+        const blobs = await fixedBlobs({ directory, env, budget, stage, objects, maxBytes: 16 * 1024 * 1024 })
+        const rulesBytes = rulesEntry ? blobs.get(rulesEntry.oid) : undefined
+        const rules = rulesBytes ? decodeTextBlob(rulesBytes) : undefined
+        const baseRulesDigest = rules === undefined ? null : hashText(rules)
+        const configuration = configEntry && configPath ? { path: configPath, bytes: blobs.get(configEntry.oid)! } : null
+        const textCache = new Map<string, string>()
+        const sourceFiles: FixedSource[] = requested.map(({ side, path, entry }) => {
+          const text = textCache.get(entry.oid) ?? decodeTextBlob(blobs.get(entry.oid)!)
+          if (text === undefined) throw new GitHubError(`${path} is not valid UTF-8 text`, "citation-invalid")
+          textCache.set(entry.oid, text)
+          return { side, path, text }
+        })
+        const blobEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
+        const limits = configuration === null ? undefined : parseReviewConfiguration(JSON.parse(strictDecoder.decode(configuration.bytes)))
+        const { manifest: prepared } = await analyzeContext({ repo: directory, base, head }, limits,
+          Date.now() + Math.min(budget.stageRemainingMs(stage), budget.remainingMs()), { gitEnvironment: blobEnv, ...(from ? { discoveryFromSha: from } : {}) })
+        const paths = prepared.changes.flatMap(({ included, newPath }) => included && newPath ? [newPath] : [])
+        const deletedAnchors = prepared.changes.filter(({ included }) => included).map((change) => ({ path: change.fullDeletedPath ?? change.oldPath ?? change.newPath ?? "", sourceSha: mergeBase, intervals: change.fullDeletedLines })).filter(({ path }) => path !== "")
         return {
           mergeBaseSha: parseInput(gitShaSchema, mergeBase, "computed merge base"),
           baseRulesDigest,
           configuration,
+          deletedAnchors,
           changedHeadPaths: paths.map((path) => parseInput(relativePathSchema, path, "changed head path")),
           sources: sourceFiles,
         }
       } finally {
+        for (const key of fixedTrees.keys()) if (key.startsWith(`${join(parent, "repo.git")}\0`)) fixedTrees.delete(key)
         await rm(parent, { recursive: true, force: true })
       }
     },
@@ -809,11 +784,8 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         if (entry.mode !== "100644" && entry.mode !== "100755") {
           throw new GitHubError(`${relative} is not a regular file at the fixed commit`, "citation-invalid")
         }
-        const size = gitText({ args: ["-C", directory, "cat-file", "-s", entry.oid], env, budget, stage, label: "source size", failureCode: "snapshot-fetch" })
-        if (!/^[0-9]+$/u.test(size) || Number(size) > FIXED_LINES_FILE_BYTE_LIMIT) {
-          throw new GitHubError(`${relative} exceeds the per-file read cap`, "citation-invalid")
-        }
-        const blob = gitBytes({ args: ["-C", directory, "cat-file", "blob", entry.oid], env, budget, stage, label: "source blob", failureCode: "snapshot-fetch" })
+        if (entry.bytes > FIXED_LINES_FILE_BYTE_LIMIT) throw new GitHubError(`${relative} exceeds the per-file read cap`, "citation-invalid")
+        const blob = (await fixedBlobs({ directory, env, budget, stage, objects: [entry], maxBytes: FIXED_LINES_FILE_BYTE_LIMIT })).get(entry.oid)!
         let text: string
         try {
           text = strictDecoder.decode(blob)
@@ -824,6 +796,7 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         if (last > lines.length) throw new GitHubError(`the citation line range is outside ${relative}`, "citation-invalid")
         return lines.slice(first - 1, last).join("\n")
       } finally {
+        for (const key of fixedTrees.keys()) if (key.startsWith(`${join(parent, "repo.git")}\0`)) fixedTrees.delete(key)
         await rm(parent, { recursive: true, force: true })
       }
     },

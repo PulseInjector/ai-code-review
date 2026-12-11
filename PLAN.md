@@ -35,9 +35,10 @@ Segment 5 merged into `main` in pull request #22 (`581db91`). The release tag
 lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md) and
 [release verification record](docs/segment-5-release-results.md).
 
-Segment 6 and Segment 7 designs are drafted on `feat/segment-6`, pending design
-review. Segment 6 owns the product and history schema cutover. Segment 7 owns
-the evaluation schema cutover and depends on completed Segment 6 acceptance.
+Segment 6 C1 is implemented on `feat/segment-6` with its required deterministic
+checks passing. C2 and full Segment 6 acceptance remain pending. Segment 6 owns
+the product and history schema cutover. The Segment 7 design remains drafted
+and depends on completed Segment 6 acceptance for its evaluation schema cutover.
 See [the Segment 6 design](docs/segment-6-design.md) and
 [the Segment 7 design](docs/segment-7-design.md).
 
@@ -224,8 +225,9 @@ pinned release. The segment merged into `main` in PR #22 (`581db91`), with tag
 ## Segment 6: review correctness, coverage, runtime reliability, and telemetry
 
 [The Segment 6 design](docs/segment-6-design.md) owns the contracts, module
-boundaries, invariants, and executable checkpoint evidence. Status is draft,
-pending design review on `feat/segment-6`.
+boundaries, invariants, and executable checkpoint evidence. C1 is implemented
+on `feat/segment-6` with its required deterministic checks passing. C2 and full
+segment acceptance remain pending.
 
 ### Goal
 

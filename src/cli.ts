@@ -1,3 +1,5 @@
+import { canonicalizeCandidates } from "./contracts"
+import { historySessionsSchema } from "./history-wire"
 import type { ReviewInput } from "./context"
 import type { ReviewResult } from "./contracts"
 import { relativePathSchema } from "./contracts"
@@ -165,7 +167,7 @@ export function localReviewSummary(result: ReviewResult, runDirectory: string, e
   const lines = [
     `Review ${result.status}: ${result.issues.length} verified issue(s).`,
     `Report: ${join(runDirectory, "report.md")}`,
-    `Coverage: ${result.coverage.includedPaths.length} included, ${result.coverage.omittedPaths.length} omitted, ${result.coverage.unverifiedCandidateIds.length} unverified.`,
+    `Coverage: ${result.coverage.includedPaths.length} included, ${result.coverage.excludedPaths.length} excluded, ${result.coverage.incompletePaths.length} incomplete, ${result.coverage.unverifiedCandidateIds.length} unverified.`,
   ]
   if (result.status !== "complete") {
     const reason = result.stageErrors.map(({ code, message }) => `${code}: ${message}`).join("; ") ||
@@ -253,9 +255,15 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))
-            const [configuration, timing, sessions] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
+            const [configuration, timing, sessionValues] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
+            const sessions = historySessionsSchema.parse(sessionValues)
+            const rawCandidates = run.discovery?.merge?.rawCandidates ?? run.discovery?.candidates ?? run.failure?.candidates ?? []
+            const identified = canonicalizeCandidates(rawCandidates, run.context.snapshot)
+            const candidateOccurrences = identified.occurrences.map((occurrence, index) => ({ ...occurrence, candidate: identified.candidates[index]! }))
+            const runtime = run.discovery?.runtime ?? run.failure?.runtime
+            const runtimeEvidence = runtime ? { readBudget: runtime.readBudget, acceptedOutputs: runtime.acceptedOutputs ?? [], acceptedOutputsCapped: runtime.acceptedOutputsCapped ?? false, breakerPolicy: runtime.breakerPolicy ?? null, breakerEvents: runtime.breakerEvents ?? [], breakerEventsCapped: runtime.breakerEventsCapped ?? false } : null
             const appended = await journal.append({ kind: "run-finished", evidence: { runId, at: new Date().toISOString(), repository, result: run.artifacts.result, resultDigest: hashJson(run.artifacts.result),
-              candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions,
+              candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions, candidateOccurrences, runtimeEvidence,
               terminalFailure: ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "") ? "budget-truncated" : run.artifacts.result.status === "failed" ? "run-failed" : "none" } })
             await journal.close()
             history = { kind: "committed", runId, recordDigest: appended.digest }

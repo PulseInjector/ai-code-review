@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { reviewFingerprintInputSchema } from "./scope"
 import { normalizeCredentialFreeEndpoint } from "./model-routing"
 import { createReviewFingerprint, selectReviewScope } from "./state"
@@ -30,15 +31,15 @@ function finding(number = 1) {
   return createFinding({ id: findingIdSchema.parse(`${core.generation}-${number}`), generation: core.generation, issue: issue(), snapshot })
 }
 function state(core: StateCore = baseCore()): CommentState {
-  return commentStateSchema.parse({ schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, ...core, lastReport: null,
+  return commentStateSchema.parse({ schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, ...core, lastReport: null,
     lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" },
       failure: { code: "model-auth", stage: "initialization", message: "No usable result" } },
     duplicateCommentIds: [], additionalDuplicateCount: 0 })
 }
 function result(status: "complete" | "partial" = "complete", issues = [issue()]) {
   const parsed = prOutcomeSchema.parse({ kind: "reviewed", result: { runId: execution.reviewRunId, snapshot, scope: scopeFixture(snapshot, digest), status, issues,
-    coverage: { includedPaths: [reference.path], omittedPaths: status === "partial" ? ["Other.java"] : [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
-    stageErrors: [], usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+    coverage: { includedPaths: [reference.path], excludedPaths: [], incompletePaths: status === "partial" ? [{ path: "Other.java", reason: "snapshot-limit" }] : [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
+    stageErrors: [], usage: knownUsage(1, 1),
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 10 } })
   if (parsed.kind !== "reviewed") throw new Error("fixture requires usable result")
   return parsed.result
@@ -311,4 +312,13 @@ test("the proposal rejects forged publication selection and missing excess-candi
   expect(build).toThrow("publication selection")
   reviewed.issues = verified.slice(0, 5)
   expect(build).toThrow("unpublished")
+})
+
+test("allocation tie-breaks ignore model IDs and preserve existing numbering", () => {
+  const first = issue("same.java", "z-model"), second = issue("same.java", "a-model")
+  first.candidate.trigger = "a trigger"; second.candidate.trigger = "z trigger"
+  const allocate = (findings: typeof first[]) => allocateFindingIds({ generation: baseCore().generation, nextFindingNumber: 7, findings }).allocated.map(({ id, issue }) => ({ id, trigger: issue.candidate.trigger }))
+  const relabelled = [second, first].map((issue, index) => ({ candidate: { ...issue.candidate, id: `other-${index}` }, verification: { ...issue.verification, candidateId: `other-${index}` } }))
+  expect(allocate([first, second])).toEqual(allocate(relabelled))
+  expect(allocate([first, second])[0]?.id).toEndWith("-7")
 })

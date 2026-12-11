@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { reviewResultSchema, type Candidate, type CodeReference, type KeptVerification } from "./contracts"
@@ -85,15 +86,16 @@ const sixKeepsCheckpoint: PhaseCheckpoint = phaseCheckpointSchema.parse({
 const publishedPairs = sixCandidates.map((kept, index) => ({ candidate: kept, verification: sixKeepVerifications[index] }))
 
 const completeResult: PrReviewResult = {
+  skip: null,
   followUp: { due: [], rechecks: [], feedback: { events: [], rejections: [] }, verifiedCandidates: [], findings: [] },
   runId: actionsRunId,
   snapshot: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
   scope: scopeFixture({ baseSha: sha, headSha: sha, mergeBaseSha: sha }),
   status: "complete",
   issues: [],
-  coverage: { includedPaths: [reference.path], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
+  coverage: { includedPaths: [reference.path], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   stageErrors: [],
-  usage: { kind: "known", inputTokens: 10, outputTokens: 20 },
+  usage: knownUsage(10, 20),
   versions: { program: "b".repeat(64), sdk: "2.2.7", config: "c".repeat(64), discoverPrompt: "d".repeat(64), verifyPrompt: "e".repeat(64) },
   durationMs: 25,
 }
@@ -105,7 +107,7 @@ const interruptedResult: PrReviewResult = {
 const allOmittedResult: PrReviewResult = {
   ...completeResult,
   status: "partial",
-  coverage: { includedPaths: [], omittedPaths: ["src/Large.java"], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: ["src/Large.java: exceeded the snapshot byte limit."] },
+  coverage: { includedPaths: [], excludedPaths: [], incompletePaths: ["src/Large.java"].map((path) => ({ path, reason: "snapshot-limit" as const })), unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: ["src/Large.java: exceeded the snapshot byte limit."] },
 }
 const keptResult: PrReviewResult = { ...completeResult, issues: [keepIssue] }
 const keptPartial: PrReviewResult = { ...keptResult, status: "partial" }
@@ -181,7 +183,7 @@ test("trigger kinds stay isolated between local and Actions executions", () => {
 })
 
 test("the failure code enum is closed and the failure record is bounded", () => {
-  expect(failureCodeSchema.options).toHaveLength(40)
+  expect(failureCodeSchema.options).toHaveLength(41)
   expect(failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_000) }).message).toHaveLength(2_000)
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_001) })).toThrow()
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "report", message: "x" })).toThrow()
@@ -201,7 +203,7 @@ test("reviewed outcomes reject unusable result statuses and impossible field com
   expect(() => prOutcomeSchema.parse({ kind: "failed", failure: { code: "model-auth", stage: "discovery", message: "x" }, snapshot: null, result: completeResult })).toThrow()
   expect(() => prOutcomeSchema.parse({
     kind: "reviewed",
-    result: { ...completeResult, coverage: { ...completeResult.coverage, omittedPaths: [reference.path] } },
+    result: { ...completeResult, coverage: { ...completeResult.coverage, excludedPaths: [], incompletePaths: [reference.path].map((path) => ({ path, reason: "snapshot-limit" as const })) } },
   })).toThrow()
 })
 
@@ -232,7 +234,7 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
   const ids = (count: number) => Array.from({ length: count }, (_, index) => `C-${index}`)
   const oversizedIncluded: PrReviewResult = {
     ...completeResult,
-    coverage: { includedPaths: paths(2_001), omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
+    coverage: { includedPaths: paths(2_001), excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   }
   expect(reviewResultSchema.parse(localResult(oversizedIncluded)).coverage.includedPaths).toHaveLength(2_001)
   expect(() => prReviewResultSchema.parse(oversizedIncluded)).toThrow()
@@ -240,7 +242,7 @@ test("the PR result boundary bounds coverage while the legacy local schema stays
   const oversizedOmitted: PrReviewResult = {
     ...completeResult,
     status: "partial",
-    coverage: { includedPaths: [reference.path], omittedPaths: paths(2_001).map((path) => `${path}: too large`), unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
+    coverage: { includedPaths: [reference.path], excludedPaths: [], incompletePaths: paths(2_001).map((path) => ({ path, reason: "snapshot-limit" as const })), unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] },
   }
   expect(reviewResultSchema.parse(localResult(oversizedOmitted)).status).toBe("partial")
   expect(() => prReviewResultSchema.parse(oversizedOmitted)).toThrow()
@@ -383,7 +385,7 @@ test("the all-omitted case is legal only as a zero-issue partial naming its omis
   }), "candidate-set-invalid", /cannot carry issues/)
   expectRejected(reduceTerminalReview({
     execution, checkpoint: noneCheckpoint,
-    result: { ...allOmittedResult, coverage: { ...allOmittedResult.coverage, omittedPaths: [], notes: [] } },
+    result: { ...allOmittedResult, coverage: { ...allOmittedResult.coverage, excludedPaths: [], incompletePaths: [], notes: [] } },
     pendingToolPages: 0,
   }), "input-invalid", /name its omissions/)
   expectRejected(reduceTerminalReview({
@@ -461,7 +463,7 @@ test("every recoverable failure code yields partial from a checkpoint and failed
 
 test("every other failure code fails the run even after a verified checkpoint with a complete result", () => {
   const failingCodes = failureCodeSchema.options.filter((code) => !recoverableCodes.has(code))
-  expect(failingCodes).toHaveLength(32)
+  expect(failingCodes).toHaveLength(33)
   for (const code of failingCodes) {
     const failure: Failure = { code, stage: "discovery", message: "stopped" }
     expectFailed(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: keptResult, failure, pendingToolPages: 0 }))
@@ -509,7 +511,7 @@ test("reviewed outcomes require an assembled result", () => {
 })
 
 test("an exhausted read-budget note survives terminal reduction without pending pages", () => {
-  const partial: PrReviewResult = { ...keptResult, status: "partial", coverage: { ...keptResult.coverage, notes: ["The tool read budget was exhausted."] } }
+  const partial: PrReviewResult = { ...keptResult, status: "partial", coverage: { ...keptResult.coverage, incompletePaths: [{ path: "runtime/read-budget", reason: "runtime-limit" }], notes: ["The tool read budget was exhausted."] } }
   expectReviewed(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: partial, pendingToolPages: 0 }), "partial")
   expectRejected(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: { ...partial, status: "complete" }, pendingToolPages: 0 }), "input-invalid", /derived status partial/)
 })

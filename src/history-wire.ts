@@ -1,5 +1,25 @@
 import { z } from "zod"
 
+const exclusionSchema = z.strictObject({
+  path: z.string().min(1), reason: z.enum(["security-policy", "generated", "vendored", "noise"]),
+  ruleId: z.string().min(1), source: z.enum(["security", "registry", "base-attributes"]), sourceSha: z.string().nullable(),
+})
+const incompletePathSchema = z.strictObject({
+  path: z.string().min(1), reason: z.enum(["unsafe-path", "security-policy", "non-text", "non-regular", "unreadable-object", "changed-file-limit", "patch-limit", "snapshot-limit", "missing-required", "runtime-limit", "unfinished"]),
+})
+const skipSchema = z.strictObject({ reason: z.enum(["no-changes", "all-paths-excluded"]) })
+
+const tokenCategories = ["uncachedInput", "cacheRead", "cacheWrite", "visibleOutput", "reasoningOutput"] as const
+const count = z.int().nonnegative().nullable()
+const missingCountsSchema = z.strictObject({ uncachedInput: z.int().nonnegative(), cacheRead: z.int().nonnegative(), cacheWrite: z.int().nonnegative(), visibleOutput: z.int().nonnegative(), reasoningOutput: z.int().nonnegative() })
+const knownUsageSchema = z.strictObject({ kind: z.literal("known"), uncachedInput: count, cacheRead: count, cacheWrite: count, visibleOutput: count, reasoningOutput: count,
+  evidence: z.enum(["provider-fields", "unavailable", "aggregate", "no-requests"]), missing: missingCountsSchema,
+}).refine((usage) => tokenCategories.every((key) => (usage[key] !== null || usage.missing[key] > 0) && (usage.evidence !== "no-requests" || usage[key] === 0 && usage.missing[key] === 0)), "usage categories must retain missing evidence")
+const resultUsageSchema = z.discriminatedUnion("kind", [
+  knownUsageSchema,
+  z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1).max(2_000), settled: knownUsageSchema.optional() }),
+])
+
 const gitShaSchema = z.string().regex(/^[0-9a-f]{40}$/).brand<"GitSha">()
 const digestSchema = z.string().regex(/^[0-9a-f]{64}$/).brand<"Sha256">()
 const findingIdSchema = z.string().regex(/^G[0-9a-f]{64}-[1-9][0-9]*$/).brand<"FindingId">()
@@ -48,9 +68,6 @@ export const historyCandidateSchema = z.strictObject({
   consequence: textSchema,
   rootCause: textSchema,
   citations: z.array(codeReferenceSchema).min(1).max(12),
-}).refine((candidate) => candidate.changeLocation.side === "head", {
-  message: "changeLocation must refer to head",
-  path: ["changeLocation", "side"],
 })
 
 const verificationFields = {
@@ -92,9 +109,10 @@ const verifiedIssueSchema = z.strictObject({
 
 const coverageSchema = z.strictObject({
   includedPaths: z.array(relativePathSchema),
-  omittedPaths: z.array(z.string().min(1)),
+  excludedPaths: z.array(exclusionSchema),
+  incompletePaths: z.array(incompletePathSchema),
   unverifiedCandidateIds: z.array(identifierSchema),
-  unpublishedCandidateIds: z.array(identifierSchema).optional(),
+  unpublishedCandidateIds: z.array(identifierSchema),
   notes: z.array(textSchema),
 })
 
@@ -104,23 +122,12 @@ const stageErrorSchema = z.strictObject({
   message: textSchema,
 })
 
-const resultUsageSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("known"),
-    inputTokens: z.int().nonnegative(),
-    outputTokens: z.int().nonnegative(),
-  }),
-  z.strictObject({
-    kind: z.literal("unknown"),
-    reason: textSchema,
-  }),
-])
-
 const reviewResultObjectSchema = z.strictObject({
   runId: identifierSchema,
   snapshot: snapshotSchema,
   scope: scopeSchema.nullable(),
   status: z.enum(["complete", "partial", "failed", "skipped"]),
+  skip: skipSchema.nullable(),
   issues: z.array(verifiedIssueSchema).max(5),
   coverage: coverageSchema,
   stageErrors: z.array(stageErrorSchema),
@@ -136,10 +143,35 @@ const reviewResultObjectSchema = z.strictObject({
 })
 
 export const historyReviewResultSchema = reviewResultObjectSchema
-  .refine((value) => value.status !== "complete" || value.coverage.omittedPaths.length === 0 && value.coverage.unverifiedCandidateIds.length === 0 && (value.coverage.unpublishedCandidateIds?.length ?? 0) === 0 && value.coverage.notes.length === 0 && value.stageErrors.length === 0, "complete results cannot have uncovered work or stage errors")
+  .refine((value) => !value.coverage.excludedPaths.some(({ path }) => value.coverage.incompletePaths.some((entry) => entry.path === path)), "excluded and incomplete paths must be disjoint")
+  .refine((value) => (value.status === "skipped") === (value.skip !== null) && (value.skip === null || value.coverage.incompletePaths.length === 0), "invalid skip state")
+  .refine((value) => value.status !== "complete" || value.coverage.incompletePaths.length === 0 && value.coverage.unverifiedCandidateIds.length === 0 && (value.coverage.unpublishedCandidateIds?.length ?? 0) === 0 && value.stageErrors.length === 0, "complete results cannot have uncovered work or stage errors")
   .refine((value) => !["failed", "skipped"].includes(value.status) || value.issues.length === 0, "failed and skipped results cannot publish issues")
 
-export const historyUsageSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("known"), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
-  z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1) }),
-])
+export const historyUsageSchema = resultUsageSchema
+
+const outputSubmissionTraceSchema = z.strictObject({ records: z.array(z.strictObject({ callID: z.string().max(256), tool: z.string().max(256), status: z.enum(["accepted", "rejected", "incomplete"]), rawText: z.string().max(8 * 1024), error: z.string().max(2_000).optional(), truncated: z.boolean() })).max(24), omitted: z.int().nonnegative() })
+const sessionFields = {
+  name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: historyUsageSchema,
+  durationMs: z.int().nonnegative().optional(), outputSubmissions: outputSubmissionTraceSchema.optional(),
+  steps: z.strictObject({ count: z.int().nonnegative().nullable(), source: z.enum(["assistant-messages", "unavailable"]) }).optional(),
+  salvage: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("none") }), z.strictObject({ kind: z.literal("accepted"), sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, candidateIds: z.array(z.string()), callIds: z.array(z.string()), textDigest: digestSchema })]).optional(),
+}
+export const historySessionsSchema = z.array(z.discriminatedUnion("status", [
+  z.strictObject({ ...sessionFields, status: z.literal("complete"), text: z.string().min(1).max(256 * 1024) }),
+  z.strictObject({ ...sessionFields, status: z.enum(["failed", "interrupted", "timeout", "read-budget-exhausted"]), error: z.string().min(1), code: z.string().min(1), rawText: z.string().max(256 * 1024).optional() }),
+]))
+const historyReadRecordSchema = z.strictObject({
+  sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]), path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
+  firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(), status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
+  truncated: z.boolean(), pending: z.boolean(), truncationKind: z.enum(["pagination", "line-limit", "search-limit", "read-budget"]).optional(), nextOffset: z.int().positive().optional(),
+})
+export const historyRuntimeEvidenceSchema = z.strictObject({
+  readBudget: z.strictObject({ consumedBytes: z.int().nonnegative(), truncated: z.boolean(), exhausted: z.boolean(), records: z.array(historyReadRecordSchema) }),
+  acceptedOutputs: z.array(z.strictObject({ sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, phase: z.enum(["discover", "verify", "recheck"]), candidateIds: z.array(z.string()), callId: z.string(), text: z.string().max(256 * 1024) })).max(24),
+  acceptedOutputsCapped: z.boolean(),
+  breakerEventsCapped: z.boolean(),
+  breakerPolicy: z.strictObject({ failureThreshold: z.literal(3), failureWindowMs: z.literal(30_000), cooldownMs: z.literal(30_000) }).nullable(),
+  breakerEvents: z.array(z.strictObject({ route: z.strictObject({ provider: z.string(), endpoint: z.string(), model: z.string() }), at: z.iso.datetime({ offset: true }), kind: z.enum(["failure", "opened", "denied", "probe", "closed", "probe-released"]), sessionId: z.string(), requestSequence: z.int().positive().nullable(), failureClass: z.enum(["rate-limit", "timeout", "transport", "server-error", "auth", "quota", "invalid-request", "content-filter", "other"]).nullable(), cooldownUntil: z.int().nonnegative().nullable() })).max(256),
+})
+export const historyCandidateOccurrenceSchema = z.strictObject({ occurrenceId: identifierSchema, canonicalId: identifierSchema, modelId: identifierSchema, candidate: historyCandidateSchema })

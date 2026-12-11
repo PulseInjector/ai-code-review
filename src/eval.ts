@@ -235,8 +235,8 @@ export async function runEvaluation(input: EvaluationInput, deps: { env?: NodeJS
           const selection = selectDisplayCandidates(body.candidates)
           const evidence = z.object({ sessions: z.array(z.object({ name: z.string(), status: z.string(), usage: z.object({ kind: z.string() }).passthrough(), durationMs: z.number().optional() })) }).parse(body.evidence)
           const discover = evidence.sessions.find(({ name }) => name === "discover")
-          const coverage = z.object({ "coverage.json": z.object({ omittedPaths: z.array(z.string()) }), readBudget: z.object({ exhausted: z.boolean(), records: z.array(z.object({ pending: z.boolean() })) }).nullable() }).parse(body.evidence)
-          const partial = coverage["coverage.json"].omittedPaths.length > 0 || coverage.readBudget?.exhausted || coverage.readBudget?.records.some(({ pending }) => pending) || selection.cappedIds.length > 0
+          const coverage = z.object({ "coverage.json": z.object({ incompletePaths: z.array(z.object({ path: z.string(), reason: z.string() })) }), readBudget: z.object({ exhausted: z.boolean(), records: z.array(z.object({ pending: z.boolean() })) }).nullable() }).parse(body.evidence)
+          const partial = coverage["coverage.json"].incompletePaths.length > 0 || coverage.readBudget?.exhausted || coverage.readBudget?.records.some(({ pending }) => pending) || selection.cappedIds.length > 0
           body = { ...body, status: discover?.status === "complete" ? partial ? "partial" : "complete" : body.status, failureCode: discover?.status === "complete" ? null : body.failureCode, verifications: [], displayedIds: discover?.status === "complete" ? selection.displayed.map(({ id }) => id) : [], duplicateIds: selection.duplicateIds, cappedIds: selection.cappedIds,
             wallMs: Math.max(0, body.wallMs - evidence.sessions.filter(({ name }) => name !== "discover").reduce((sum, session) => sum + (session.durationMs ?? 0), 0)), sessionWorkMs: discover?.durationMs ?? 0, stages: body.stages.filter(({ stage }) => stage === "discover"), usage: discover ? historyUsageSchema.parse(discover.usage) : body.usage }
         }

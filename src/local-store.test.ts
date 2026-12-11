@@ -65,6 +65,7 @@ test("durable private frames survive fresh reads, redact secrets and seal once",
   expect(bytes).not.toContain("SENTINEL")
   expect(bytes).not.toContain("ghp_")
   const frames = bytes.trim().split("\n").map((line) => JSON.parse(line))
+  expect(frames[0].version).toBe(2)
   expect(frames[0].redacted).toBe(true)
   expect(frames.at(-1).event.kind).toBe("shard-sealed")
   const snapshot = await readHistory({ location, query: { kind: "runs" } })
@@ -201,4 +202,32 @@ test("unsafe permission errors name the path and octal mode with a private-direc
   await expect(openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })).rejects.toThrow(`managed history directories must have private 0700 permissions: ${journals} has mode 0755; set REVIEW_HISTORY_DIRECTORY=<private-0700-path>`)
   expect((await lstat(journals)).mode & 0o777).toBe(0o755)
   expect(await readdir(directory)).toEqual(["store"])
+})
+
+test("frame v2 retains bounded runtime capacity flags and salvage digest without duplicate text", async () => {
+  const { historyRuntimeEvidenceSchema, historySessionsSchema } = await import("./history-wire")
+  const { unavailableUsage } = await import("./usage")
+  const { hashJson } = await import("./canonical-json")
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const digest = "c".repeat(64)
+  const output = { sessionId: "session", promptDigest: digest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: "accepted" }
+  const runtimeEvidence = { readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] }, acceptedOutputs: Array.from({ length: 24 }, (_, index) => ({ ...output, callId: `call-${index}` })), acceptedOutputsCapped: false, breakerPolicy: null, breakerEvents: [], breakerEventsCapped: false }
+  expect(historyRuntimeEvidenceSchema.safeParse(runtimeEvidence).success).toBe(true)
+  expect(historyRuntimeEvidenceSchema.safeParse({ ...runtimeEvidence, acceptedOutputs: [...runtimeEvidence.acceptedOutputs, output] }).success).toBe(false)
+  const { acceptedOutputsCapped, ...missingFlag } = runtimeEvidence
+  expect(historyRuntimeEvidenceSchema.safeParse(missingFlag).success).toBe(false)
+  const { breakerEventsCapped, ...missingBreakerFlag } = runtimeEvidence
+  expect(historyRuntimeEvidenceSchema.safeParse(missingBreakerFlag).success).toBe(false)
+  const salvage = { kind: "accepted" as const, sessionId: "session", promptDigest: digest, snapshot, candidateIds: [], callIds: ["call"], textDigest: digest }
+  const sessions = [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "deadline", usage: unavailableUsage(), salvage }]
+  expect(historySessionsSchema.safeParse(sessions).success).toBe(true)
+  expect(historySessionsSchema.safeParse([{ ...sessions[0], salvage: { ...salvage, text: "duplicate" } }]).success).toBe(false)
+  const { location } = await setup(), runId = randomUUID()
+  const result = { runId, snapshot, scope: null, status: "partial" as const, skip: null, issues: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: [{ path: "runtime/discovery", reason: "unfinished" as const }], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [], usage: unavailableUsage(), versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 1 }
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  await writer.append({ kind: "run-finished", evidence: { runId, at: "2026-12-11T00:00:00Z", repository: { path: "/synthetic" }, result, resultDigest: hashJson(result), candidates: [], verifications: [], configuration: {}, timing: {}, sessions: historySessionsSchema.parse(sessions), candidateOccurrences: [], runtimeEvidence: historyRuntimeEvidenceSchema.parse(runtimeEvidence), terminalFailure: "budget-truncated" } })
+  await writer.close()
+  const stored = await readHistory({ location, query: { kind: "runs" } })
+  expect(stored.issues).toEqual([])
+  expect(stored.records[0]).toMatchObject({ kind: "run-finished", evidence: { runtimeEvidence, sessions } })
 })

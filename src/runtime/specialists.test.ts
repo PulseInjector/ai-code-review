@@ -45,7 +45,7 @@ for (const scenario of ["complete", "invalid-role", "signal", "fatal"] as const)
     pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary", REVIEW_VERIFICATION_MODEL_ID: "verifier" } }),
       apiKey: "specialist-test-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
-      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       discovery: { plan, snapshot, jobs: SPECIALISTS.map(({ id }) => ({ role: id, text: `ROLE_${id}: inspect the snapshot and submit final discovery.` })) },
       prompts: [{ name: "discover", text: "Discovery" }, { name: "verify", text: "Verify the candidates: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })

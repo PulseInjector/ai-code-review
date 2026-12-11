@@ -1,3 +1,4 @@
+import { describeUsage } from "./usage"
 import { redactFloor } from "./redact"
 import { createHash } from "node:crypto"
 import { canonicalJson, runUrl } from "./canonical-json"
@@ -11,7 +12,7 @@ export const PRODUCT_MARKER = "ai-code-review:v1"
 export const PRODUCT_BOT_POLICY = Object.freeze({ id: "41898282", login: "github-actions[bot]", type: "Bot" })
 const STATE_TOKEN = "ai-code-review-state:v1"
 export const STATE_BYTE_LIMIT = 16_384
-export const ENCODED_STATE_BYTE_LIMIT = 21_846
+export const ENCODED_STATE_BYTE_LIMIT = 21_848
 export const VISIBLE_BYTE_LIMIT = 32_000
 export const COMMENT_BYTE_LIMIT = 60_000
 export const COMMENT_CODE_POINT_LIMIT = 40_000
@@ -36,7 +37,7 @@ export function markerLine(identity: PullRequestIdentity): string {
 export function encodeStateBlock(state: CommentState): string {
   const bytes = Buffer.from(canonicalJson(commentStateSchema.parse(state)), "utf8")
   if (bytes.byteLength > STATE_BYTE_LIMIT) throw new CommentCapacityError("comment state exceeds 16 KiB")
-  const encoded = bytes.toString("base64url")
+  const encoded = bytes.toString("base64")
   if (encoded.length > ENCODED_STATE_BYTE_LIMIT) throw new CommentCapacityError("encoded comment state exceeds its cap")
   return [`<!-- ${STATE_TOKEN}`, encoded, "-->"].join("\n")
 }
@@ -44,12 +45,12 @@ export function encodeStateBlock(state: CommentState): string {
 export function parseStateBlock(body: string, identity?: PullRequestIdentity): CommentState {
   assertCommentCapacity(body)
   if (body.split(PRODUCT_MARKER).length !== 2 || body.split(STATE_TOKEN).length !== 2) throw new Error("comment must contain exactly one marker and state block")
-  const match = /\n<!-- ai-code-review-state:v1\n([A-Za-z0-9_-]+)\n-->$/u.exec(body)
+  const match = /\n<!-- ai-code-review-state:v1\n([A-Za-z0-9+/]+={0,2})\n-->$/u.exec(body)
   if (match === null || !body.endsWith(match[0])) throw new Error("comment state block must be canonical and final")
   const encoded = match[1]!
-  if (encoded.length > ENCODED_STATE_BYTE_LIMIT || Math.floor(encoded.length * 3 / 4) > STATE_BYTE_LIMIT) throw new Error("decoded state exceeds its byte cap")
-  const bytes = Buffer.from(encoded, "base64url")
-  if (bytes.byteLength > STATE_BYTE_LIMIT || bytes.toString("base64url") !== encoded) throw new Error("state is not canonical base64url")
+  if (encoded.length > ENCODED_STATE_BYTE_LIMIT) throw new Error("decoded state exceeds its byte cap")
+  const bytes = Buffer.from(encoded, "base64")
+  if (bytes.byteLength > STATE_BYTE_LIMIT || bytes.toString("base64") !== encoded) throw new Error("state is not canonical padded base64")
   const json = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
   const state = commentStateSchema.parse(JSON.parse(json))
   if (canonicalJson(state) !== json) throw new Error("state JSON must be canonical")
@@ -63,13 +64,15 @@ export function canRebuildOwnedComment(body: string, identity: PullRequestIdenti
   if (duplicateIds.length || body.split("\n", 1)[0] !== markerLine(identity) || body.split(PRODUCT_MARKER).length !== 2 || body.split(STATE_TOKEN).length > 2) return false
   try { assertCommentCapacity(body) } catch { return false }
   // A missing or corrupt block can be rebuilt, but readable unsupported or foreign state cannot.
-  const match = /<!-- ai-code-review-state:v1\n([A-Za-z0-9_-]+)\n-->/u.exec(body)
-  if (match === null) return !/ai-code-review-state:(?!v1(?:\s|$))/u.test(body)
+  const match = /<!-- ai-code-review-state:v1\n([A-Za-z0-9+/]+={0,2})\n-->/u.exec(body)
+  if (match === null) return !body.includes(STATE_TOKEN) && !/ai-code-review-state:(?!v1(?:\s|$))/u.test(body)
   const encoded = match[1]!
-  if (encoded.length > ENCODED_STATE_BYTE_LIMIT || Math.floor(encoded.length * 3 / 4) > STATE_BYTE_LIMIT) return false
+  if (encoded.length > ENCODED_STATE_BYTE_LIMIT) return false
+  const bytes = Buffer.from(encoded, "base64")
+  if (bytes.byteLength > STATE_BYTE_LIMIT || bytes.toString("base64") !== encoded) return false
   try {
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(encoded, "base64url")))
-    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 3 || !("identity" in value)) return false
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 4 || !("identity" in value)) return false
     return canonicalJson(value.identity) === canonicalJson(identity)
   } catch { return true }
 }
@@ -128,7 +131,7 @@ function visibleBody(state: CommentState): string {
         lines.push(`Citation: [${sanitizeCommentText(location.path)}:${location.startLine}-${location.endLine} (${location.side})](https://github.com/${state.identity.repository}/blob/${sha}/${path}#L${location.startLine}-L${location.endLine}).`)
       }
     }
-    lines.push("", `Coverage: ${report.coverage.included} included, ${report.coverage.omitted} omitted, ${report.coverage.unverified} unverified, ${report.coverage.unpublished} unpublished.`, report.usage.kind === "known" ? `Usage: ${report.usage.inputTokens} input tokens, ${report.usage.outputTokens} output tokens.` : "Usage: unknown.", `Duration: ${report.durationMs} ms.`)
+    lines.push("", `Coverage: ${report.coverage.included} included, ${report.coverage.excluded} excluded, ${report.coverage.incomplete} incomplete, ${report.coverage.unverified} unverified, ${report.coverage.unpublished} unpublished.`, `Usage: ${describeUsage(report.usage)}.`, `Duration: ${report.durationMs} ms.`)
     if (report.summarized) lines.push("", `Summarized. [Full report and evidence in run artifacts](${runUrl(state.identity, report.execution)}).`)
   }
   if (state.findings.length > 0) {

@@ -52,7 +52,7 @@ describe("controlled model runtime", () => {
       sessionID: string
       id: string
       tool: "read" | "grep"
-      input: { path: string; limit: number }
+      input: { path: string; limit: number; offset?: number }
       status: "completed"
       result: {
         content: Array<{ type: "text"; text: string }>
@@ -84,21 +84,30 @@ describe("controlled model runtime", () => {
 
     const page = record({ id: "page", tool: "read", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: "1: first\n2: second\n" }], metadata: { truncated: true }, output: { type: "text-page", offset: 1, next: 3 } } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "pagination", truncated: false, pending: false })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "pagination", truncated: false, pending: false, firstLine: 1, lastLine: 2 })
     expect(page.result.metadata?.truncated).toBe(true)
     expect(budget.truncated).toBe(false)
 
     record({ id: "line", tool: "read", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: "1: ... (line truncated to 10 chars)\n" }], output: { type: "text-page", offset: 1 } } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "line-limit", truncated: true, pending: true })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "line-limit", truncated: true, pending: true, firstLine: 1, lastLine: 1 })
+
+    record({ id: "next-line", tool: "read", input: { path: ".", offset: 2, limit: 1 }, result: { content: [{ type: "text", text: "2: full second line\n" }] } })
+    expect(budget.records.find(({ callID }) => callID === "line")).toMatchObject({ nextOffset: 1, pending: true })
+    record({ id: "retry-line", tool: "read", input: { path: ".", offset: 1, limit: 1 }, result: { content: [{ type: "text", text: "1: guard fully returned\n" }] } })
+    expect(budget.records.find(({ callID }) => callID === "line")?.pending).toBe(false)
+
+    record({ id: "empty", tool: "read", input: { path: ".", offset: 2, limit: 2 }, result: { content: [{ type: "text", text: "" }] } })
+    expect(budget.records.at(-1)).toMatchObject({ firstLine: null, lastLine: null })
+    expect(budget.records.find(({ callID }) => callID === "line")?.pending).toBe(false)
 
     record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: "matching output\n" }], metadata: { truncated: true } } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: true })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: true, firstLine: null, lastLine: null })
 
     record({ id: "budget", tool: "read", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: `1: ${"x".repeat(500)}\n` }] } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "read-budget", truncated: true, pending: true })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "read-budget", truncated: true, pending: true, firstLine: null, lastLine: null })
     expect(budget.truncated).toBe(true)
   })
   test("keeps credentials and unrelated environment outside the worker input", () => {
@@ -391,6 +400,7 @@ test.each([
     const chunk = (delta: unknown, finish: string | null) => `data: ${JSON.stringify({
       id: "catalog-collision", object: "chat.completion.chunk", created: 0, model: "claude-haiku-5-5",
       choices: [{ index: 0, delta, finish_reason: finish }],
+      ...(finish ? { usage: { prompt_tokens: tokens.expectedInput, completion_tokens: tokens.expectedOutput, prompt_tokens_details: { cached_tokens: tokens.cache.read, cache_write_tokens: tokens.cache.write }, completion_tokens_details: { reasoning_tokens: tokens.reasoning } } } : {}),
     })}\n\n`
     return new Response(chunk({ content: "OK" }, null) + chunk({}, "stop") + "data: [DONE]\n\n", {
       headers: { "content-type": "text/event-stream" },
@@ -421,8 +431,8 @@ test.each([
     expect(paths.filter((path) => path.endsWith("/messages"))).toHaveLength(0)
     expect(result.status).toBe("complete")
     expect(result.sessions[0]).toMatchObject({ status: "complete", text: "OK" })
-    expect(result.sessions[0]?.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
-    expect(result.usage).toEqual({ kind: "known", inputTokens: tokens.expectedInput, outputTokens: tokens.expectedOutput })
+    expect(result.sessions[0]?.usage).toMatchObject({ kind: "known", uncachedInput: tokens.input, cacheRead: tokens.cache.read, cacheWrite: tokens.cache.write, visibleOutput: tokens.output, reasoningOutput: tokens.reasoning })
+    expect(result.usage).toMatchObject({ kind: "known", uncachedInput: tokens.input, cacheRead: tokens.cache.read, cacheWrite: tokens.cache.write, visibleOutput: tokens.output, reasoningOutput: tokens.reasoning })
     expect(result.cleanup.hostClosed).toBe(true)
   } finally {
     if (previousKey === undefined) delete process.env.OPENAI_API_KEY

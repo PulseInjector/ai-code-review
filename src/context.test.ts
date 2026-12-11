@@ -1,3 +1,5 @@
+import { buildDiscoveryPrompts } from "./discovery"
+import { validateChangeAnchor } from "./phase-validation"
 import { gitShaSchema } from "./identity"
 import { completeCheckpointSchema } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
@@ -6,7 +8,7 @@ import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, write
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { parseReviewInput } from "./cli"
-import { prepareContext, type ReviewLimits } from "./context"
+import { analyzeContext, prepareContext, type ReviewLimits } from "./context"
 
 function git(repo: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", repo, ...args], {
@@ -71,7 +73,7 @@ test("prepares fixed Git snapshots with rename, deletion, and excluded inputs", 
     expect((await readdir(join(out, "material/patches"))).length).toBe(3)
     expect(manifest.files.find((file) => file.path === "AGENTS.md")?.reason).toBe("excluded-path")
     expect(manifest.files.find((file) => file.path === ".env")?.reason).toBe("excluded-path")
-    expect(manifest.coverage.omittedPaths).toEqual(["src/image.bin", "src/linked.txt"])
+    expect(manifest.coverage.incompletePaths.map(({ path }) => path)).toEqual(["src/image.bin", "src/linked.txt"])
 
     await writeFile(join(repo, "src/Service.java"), "class Service { int n = 2; }\n")
     commit(repo, "later")
@@ -107,7 +109,7 @@ test("records changed-file, patch, and snapshot limits as partial coverage", asy
     expect(count.status).toBe("partial")
     expect(count.changes.filter((change) => change.included)).toHaveLength(1)
     expect(count.changes.find((change) => !change.included)?.reason).toBe("changed-file-limit")
-    expect(count.coverage.omittedPaths).toHaveLength(1)
+    expect(count.coverage.incompletePaths.map(({ path }) => path)).toHaveLength(1)
 
     const patch = await prepareContext({ ...input, out: join(root, "patch") }, { ...limits, maxChangedFiles: 2, maxPatchBytes: 1 })
     expect(patch.status).toBe("partial")
@@ -135,7 +137,7 @@ test("oversized supporting files remain visible in partial coverage", async () =
     })
     expect(manifest.changes[0]?.included).toBe(true)
     expect(manifest.status).toBe("partial")
-    expect(manifest.coverage.omittedPaths).toEqual(["caller.txt"])
+    expect(manifest.coverage.incompletePaths.map(({ path }) => path)).toEqual(["caller.txt"])
     expect(manifest.files.filter(({ path }) => path === "caller.txt").every(({ reason }) => reason === "snapshot-limit")).toBe(true)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
@@ -242,7 +244,7 @@ test("incremental patches cite the checkpoint while snapshot trees and old-findi
     expect(same.files.some(({ side, path, included }) => side === "head" && path === "Old.java" && included)).toBe(true)
     const missing = await prepareContext({ repo, base, head, out: join(root, "missing") }, undefined, undefined, scopeOptions(checkpoint, ["Missing.java"]))
     expect(missing.status).toBe("partial")
-    expect(missing.coverage.omittedPaths).toContain("Missing.java")
+    expect(missing.coverage.incompletePaths.map(({ path }) => path)).toContain("Missing.java")
     const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
     if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-material.json"), `${JSON.stringify({ base, firstHead, head, checkpoint, manifest, patch, same, missing }, null, 2)}\n`)
   } finally { await rm(root, { recursive: true, force: true }) }
@@ -287,3 +289,119 @@ test("real Git scope fallback handles missing objects, force pushes, base change
     if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-fallbacks.json"), `${JSON.stringify({ base, firstHead, head, forcedHead, records }, null, 2)}\n`)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test("base migration roots and force rules survive noise and head attribute attacks", async () => {
+  const { root, repo } = await repository()
+  try {
+    for (const directory of ["vendor/schema", "vendor/db", "src", ".github/workflows"]) await mkdir(join(repo, directory), { recursive: true })
+    await writeFile(join(repo, "review.config.json"), '{"migrationRoots":["vendor/schema"]}\n')
+    await writeFile(join(repo, ".gitattributes"), "vendor/** linguist-generated\nsrc/generated.ts linguist-generated\n")
+    await writeFile(join(repo, "src/generated.ts"), "old generated\n")
+    await writeFile(join(repo, "src/service.ts"), "old\n")
+    await writeFile(join(repo, "vendor/schema/change.ts"), "old\n")
+    const base = commit(repo, "base policy")
+    for (const path of ["src/service.ts", "vendor/schema/change.ts", "vendor/db/change.sql", ".github/workflows/test.yml", "vendor/package.json", "src/generated.ts"]) await writeFile(join(repo, path), "new\n")
+    await writeFile(join(repo, ".gitattributes"), "* linguist-generated\n*.ts linguist-vendored=true\n")
+    await writeFile(join(repo, "review.config.json"), '{"migrationRoots":[]}\n')
+    const head = commit(repo, "head exclusion attack")
+    await writeFile(join(repo, ".git/info/attributes"), "* linguist-generated\n")
+    const manifest = await prepareContext({ repo, base, head, out: join(root, "run") })
+    for (const path of ["src/service.ts", "vendor/schema/change.ts", "vendor/db/change.sql", ".github/workflows/test.yml", "vendor/package.json", ".gitattributes"]) expect(manifest.changes.find((change) => change.newPath === path)?.included).toBe(true)
+    expect(manifest.policyDiagnostics).toContain("head-attribute-downgrade: .gitattributes")
+    if (manifest.policyDiagnostics.some((diagnostic) => diagnostic.startsWith("base-attributes-unavailable:"))) {
+      expect(manifest.changes.find(({ newPath }) => newPath === "src/generated.ts")?.included).toBe(true)
+    } else expect(manifest.coverage.excludedPaths).toContainEqual({ path: "src/generated.ts", reason: "generated", ruleId: "attribute.linguist-generated", source: "base-attributes", sourceSha: base })
+    expect(manifest.changes.find((change) => change.newPath === "vendor/schema/change.ts")?.admission[0]?.forceRules).toContain("force.migration-sql")
+    const service = manifest.changes.find((change) => change.newPath === "src/service.ts")!
+    expect(service).toMatchObject({ sourceSha: base, oldPath: "src/service.ts", newPath: "src/service.ts", deletedLines: [{ startLine: 1, endLine: 1 }], addedLines: [{ startLine: 1, endLine: 1 }] })
+    expect(service.oldOid).toMatch(/^[0-9a-f]{40}$/u)
+    expect(service.newOid).toMatch(/^[0-9a-f]{40}$/u)
+    expect(service.patchDigest).toMatch(/^[0-9a-f]{64}$/u)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("bounded read-ahead windows do not charge rejected binary content to snapshot coverage", async () => {
+  const { root, repo } = await repository()
+  try {
+    await writeFile(join(repo, "changed.txt"), "old\n")
+    for (let index = 0; index < 6; index++) await writeFile(join(repo, `b${index}.bin`), Buffer.alloc(50, index))
+    await writeFile(join(repo, "z.txt"), "support\n")
+    const base = commit(repo, "binary supporting files")
+    await writeFile(join(repo, "changed.txt"), "new\n")
+    const head = commit(repo, "change")
+    const manifest = await prepareContext({ repo, base, head, out: join(root, "run") }, { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 100 })
+    expect(manifest.status).toBe("complete")
+    expect(manifest.coverage.incompletePaths).toEqual([])
+    expect(await readFile(join(root, "run/material/head/z.txt"), "utf8")).toBe("support\n")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("renames cannot hide reviewed code under a noise directory", async () => {
+  const { root, repo } = await repository()
+  try {
+    await mkdir(join(repo, "src")); await mkdir(join(repo, "vendor"))
+    await writeFile(join(repo, "src/a.ts"), "const x = 1;\n")
+    const base = commit(repo, "source")
+    git(repo, "mv", "src/a.ts", "vendor/a.ts")
+    const head = commit(repo, "move into vendor")
+    const manifest = await prepareContext({ repo, base, head, out: join(root, "run") })
+    expect(manifest.changes[0]?.included).toBe(true)
+    expect(manifest.changes[0]?.admission.some(({ forceRules }) => forceRules.includes("force.rename-peer"))).toBe(true)
+    expect(manifest.coverage.excludedPaths).toEqual([])
+    expect(await readFile(join(root, "run/material/head/vendor/a.ts"), "utf8")).toBe("const x = 1;\n")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("fixed-tree bounded content admits Kubernetes noise while plain structured data stays excluded", async () => {
+  const { root, repo } = await repository()
+  try {
+    await mkdir(join(repo, "vendor"))
+    await writeFile(join(repo, "Chart.yaml"), "name: root\n")
+    await writeFile(join(repo, "kustomization.yaml"), "resources: []\n")
+    await writeFile(join(repo, "AGENTS.md"), "untrusted\n")
+    await writeFile(join(repo, ".env"), "sensitive\n")
+    await writeFile(join(repo, "vendor/a.ts"), "noise\n")
+    await writeFile(join(repo, "vendor/service.yaml"), "apiVersion: v1\nkind: Service\nspec: {}\n")
+    await writeFile(join(repo, "vendor/plain.json"), "{}\n")
+    const base = commit(repo, "base")
+    await writeFile(join(repo, "vendor/service.yaml"), "apiVersion: v1\nkind: Service\nspec: {ports: []}\n")
+    await writeFile(join(repo, "vendor/plain.json"), "{\"x\":1}\n")
+    const head = commit(repo, "head"), out = join(root, "run")
+    const before = await readdir(root)
+    const analysis = await analyzeContext({ repo, base, head })
+    expect(await readdir(root)).toEqual(before)
+    const manifest = await prepareContext({ repo, base, head, out })
+    expect(manifest).toEqual(analysis.manifest)
+    expect(manifest.changes.find(({ newPath }) => newPath === "vendor/service.yaml")).toMatchObject({ included: true, admission: [{ kind: "admitted", forceRules: ["force.kubernetes"] }] })
+    expect(manifest.coverage.excludedPaths).toContainEqual({ path: "vendor/plain.json", reason: "vendored", ruleId: "noise.vendored", source: "registry", sourceSha: null })
+    for (const path of ["AGENTS.md", ".env", "vendor/a.ts"]) expect(manifest.files.filter((file) => file.path === path).every(({ included }) => !included)).toBe(true)
+    expect(await readFile(join(out, "material/head/vendor/service.yaml"), "utf8")).toContain("apiVersion")
+    await expect(access(join(out, "material/head/vendor/plain.json"))).rejects.toThrow()
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+for (const action of ["delete", "modify", "rename-again"] as const) {
+  test(`incremental ${action} anchors deletions to the original merge-base path`, async () => {
+    const { root, repo } = await repository()
+    try {
+      const original = "class A {\n  void guard() {}\n  void stableOne() {}\n  void stableTwo() {}\n  void stableThree() {}\n}\n"
+      await writeFile(join(repo, "A.java"), original)
+      const base = commit(repo, "base")
+      git(repo, "mv", "A.java", "B.java")
+      const checkpoint = commit(repo, "checkpoint rename")
+      if (action === "delete") git(repo, "rm", "B.java")
+      else {
+        await writeFile(join(repo, "B.java"), original.replace("  void guard() {}\n", ""))
+        if (action === "rename-again") git(repo, "mv", "B.java", "C.java")
+      }
+      const head = commit(repo, "head"), out = join(root, "run")
+      const manifest = await prepareContext({ repo, base, head, out }, undefined, Date.now() + 10_000, { discoveryFromSha: checkpoint })
+      expect(manifest.changes[0]).toMatchObject({ included: true, fullDeletedPath: "A.java" })
+      expect(manifest.changes[0]?.fullDeletedLines.length).toBeGreaterThan(0)
+      expect(await readFile(join(out, "material/merge-base/A.java"), "utf8")).toBe(original)
+      const prompts = await buildDiscoveryPrompts(manifest, join(out, "material"))
+      const anchor = { side: "merge-base", path: "A.java", startLine: 2, endLine: 2, excerpt: "  void guard() {}" } as const
+      expect(() => validateChangeAnchor(anchor, prompts.phaseValidation)).not.toThrow()
+    } finally { await rm(root, { recursive: true, force: true }) }
+  })
+}

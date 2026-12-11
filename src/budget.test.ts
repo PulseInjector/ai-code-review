@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -107,7 +108,7 @@ describe("the boundary matrix drives orchestration", () => {
 
   const discoveryText = JSON.stringify({ candidates: [candidate] })
   const emptyDiscoveryText = JSON.stringify({ candidates: [] })
-  const phase = (name: string, status: "complete", text: string) => ({ name, status, text, usage: { kind: "known" as const, inputTokens: 5, outputTokens: 2 }, durationMs: 10 })
+  const phase = (name: string, status: "complete", text: string) => ({ name, status, text, usage: knownUsage(5, 2), durationMs: 10 })
 
   const runtimeWith = (sessions: RuntimeResult["sessions"], failure: { status: "timeout" | "interrupted" | "failed"; code: Failure["code"] } | { status: "complete" }): RuntimeResult => {
     if (failure.status !== "complete") {
@@ -213,7 +214,7 @@ describe("the boundary matrix drives orchestration", () => {
     )
     expect(run.artifacts.result.status).toBe("complete")
     expect(run.artifacts.result.issues).toEqual([])
-    expect(run.artifacts.result.usage).toEqual({ kind: "known", inputTokens: 5, outputTokens: 2 })
+    expect(run.artifacts.result.usage).toEqual(knownUsage(5, 2))
     expect(run.discovery?.runtime.sessions.map(({ name }) => name)).toEqual(["discover"])
     expect(events.at(-1)?.event).toBe("end")
     expect(events.at(-1)?.remainingMs).toBe(560_000)

@@ -1,3 +1,4 @@
+import { emptyUsage } from "./usage"
 import type { DiscoveryPolicy, PlannedDiscovery, DiscoveryMerge } from "./orchestration"
 import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -159,7 +160,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
             else if (runtime.readBudget.exhausted || runtime.readBudget.records.some(({ pending }) => pending)) terminal = "partial"
           }
         }
-        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? { kind: "known", inputTokens: 0, outputTokens: 0 }, runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory }
+        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? emptyUsage(), runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory }
         const outcome: CandidateObservation = { kind: "candidate-observation", evidence, terminal, failureCode }
         if (!await writeFilesBefore([[join(runDirectory, "observation.json"), `${JSON.stringify(outcome, null, 2)}\n`], [join(runDirectory, "candidates.json"), `${JSON.stringify(candidates, null, 2)}\n`]], phaseDeadlines.finalEpochMs)) throw new BudgetExhaustedError("observation evidence exceeded the final deadline", "cleanup")
         return outcome

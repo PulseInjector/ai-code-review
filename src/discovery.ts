@@ -79,6 +79,8 @@ export async function buildDiscoveryPrompts(context: ContextManifest, materialDi
     files: context.files.filter(({ included }) => included).map(({ side, path }) => ({ side, path })),
   }, null, 2)}`
   const phaseValidation: PhaseValidation = {
+    snapshot: context.snapshot,
+    deletedAnchors: context.changes.filter(({ included }) => included).map((change) => ({ path: change.fullDeletedPath ?? change.oldPath ?? change.newPath ?? "", sourceSha: context.snapshot.mergeBaseSha, intervals: change.fullDeletedLines })).filter(({ path }) => path !== ""),
     changedHeadPaths: context.changes.flatMap((change) => change.included && change.newPath ? [change.newPath] : []),
     includedFiles: context.files.filter(({ included }) => included).map(({ side, path }) => ({ side, path })),
     retainedFindingIds: findings.map(({ id }) => id),

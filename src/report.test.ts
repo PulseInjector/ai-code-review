@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { expect, test } from "bun:test"
 import { createRunArtifacts, renderMarkdown } from "./report"
@@ -13,8 +14,8 @@ const context: ContextManifest = {
   status: "complete",
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 },
   files: [],
-  changes: [{ sourceSha: sha, status: "M", newPath: "src/A.java", included: true }],
-  coverage: { includedPaths: ["src/A.java"], omittedPaths: [] },
+  changes: [{ oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: sha, status: "M", newPath: "src/A.java", included: true }],
+  policyDiagnostics: [], coverage: { includedPaths: ["src/A.java"], excludedPaths: [], incompletePaths: [] },
 }
 
 const common = {
@@ -35,7 +36,7 @@ test("renders a complete zero-finding review with explicit snapshot and coverage
 })
 
 test("marks omitted material partial and model errors failed without publishing issues", () => {
-  const partial = createRunArtifacts({ ...common, context: { ...context, status: "partial", coverage: { includedPaths: [], omittedPaths: ["src/A.java"] } } })
+  const partial = createRunArtifacts({ ...common, context: { ...context, status: "partial", policyDiagnostics: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: ["src/A.java"].map((path) => ({ path, reason: "snapshot-limit" as const })) } } })
   expect(partial.result.status).toBe("partial")
   expect(partial.markdown).toContain("src/A.java")
 
@@ -68,7 +69,7 @@ test("local assembly treats rejected candidates as conclusive verification", () 
       rechecks: [], candidates: [candidate], verifications: [verification], issues: [], unknownCandidateIds: [], unreportedCandidateIds: [], duplicateCandidateIds: [],
       versions: { discoverPrompt: "b".repeat(64), verifyPrompt: "c".repeat(64) },
       runtime: runtimeResultSchema.parse({
-        status: "complete", sessions: [], usage: { kind: "known", inputTokens: 0, outputTokens: 0 },
+        status: "complete", sessions: [], usage: knownUsage(0, 0),
         readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] },
         cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [],
         requests: emptyRequestLedger(), phaseDeadlines: null,
