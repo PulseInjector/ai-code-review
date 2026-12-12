@@ -40,12 +40,15 @@ acceptance passed, including deterministic checks, local live checks, and the
 SHA-pinned hosted lifecycle. See the [Segment 6 acceptance
 record](docs/segment-6-acceptance-results.md).
 
-Segment 7 C1 is implemented on `feat/segment-7`. C2 is the final implementation
-checkpoint and is undergoing corrective acceptance. External schema v2,
-authenticated upstream material, displayed-first locator matching, and bounded
-journal replay are implemented. Clean-HEAD C2-R6 live acceptance remains open;
-retained dirty-worktree pilots are historical diagnostics. See the
-[Segment 7 design](docs/segment-7-design.md).
+Segment 7 C1 and corrective C2 (`f224ad6` plus this documentation record) are
+complete on `feat/segment-7`. Deterministic checks, authenticated imports,
+live smoke, clean-HEAD preregistered dev baseline vs tiered-specialists
+comparison with independent adjudication (`keep-baseline`, fixed-corpus
+provisional scope), authenticated external pilots with retained failed
+denominators, and 4/4 journal-only byte-for-byte replays passed on
+2026-12-13. No new 20-family blind suite was created, and live external
+slots hit the untouched 12-step worker cap with failed denominators
+preserved; see the [Segment 7 design](docs/segment-7-design.md).
 
 ## Goal and scope
 
@@ -278,14 +281,18 @@ and read-only telemetry over current history.
   ownership, dependency manifests, and `.gitattributes`. Attribute authority
   comes only from the base commit.
 
-## Segment 7: evaluation core, follow-up experiments, and external benchmarks
+## Segment 7: evaluation core, follow-up experiments, and external benchmarks (completed on branch)
 
 [The Segment 7 design](docs/segment-7-design.md) owns metric definitions,
-comparison stages, current schemas, adapters, and all 34 red-team rows. C1 is
-implemented. C2 includes the corrective C2-R1 through C2-R5 implementation and
-deterministic evidence. C2-R6 will collect clean-HEAD live acceptance for
-S7-A1 through S7-A6 after independent review and the implementation commit.
-Segment 7 has only C1 and C2 implementation checkpoints.
+comparison stages, current schemas, adapters, and all 34 red-team rows.
+Segment 7 has only C1 and C2 implementation checkpoints. C1 is implemented, and
+corrective C2 (`C2-R1` through `C2-R6`) passed deterministic verification,
+authenticated SWR/AACR imports, clean-HEAD dev baseline vs tiered-specialists
+comparison with independent adjudication, clean-HEAD external pilots (retaining
+12-step failures in denominators), and 4/4 journal-only canonical replays on
+2026-12-13 against `f224ad6`. Live conclusions remain fixed-corpus provisional
+without a qualifying new 20-family blind suite, and live positive locator
+matching remains unobserved under the untouched 12-step cap.
 
 ### Goal
 

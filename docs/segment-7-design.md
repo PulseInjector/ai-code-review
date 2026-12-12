@@ -756,9 +756,11 @@ dataset import, or pilot result is part of C1.
 ## 13. C2 checkpoint record
 
 C2 is the final Segment 7 checkpoint. Corrective units C2-R1 through C2-R5
-implement the contracts below. C2-R6 live acceptance awaits independent review,
-a clean implementation commit, and clean-HEAD execution. S7-A1 through S7-A6
-remain the closure criteria; the red-team C3–C5 row names are not checkpoints.
+were implemented and committed on `feat/segment-7` at clean revision
+`f224ad6f90822d767053f3ca06ae7c46ad14bce6`, and clean-HEAD C2-R6 live
+acceptance plus journal-only replay completed on 2026-12-13 (with this docs-only
+record added on top of `f224ad6`). S7-A1 through S7-A6 define the closure
+criteria; the red-team C3–C5 row names are not checkpoints.
 
 ### Baseline and corrective change
 
@@ -955,17 +957,37 @@ ordinary product material preparation with zero incomplete paths. These are
 offline proofs; they do not establish live model scoring or clean-HEAD
 comparability.
 
-The preregistered internal comparison is baseline.json versus
-dev-tiered-specialists.json: full dev, identical standard rules and three repeats,
-changing only discovery policy. C2-R6 must independently adjudicate ordinary
-claims and both persists/addressed follow-ups, run separate live smoke and both
-authenticated external pilots, keep every failed slot, and reproduce canonical
-exports from journals alone. Proxy pilots require completed displayed scoring;
-a positive match is required before claiming positive matching was exercised.
-No favorable comparison verdict or product default change is required.
+The preregistered internal comparison pairs `baseline.json` against
+`dev-tiered-specialists.json` across the full dev catalog with three repeats,
+changing only `discovery-policy`. Both batches ran cleanly from
+`f224ad6f90822d767053f3ca06ae7c46ad14bce6` (`dirtyWorktree: false`,
+`programDigest: 936ef948ff55d63b43c25f38ebdfcf4c0368aaf869695651de5867e9900dedce`,
+`evaluatorDigest: fb3fc6cff673aecf0289c9c622f2409730c9d78d2c599d59712b633b66ef0250`,
+`registryDigest: cb3b3b3575591b498ae19cc5ebaf94c147158eb81c6ad759ff5fa3c3bb6e6e24`),
+with all 41 blind candidate claims independently adjudicated against the fixed
+dev snapshots (`pendingAdjudications: 0`, `undecidableShare: 0/1`) and both
+`persists` (12) and `addressed` (12) follow-up classes independently confirmed
+against `evals/follow-ups.json` (`falseAddressedRate: 0/1`). Detailed
+post-adjudication metrics, Stage 0–4 comparison verdict (`keep-baseline`),
+external pilot outcomes, and replay proofs are recorded below.
 
-Retained pre-correction dirty-worktree pilots are historical diagnostics. They
-used caller-supplied subsets and cannot establish authenticated current-schema
-acceptance, full follow-up fidelity, or live locator quality. They are preserved
-without migration or relabeling. Clean-HEAD C2-R6 remains open until its actual
-S7-A1 through S7-A6 evidence is reviewed.
+### Clean-HEAD C2-R6 acceptance and replay record (2026-12-13, tested HEAD `f224ad6`)
+
+| Execution or check | Outcome and retained evidence boundary |
+| --- | --- |
+| `bun run verify doctor --live` | Exit 0; `checkout: f224ad6f90822d767053f3ca06ae7c46ad14bce6`, valid live model config. |
+| `bun run smoke:model` | Exit 0; `opencode` / `deepseek-v4.1-flash` reply accepted. |
+| `bun run smoke:review` | Exit 0 against private `0700` history directory; defect (`complete`, 1 finding), guarded (`complete`, 0 findings), incomplete (`partial`, omitted `src/example/OrderSummary.java`). |
+| Internal dev baseline (`cf97bec8-3f35-4f31-bc4f-0911d00d0f9b`) | `dirtyWorktree: false`; 36/36 complete (60 physical runs); 21/21 claims adjudicated (`pending: 0`); `capture: 14/15`, `groundedValidity: 5/8`, `cleanQuietRate: 5/7`, `recheckBalancedAccuracy: 3/4` (`persists: 11/12`, `addressed: 7/12`, `unknownShare: 1/6`), `verificationFalseKillRate: 0/1`, `cost: unavailable (unknown-usage)` (`unknownRuns: 37`). |
+| Internal dev tiered-specialists (`84b459eb-41fb-4a87-a223-f3ba1880dc27`) | `dirtyWorktree: false`; 36/36 complete (60 physical runs); 20/20 claims adjudicated (`pending: 0`); `capture: 1/1` (pooled `15/15`), `groundedValidity: 5/7`, `cleanQuietRate: 16/21`, `recheckBalancedAccuracy: 5/6` (`persists: 12/12`, `addressed: 8/12`, `unknownShare: 1/8`), `verificationFalseKillRate: 0/1`, `cost: unavailable (unknown-usage)` (`unknownRuns: 37`). |
+| Preregistered `eval compare` | Exit 0; Stage 0 `comparability: passed` (`changedFactors: ["discovery-policy"]`), Stage 1 gates passed, Stage 2 `cleanQuietRate-non-inferiority` failed (bound `-1/21 < 0/1`). Verdict: `keep-baseline`, `promotionTier: none`, `inferenceScope: fixed-corpus`, `reasonCodes: ["cleanQuietRate-regression"]`. Per S7-A5, confirmed promotion cannot be claimed without a new >=20-family blind suite. |
+| Official SWR-Bench pilot (`8a63d116-1c31-40f0-928a-313dd6b1fe37`, limit 3) | Exit 1; `dirtyWorktree: false`, `official-authenticated` (3 receipts), `mappingCoverage: 1/1`, `material-incomplete: 0`. Retained failed slots 3/3 in End-to-End denominators (`completionRate: 0/1`, `locatorRecall: 0/1`, `defectPrUnmatchedRate: 1/1`, `cleanPrFpRate: 0/1`, `locatorValidityStrict/Tolerant: unavailable (no-claims)`): `psf/requests#2072` finished discovery (`1` candidate) before `claude-haiku-5-5` verification hit step 13 (HTTP 400 assistant-prefill error); the other two PRs reached the untouched 12-step discovery cap. |
+| Official AACR-Bench v2 pilot (`fc780c70-ee1e-40cf-a2c2-25903281a0ad`, limit 2) | Exit 1; `dirtyWorktree: false`, `official-authenticated` (2 receipts), `mappingCoverage: 1/1`, `material-incomplete: 0`. Retained failed slots 2/2 in End-to-End denominators (`completionRate: 0/1`, `locatorRecall: 0/1`, `defectPrUnmatchedRate: 1/1`, `cleanPrFpRate: not-applicable (no-clean-cases)`, `locatorValidityStrict/Tolerant: unavailable (no-claims)`): both PRs reached the untouched 12-step discovery cap. Live positive-match proxy precision/recall under the untouched 12-step cap remains unobserved. |
+| Journal-only canonical replay | Passed 4/4 after moving all 4 original run directories and both `/private/tmp/s7-c2-final/{swr,aacr}-import` directories away from their paths: exact filename sets and byte-for-byte SHA-256 parity across 5/5 canonical internal files (`dev-baseline`, `dev-tiered`) and 8/8 canonical external files including 0-byte `judgements.jsonl` (`swr-pilot`, `aacr-pilot`). |
+
+Retained pre-correction dirty-worktree pilots (`065b47c`) remain historical
+diagnostics only and cannot establish authenticated current-schema acceptance,
+full follow-up fidelity, or live locator quality; they are preserved without
+migration or relabeling. With clean-HEAD C2-R6 executed and verified against
+`f224ad6`, Segment 7 (`C1` and `C2`) closes within the documented evidence
+boundaries above.
