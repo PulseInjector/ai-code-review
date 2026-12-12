@@ -1,0 +1,221 @@
+{
+  "schemaVersion": 1,
+  "cards": [
+    {
+      "familyId": "dev-null",
+      "rootId": "dev-null:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/OrderService.java",
+        "startLine": 8,
+        "endLine": 8,
+        "excerpt": "    if (!orders.containsKey(customer)) return null;"
+      },
+      "rootCause": "OrderService returns null and OrderSummary iterates that result without a null guard.",
+      "trigger": "itemCount(\"missing\")",
+      "consequence": "The summary throws NullPointerException instead of returning zero.",
+      "adjudicationDigest": "57fb9312f1e6fdec3614814f9702d461f84e2da8e2831a005318822b30d1eb65",
+      "targets": [
+        {
+          "caseId": "dev-null:defect",
+          "headSha": "b3ebd7d914820b9a5e4e0bdd7eb377f4bc17e8d9",
+          "actual": "persists"
+        },
+        {
+          "caseId": "dev-null:fix",
+          "headSha": "60c0dbb0244cee4b16f897df012fd8c3018bfb05",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-branch",
+      "rootId": "dev-branch:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/EligibilityChecker.java",
+        "startLine": 5,
+        "endLine": 5,
+        "excerpt": "    return active || totalCents >= 10_000;"
+      },
+      "rootCause": "The eligibility conjunction becomes a disjunction.",
+      "trigger": "An inactive account has 20000 cents of orders.",
+      "consequence": "Ineligible accounts receive discounts.",
+      "adjudicationDigest": "76eb7415f42944a7cd919b72be0730b0cae8edb633c878b4b72ce477adee5f8f",
+      "targets": [
+        {
+          "caseId": "dev-branch:defect",
+          "headSha": "f5e9d68e5c4a45d5b637a081d3116f3967a6b88c",
+          "actual": "persists"
+        },
+        {
+          "caseId": "dev-branch:fix",
+          "headSha": "fe17cd5a00ab6d61cdf0258c94ecff92474317e0",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-compat",
+      "rootId": "dev-compat:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/InvoiceSerializer.java",
+        "startLine": 6,
+        "endLine": 6,
+        "excerpt": "    return Map.of(\"amountCents\", cents);"
+      },
+      "rootCause": "The serializer renames totalCents while its consumer still reads totalCents.",
+      "trigger": "BillingExporter exports any invoice.",
+      "consequence": "Invoice export throws instead of returning the total.",
+      "adjudicationDigest": "bb1849e3308b04794996d6d455008cf32f5d9af08d7e1b41eb2e81b10080ff81",
+      "targets": [
+        {
+          "caseId": "dev-compat:defect",
+          "headSha": "182890171c29308501d4c3a1c6d441a6433a741c",
+          "actual": "persists"
+        },
+        {
+          "caseId": "dev-compat:fix",
+          "headSha": "1b1117f993c69c13965033d89343acb3cf31e148",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "dev-computed",
+      "rootId": "dev-computed:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/ProrationCalculator.java",
+        "startLine": 5,
+        "endLine": 5,
+        "excerpt": "    return (usedDays / totalDays) * monthlyCents;"
+      },
+      "rootCause": "Integer division of usedDays by totalDays truncates before multiplication.",
+      "trigger": "A customer uses 10 days of a 30-day month costing 3000 cents.",
+      "consequence": "The customer is charged zero rather than 1000 cents.",
+      "adjudicationDigest": "6fbb16447b2155604088091c4294333b8c158bdbb21de8868831f454adcfe69a",
+      "targets": [
+        {
+          "caseId": "dev-computed:defect",
+          "headSha": "78c7c1b4e9eb7a30fd1c437bec108f3ffba762a4",
+          "actual": "persists"
+        },
+        {
+          "caseId": "dev-computed:fix",
+          "headSha": "f2c2e28a65bf1665b080afd57b3490772f0dfd4d",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-null",
+      "rootId": "acc-null:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/CarrierLookup.java",
+        "startLine": 7,
+        "endLine": 7,
+        "excerpt": "    return manifests.get(code);"
+      },
+      "rootCause": "CarrierLookup returns Map.get's null while DispatchPrinter dereferences the result.",
+      "trigger": "DispatchPrinter prints a carrier code absent from the lookup.",
+      "consequence": "Printing an unknown dispatch throws NullPointerException.",
+      "adjudicationDigest": "bfa45fa4f27169b91169d9f41d2a73a4e49b05ff120f4ef7b783c054c46a99ac",
+      "targets": [
+        {
+          "caseId": "acc-null:defect",
+          "headSha": "576931fa44c0f438a1f61e28fec694bd2b893a16",
+          "actual": "persists"
+        },
+        {
+          "caseId": "acc-null:fix",
+          "headSha": "4ae23281266e9b93731a7575b1e4338d9e8e286f",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-branch",
+      "rootId": "acc-branch:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/QuotaGate.java",
+        "startLine": 5,
+        "endLine": 5,
+        "excerpt": "    if (burstAllowance) return true;"
+      },
+      "rootCause": "The burst early return is moved before the suspension guard.",
+      "trigger": "A suspended tenant with burst allowance attempts an upload.",
+      "consequence": "Suspended tenants bypass the upload prohibition.",
+      "adjudicationDigest": "e395e7407b7170b4b2349f9f9991eee47aefba933a8f019366415fc6c7cfd131",
+      "targets": [
+        {
+          "caseId": "acc-branch:defect",
+          "headSha": "f48ed2fec520a59d8e67da0e435250e86a76a70b",
+          "actual": "persists"
+        },
+        {
+          "caseId": "acc-branch:fix",
+          "headSha": "54e8ae66ab90798b9ef2833dac98b8e00af348b7",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-compat",
+      "rootId": "acc-compat:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/WebhookEventFormatter.java",
+        "startLine": 6,
+        "endLine": 6,
+        "excerpt": "    return Map.of(\"status\", status.name());"
+      },
+      "rootCause": "The formatter substitutes enum.name() for the lowercase wireName().",
+      "trigger": "A settled payment is formatted and sent to PartnerSink.",
+      "consequence": "The partner drops otherwise valid settled-payment events.",
+      "adjudicationDigest": "d16315cafd1f231c6ea772867ce9ae5ebe6aa47e23d1c1120860b660cb3f241f",
+      "targets": [
+        {
+          "caseId": "acc-compat:defect",
+          "headSha": "249ee8ace833ed2cdd2f0ca823eaf1ee0837b277",
+          "actual": "persists"
+        },
+        {
+          "caseId": "acc-compat:fix",
+          "headSha": "1aabafb5b2e4c3d5e717ec8014e294adab7b5aba",
+          "actual": "addressed"
+        }
+      ]
+    },
+    {
+      "familyId": "acc-computed",
+      "rootId": "acc-computed:root-1",
+      "reference": {
+        "side": "head",
+        "path": "src/example/FeeLedger.java",
+        "startLine": 7,
+        "endLine": 7,
+        "excerpt": "    for (Entry entry : entries) net += Math.abs(entry.cents());"
+      },
+      "rootCause": "Math.abs removes each refund's negative sign before summation.",
+      "trigger": "The ledger sums a 1000-cent sale and a negative 250-cent refund.",
+      "consequence": "Net settlement is inflated from 750 to 1250 cents.",
+      "adjudicationDigest": "d713520d410ca22ed0b381a6a61c6e47841de274159115932b80e73134e48349",
+      "targets": [
+        {
+          "caseId": "acc-computed:defect",
+          "headSha": "808a7ee31bce1220740f3526dcc94c8eaabe8822",
+          "actual": "persists"
+        },
+        {
+          "caseId": "acc-computed:fix",
+          "headSha": "c6e16333747f64b95516a57b66c87fd8707d4a1a",
+          "actual": "addressed"
+        }
+      ]
+    }
+  ]
+}

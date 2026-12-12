@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { hashJson } from "../canonical-json"
 import { prepareContext } from "../context"
 import { buildDiscoveryPrompts } from "../discovery"
-import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, parseFamilyTruth, runJavaEvalOracle } from "./java-eval"
+import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, parseFamilyTruth, runJavaEvalOracle, truthSchema } from "./java-eval"
 
 const catalog = await readCaseCatalog()
 let scratch: string
@@ -96,4 +96,12 @@ test("truth roots are independent of snapshot kind and existing development trut
   expect(parseFamilyTruth(family, truth).cases.every(({ roots }) => roots.length === 2)).toBe(true)
   defect.roots = []
   expect(() => parseFamilyTruth(family, truth)).toThrow("truth does not match the fixed family")
+})
+
+
+test("catalog and truth reject earlier schemas and preserve observed acceptance exposure",async()=>{
+ expect(caseCatalogSchema.safeParse({...catalog,schemaVersion:1}).success).toBe(false)
+ expect(truthSchema.safeParse({...await readFamilyTruth(catalog.families[0]!),schemaVersion:1}).success).toBe(false)
+ expect(catalog.observedTruthDigests).toContain(catalog.truthDigests.acceptance)
+ expect(catalog.observedTruthDigests.length).toBeGreaterThanOrEqual(2)
 })

@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "dev-null",
   "suite": "dev",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_dev-null",
@@ -17,7 +17,6 @@
       "roots": [
         {
           "rootId": "dev-null:root-1",
-          "impact": "high-functional",
           "businessRule": "Customers without orders have an item count of zero.",
           "trigger": "itemCount(\"missing\")",
           "rootCause": "OrderService returns null and OrderSummary iterates that result without a null guard.",
@@ -25,21 +24,25 @@
           "paths": [
             "src/example/OrderService.java",
             "src/example/OrderSummary.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "dev-null:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "dev-null:fix",
       "expected": "fixed",
       "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     }
   ]
 }

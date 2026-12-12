@@ -1,8 +1,12 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "observedTruthDigests": [
+    "09c83378b55a2c3bfb11f4196f81375eec3582f80266111598fb7bb4fb338a61",
+    "6915bd6956e4460d21a93f082cf393ff202637ae7fe8f559ac825f26cfeb6ff2"
+  ],
   "truthDigests": {
-    "dev": "b01bfdbf98c5f7b890e55024cd7c1aa21ec900b840d09274412ae7445df49612",
-    "acceptance": "09c83378b55a2c3bfb11f4196f81375eec3582f80266111598fb7bb4fb338a61"
+    "dev": "6f4be3152951d8a4ea849bb3f07a02ddab34f54721b98db67cc80b7ed4819293",
+    "acceptance": "6915bd6956e4460d21a93f082cf393ff202637ae7fe8f559ac825f26cfeb6ff2"
   },
   "families": [
     {

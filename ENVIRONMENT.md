@@ -253,11 +253,39 @@ digests and current judgement tip IDs for manual adjudication. Explicit
 undecidable judgements are listed separately in metrics, not as pending claims.
 
 Control B freezes monolithic, forced-specialists, and tiered-specialists arms
-under identical model routes and budgets. Its preregistered rules require a
-precision gain of at least 0.01, no new high-impact miss, and no latency or token
-increase. Monolithic remains the product default until the evidence passes.
-Metrics v3 includes per-arm comparisons. The current config schema is version 2
-and the frozen-batch schema is version 3; older versions fail closed.
+under identical model routes and budgets. Configurations preregister the primary
+quality endpoint, exact margins, material savings, latency tails, resampling
+seed, and statistical scope. Monolithic remains the product default until the
+evidence passes. Metrics v4 reports the four quality axes, the Claim Ledger,
+and End-to-End and Per-Protocol results. Config version 3, batch version 4,
+observation version 2, price version 2, catalog version 2, and truth version 2
+reject earlier formats. Comparison reports use `comparisonSchemaVersion: 1`.
+
+`evals/registry.json` freezes evaluation sources and allowed treatment variants.
+Before an experiment, run `bun run scripts/freeze-eval-registry.ts`, review its
+variant list, and commit the registry. The script includes the current
+secret-free environment route when model settings are present. Register other
+planned prompt, product, or route variants before running either treatment.
+Preflight reports unregistered variants. Those observations remain diagnostic;
+comparison rejects their promotion attribution. Refreshing a registry after
+observing results does not establish preregistration.
+
+Comparison accepts sealed journal inputs and recomputes metrics. A multi-arm
+batch requires both `--baseline-arm <arm>` and `--candidate-arm <arm>` as
+applicable. It never pools arms for promotion. Its verdict is `promote`,
+`keep-baseline`, `inconclusive`, `not-comparable`, or `reproducibility-check`.
+Zero changed treatment factors produce a reproducibility check. A promotion is
+at most provisional for a small development suite or previously observed truth.
+Confirmed promotion requires at least 20 new blind families, registered clustered
+inference, exact sign-flip counting within its computation bound, and a passing
+pre-run MDE check. Preflight computes MDE from registered pilot effects before
+model output exists.
+
+Price version 2 binds provider, model, endpoint, effective date, and billing
+basis. Five integer micro-USD rates per million tokens price the five token
+categories separately. Money totals retain exact rational micro-USD values.
+Missing counts or prices disable cost claims while quality-only comparison
+remains possible. Physical runs shared by paired arms are charged once.
 
 Batch directories must be new and outside Git checkouts. Configurations freeze
 the experiment, at least three repeats per case, and promotion rules. Before
@@ -270,7 +298,7 @@ Decisions are an array of immutable judgements. Each includes `judgementId`,
 `batchId`, `observationId`, `observationDigest`, `candidateId`, `predecessors`,
 `decision` (`tp`, `fp`, or `undecidable`), `rootId`, `knownInFrozenTruth`,
 `actor`, `reason`, and `at`. Only `tp` binds a root. Concurrent unmerged tips
-produce `N/A` until a merge judgement names all tips. Reports and comparisons
+produce explicit pending evidence until a merge judgement names all tips. Reports and comparisons
 recompute from pinned journals after batch output deletion. Missing sourced
 prices produce unavailable cost.
 
@@ -283,6 +311,14 @@ executes both arms independently, alternating their order on successive
 repeats. Arm A stops after discovery under the unchanged
 `segment-3-budget-v1` discovery deadline. It creates an observation, never a
 production review result or handoff. `arm-a-unsplit` is unsupported.
+
+Fixed prior findings and later-snapshot judgments live in
+`evals/follow-ups.json`, outside model material. Standard reviews and full review
+arms execute blind follow-ups through production recheck validation. The
+controller supplies only the prior finding and current snapshot. It joins the
+fixed actual class with the validated model result afterward. Unknown model
+results and unrun tasks remain denominator misses. Discovery-only Control A
+arms declare no recheck task and report `NotApplicable(task-absent)`.
 
 ## Pull request review
 

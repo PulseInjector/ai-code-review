@@ -1,289 +1,671 @@
-import { knownUsage } from "./fixtures/usage"
-import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
-import { randomUUID } from "node:crypto"
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { vector } from "./fixtures/eval"
+import { knownUsage } from "./fixtures/usage"
 import { hashJson } from "./canonical-json"
-import { candidateSchema } from "./contracts"
-import { compareMetrics, compareControlB, computeMetrics, armSchema, evalConfigSchema, frozenBatchSchema, judgementSchema, observationSchema, ratio, type FrozenBatch, type Judgement, type Observation } from "./eval-metrics"
+import { sealInternalEvaluation, acceptanceExposure } from "./eval-internal"
+import {
+  computeMetrics,
+  compareMetrics,
+  rational,
+  applicable,
+  compareRational,
+  exactSignFlip,
+  sealEvaluation
+} from "./eval-metrics"
+import { hashProductSources, hashEvaluationRegistry } from "./product-identity"
+import {
+  type SealedEvaluation,
+  type Occurrence,
+  type NormalizedEvaluationCase,
+  evalConfigSchema,
+  frozenBatchSchema,
+  observationSchema,
+  comparisonReportSchema,
+  metricReportSchema
+} from "./eval-contracts"
 
-export function vector() {
-  const config = evalConfigSchema.parse({ schemaVersion: 2, discovery: { kind: "monolithic" }, experiment: "standard", repeats: 3, rules: { minPrecisionGain: 0, maxRecallDrop: 0, maxWallRatio: 1, maxTokenRatio: 1 } })
-  const root = { rootId: "root-1", impact: "high-functional", businessRule: "rule", trigger: "trigger", rootCause: "cause", consequence: "failure", paths: ["A.java"] }
-  const batch = frozenBatchSchema.parse({ schemaVersion: 3, batchId: randomUUID(), at: "2026-12-07T00:00:00Z", suite: "dev", viewsDirectory: "/nonexistent-evaluation-fixture", truthDigest: hashJson("truth"), config, configDigest: hashJson(config), prices: { schemaVersion: 1, entries: [] }, schedule: Array.from({ length: 5 }, (_, i) => ({ observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", familyId: "family", repeat: i + 1, arm: "standard", normal: i === 4, roots: i === 4 ? [] : [root], baseSha: "a".repeat(40), headSha: "b".repeat(40) })), provenance: { gitRevision: "a".repeat(40), dirtyWorktree: false, programDigest: hashJson("program"), promptDigests: { discovery: hashJson("discover"), verification: hashJson("verify") }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }), registryDigest: hashJson("registry"), budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" } })
-  const ref = { side: "head", path: "A.java", startLine: 1, endLine: 1, excerpt: "broken();" }
-  const candidate = candidateSchema.parse({ id: "C-1", changeLocation: ref, trigger: "trigger", consequence: "failure", rootCause: "cause", citations: [ref] })
-  const observation = (index: number, patch: Partial<Observation> = {}) => {
-    const body = { batchId: batch.batchId, observationId: batch.schedule[index]!.observationId, at: batch.at, physicalRunId: randomUUID(), status: "complete", failureCode: null, candidates: [candidate], verifications: [], displayedIds: [candidate.id], duplicateIds: [], cappedIds: [], candidateCap: [], candidateDigest: hashJson([candidate]), wallMs: 100, sessionWorkMs: 80, stages: [{ stage: "discover", ms: 80 }], usage: knownUsage(10, 5), physicalUsage: knownUsage(10, 5), evidence: {}, rechecks: [], ...patch }
-    const { digest: _digest, ...withoutDigest } = body
-    return observationSchema.parse({ ...withoutDigest, digest: hashJson(withoutDigest) })
-  }
-  const judge = (observation: Observation, patch: Partial<Judgement> = {}) => judgementSchema.parse({ judgementId: randomUUID(), batchId: batch.batchId, observationId: observation.observationId, observationDigest: observation.digest, candidateId: "C-1", predecessors: [], decision: "tp", rootId: "root-1", knownInFrozenTruth: true, actor: "maintainer", reason: "oracle and source", at: batch.at, ...patch })
-  return { batch, observation, judge, candidate }
+function fixture() {
+  const v = vector()
+  v.batch.schedule = v.batch.schedule.slice(0, 4)
+  const observations = v.batch.schedule.map((_, i) => v.observation(i))
+  return sealInternalEvaluation({ batch: v.batch, observations, judgements: observations.map((o) => v.judge(o)) })
 }
-test("hand-calculated failure, budget and unfinished denominators remain four known defects", () => {
-  const { batch, observation, judge } = vector()
-  const complete = observation(0), budget = observation(1, { status: "budget-truncated", candidates: [], displayedIds: [], candidateDigest: hashJson([]) }), failed = observation(2, { status: "failed", candidates: [], displayedIds: [], candidateDigest: hashJson([]) }), normal = observation(4)
-  const metrics = computeMetrics(batch, [complete, budget, failed, normal], [judge(complete), judge(normal, { decision: "fp", rootId: null, knownInFrozenTruth: false })])
-  expect(metrics.recall).toEqual(ratio(1, 4)); expect(metrics.precision).toEqual(ratio(1, 2)); expect(metrics.normalFalseAlertRate).toEqual(ratio(1, 1))
-  expect(metrics.falseNegatives).toBe(3); expect(metrics.counts.unfinished).toBe(1); expect(metrics.losses.executionFailed).toBe(2); expect(metrics.losses.budgetTruncated).toBe(1)
-  expect(metrics.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
-})
-test("pending claims, conflicting DAG tips, and explicit merges never pick a timestamp winner", () => {
-  const { batch, observation, judge } = vector(); const item = observation(0)
-  expect(computeMetrics(batch, [item], []).precision.kind).toBe("na")
-  const a = judge(item), b = judge(item, { decision: "fp", rootId: null, knownInFrozenTruth: false, at: "2026-12-08T00:00:00Z" })
-  expect(computeMetrics(batch, [item], [a, b]).precision).toMatchObject({ kind: "na", reason: "conflicting-adjudication" })
-  const merge = judge(item, { predecessors: [a.judgementId, b.judgementId] })
-  expect(computeMetrics(batch, [item], [a, b, merge]).precision).toEqual(ratio(1, 1))
-})
-test("zero denominators, unknown usage, false kills and recheck unknowns are explicit", () => {
-  const { batch, observation, judge, candidate } = vector()
-  const item = observation(0, { displayedIds: [], verifications: [{ candidateId: candidate.id, decision: "reject", reason: "reject", evidence: [candidate.changeLocation] }], physicalUsage: { kind: "unknown", reason: "no settlement" }, rechecks: [{ actual: "persists", predicted: "unknown-not-run" }, { actual: "addressed", predicted: "addressed" }] })
-  const metrics = computeMetrics(batch, [item], [judge(item)])
-  expect(metrics.precision).toEqual(ratio(0, 0)); expect(metrics.falseKills).toEqual(ratio(1, 1)); expect(metrics.recheck.unknownShare).toEqual(ratio(1, 2)); expect(metrics.recheck.addressed).toEqual(ratio(1, 1)); expect(metrics.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
-  expect(compareMetrics({ batch, metrics }, { batch, metrics }).decision).toBe("inconclusive")
-})
-test("duplicate root claims count once and paired physical usage is billed once", () => {
-  const { batch, observation, judge, candidate } = vector(); const other = { ...candidate, id: "C-2" }
-  const first = observation(0, { candidates: [candidate, other], candidateDigest: hashJson([candidate, other]), displayedIds: ["C-1", "C-2"] })
-  const second = observation(1, { physicalRunId: first.physicalRunId })
-  const metrics = computeMetrics(batch, [first, second], [judge(first), judge(first, { candidateId: "C-2" }), judge(second)])
-  expect(metrics.truePositives).toBe(2); expect(metrics.repeatedFeedback).toBe(1); expect(metrics.tokens.settledInput).toBe(10)
-})
-
-test("dated sourced prices compute cost and novel roots never change frozen recall", () => {
-  const { batch, observation, judge } = vector()
-  batch.prices.entries = [{ providerId: "local", modelId: "model", effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: 2, outputPerMillion: 4, basis: "test price" }, { providerId: "local", modelId: "model", effectiveDate: "2027-01-01", currency: "USD", inputPerMillion: 99, outputPerMillion: 99, basis: "future price" }]
-  const item = observation(0)
-  batch.schedule = [batch.schedule[0]!]
-  const metrics = computeMetrics(batch, [item], [judge(item, { rootId: "novel", knownInFrozenTruth: false })])
-  expect(metrics.novelConfirmedRoots).toBe(1); expect(metrics.recall).toEqual(ratio(0, 1))
-  expect(metrics.cost).toEqual({ kind: "known", currency: "USD", amount: 0.00004, priceDates: ["2026-01-01"] })
-})
-
-test("new high-impact misses retain the baseline and incompatible truth cannot compare", () => {
-  const { batch, observation, judge } = vector()
-  batch.schedule = batch.schedule.slice(0, 4)
-  const items = [0, 1, 2, 3].map((index) => observation(index))
-  const a = computeMetrics(batch, items, items.map((item) => judge(item)))
-  const changed = [observation(0, { candidates: [], displayedIds: [], candidateDigest: hashJson([]) }), ...items.slice(1)]
-  const b = computeMetrics(batch, changed, changed.slice(1).map((item) => judge(item)))
-  expect(compareMetrics({ batch, metrics: a }, { batch, metrics: b }).decision).toBe("keep-baseline")
-  expect(compareMetrics({ batch, metrics: a }, { batch: { ...batch, truthDigest: hashJson("other truth") }, metrics: b }).decision).toBe("not-comparable")
-})
-
-function comparedVector(decisions: ("tp" | "fp" | "none")[] = ["tp", "tp", "tp", "tp", "none"], wallMs = 100, tokens = 10) {
-  const { batch, observation, judge } = vector()
-  const observations = decisions.map((decision, index) => observation(index, { wallMs, usage: knownUsage(tokens, 0), physicalUsage: knownUsage(tokens, 0), ...(decision === "none" ? { candidates: [], displayedIds: [], candidateDigest: hashJson([]) } : {}) }))
-  const judgements = observations.flatMap((item, index) => decisions[index] === "none" ? [] : [judge(item, decisions[index] === "fp" ? { decision: "fp", rootId: null, knownInFrozenTruth: false } : {})])
-  return { batch, observations, judgements, metrics: computeMetrics(batch, observations, judgements) }
+function reseal(s: SealedEvaluation, mutate: (s: SealedEvaluation) => void = () => {}) {
+  const d = structuredClone(s)
+  mutate(d)
+  d.batch.configDigest = hashJson(d.batch.config)
+  const templates = d.batch.schedule
+  for (const c of d.cases) for (const a of c.attempts) a.supportedTasks = c.supportedTasks
+  d.batch.schedule = d.cases.flatMap((c) =>
+    c.attempts.map((a) => ({
+      ...templates[0]!,
+      observationId: a.observationId,
+      caseId: c.caseId,
+      familyId: c.familyId,
+      repeat: a.repeat,
+      arm: a.arm,
+      caseKind: c.caseKind,
+      roots: c.roots,
+      baseSha: c.snapshot.baseSha,
+      headSha: c.snapshot.headSha,
+      tasks: c.supportedTasks,
+      followUps: []
+    }))
+  )
+  const { inputsDigest: _digest, ...body } = d
+  return sealEvaluation(body)
 }
-const compare = (a: ReturnType<typeof comparedVector>, b = a) => compareMetrics(a, b).decision
-
-test.each(["baseline", "candidate"] as const)("a dirty %s batch cannot establish a promotable comparison", (side) => {
-  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
-  const selected = side === "baseline" ? baseline : candidate
-  selected.batch.provenance.dirtyWorktree = true
-  const result = compareMetrics(baseline, candidate)
-  expect(result.decision).toBe("not-comparable")
-  expect(result.reasons.join(" ")).toContain("Dirty worktree")
-  expect(result.changedFactors).toEqual([])
-})
-
-test("different experiment kinds are not comparable", () => {
-  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
-  candidate.batch.config.experiment = "control-a-paired"
-  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "not-comparable", changedFactors: [] })
-})
-
-const changeFactor = {
-  code: (batch: FrozenBatch) => { batch.provenance.programDigest = hashJson("new code") },
-  "discovery-prompt": (batch: FrozenBatch) => { batch.provenance.promptDigests.discovery = hashJson("new discovery"); batch.provenance.registryDigest = hashJson("new registry") },
-  "verification-prompt": (batch: FrozenBatch) => { batch.provenance.promptDigests.verification = hashJson("new verification") },
-  routing: (batch: FrozenBatch) => { batch.provenance.routing = resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "another-model", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } }) },
-  "discovery-policy": (batch: FrozenBatch) => { batch.config.discovery = { kind: "forced-specialists" } },
+function candidate(s = fixture(), mutate: (s: SealedEvaluation) => void = () => {}) {
+  return reseal(s, (d) => {
+    d.batch.provenance.programDigest = hashJson("new code")
+    const ids = new Map<string, string>()
+    for (const c of d.cases)
+      for (const a of c.attempts)
+        if (a.receipt) {
+          const id = a.receipt.physicalRunId
+          if (!ids.has(id)) ids.set(id, crypto.randomUUID())
+          a.receipt.physicalRunId = ids.get(id)!
+        }
+    mutate(d)
+  })
 }
-
-test.each(["code", "discovery-prompt", "verification-prompt", "routing", "discovery-policy"] as const)("a single %s change preserves comparison", (factor) => {
-  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
-  changeFactor[factor](candidate.batch)
-  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "promote", changedFactors: [factor] })
-})
-
-test.each(["template", "registry"] as const)("discovery %s alone counts as a discovery-prompt change", (part) => {
-  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
-  if (part === "template") candidate.batch.provenance.promptDigests.discovery = hashJson("new discovery")
-  else candidate.batch.provenance.registryDigest = hashJson("new registry")
-  expect(compareMetrics(baseline, candidate)).toMatchObject({ decision: "promote", changedFactors: ["discovery-prompt"] })
-})
-
-test.each(["discovery-prompt", "verification-prompt", "code"] as const)("%s plus routing cannot establish single-factor attribution", (factor) => {
-  const baseline = comparedVector(), candidate = comparedVector(undefined, 50, 5)
-  changeFactor.routing(candidate.batch)
-  changeFactor[factor](candidate.batch)
-  const result = compareMetrics(baseline, candidate)
-  expect(result.decision).toBe("not-comparable")
-  expect(result.changedFactors).toEqual([factor, "routing"])
-  expect(result.reasons.join(" ")).toContain("single-factor attribution")
-  for (const changed of result.changedFactors) expect(result.reasons.join(" ")).toContain(changed)
-})
-
-test.each(["unfinished", "failed", "budget-truncated", "skipped", "partial"] as const)("%s normal execution cannot confirm a zero-alert pass or promote", (status) => {
-  const a = comparedVector(), b = comparedVector(undefined, 50, 5)
-  b.observations = status === "unfinished" ? b.observations.slice(0, 4) : b.observations.map((observation, index) => index === 4 ? { ...observation, status } : observation)
-  b.metrics = computeMetrics(b.batch, b.observations, b.judgements)
-  expect(b.metrics.normalFalseAlertRate).toMatchObject({ kind: "na", numerator: 0, denominator: 1, pending: 1, reason: "incomplete-evaluation" })
-  expect(compare(a, b)).toBe("inconclusive")
-  expect(compare(b, a)).toBe("inconclusive")
-})
-
-test("unfinished execution and unknown logical or physical tokens block comparison and settled bills", () => {
-  for (const kind of ["unfinished", "logical", "physical"] as const) {
-    const a = comparedVector(), b = comparedVector(undefined, 50, 5)
-    if (kind === "unfinished") b.observations.shift()
-    else b.observations[0] = { ...b.observations[0]!, [kind === "logical" ? "usage" : "physicalUsage"]: { kind: "unknown", reason: "unsettled" } }
-    b.batch.prices.entries = [{ providerId: "local", modelId: "model", effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: 1, outputPerMillion: 1, basis: "test" }]
-    b.metrics = computeMetrics(b.batch, b.observations, b.judgements)
-    expect(b.metrics.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
-    expect(compare(a, b)).toBe("inconclusive")
-    expect(compare(b, a)).toBe("inconclusive")
+const root = (s: SealedEvaluation) => s.cases[0]!.roots[0]!
+const attempt = (s: SealedEvaluation) => s.cases[0]!.attempts[0]!
+const occurrence = (s: SealedEvaluation) => attempt(s).occurrences[0]!
+const q = (s: SealedEvaluation) => computeMetrics(s).endToEnd
+function noCards(s: SealedEvaluation) {
+  for (const c of s.cases) for (const a of c.attempts) a.occurrences = []
+}
+function cleanCase(s: SealedEvaluation) {
+  const c = structuredClone(s.cases[0]!)
+  c.caseId = "clean"
+  c.familyId = "clean-family"
+  c.caseKind = "clean"
+  c.roots = []
+  c.attempts.forEach((a, i) => {
+    a.observationId = hashJson(`clean-${i}`)
+    a.occurrences = []
+    if (a.receipt) a.receipt.physicalRunId = crypto.randomUUID()
+  })
+  s.cases.push(c)
+  return c
+}
+function pendingCard(s: SealedEvaluation, kind: "pending" | "undecidable" = "pending"): Occurrence {
+  return {
+    ...occurrence(s),
+    id: "pending",
+    disposition: kind === "pending" ? { kind, reason: "awaiting independent judgment" } : { kind }
   }
-})
-
-test.each(["caseId", "familyId", "repeat", "arm", "normal", "baseSha", "headSha", "roots"] as const)("full slot identity rejects changed %s", (field) => {
-  const a = comparedVector(), b = comparedVector(undefined, 50, 5), slot = b.batch.schedule[0]!
-  const changes = { caseId: "different", familyId: "different", repeat: 99, arm: "full-b", normal: true, baseSha: "c".repeat(40), headSha: "d".repeat(40), roots: [] }
-  b.batch = frozenBatchSchema.parse({ ...b.batch, schedule: [{ ...slot, [field]: changes[field] }, ...b.batch.schedule.slice(1)] })
-  expect(compare(a, b)).toBe("not-comparable")
-})
-
-test("preregistered rules must match and every repository configuration remains valid", async () => {
-  const a = comparedVector(), b = comparedVector(undefined, 50, 5)
-  b.batch.config.rules.maxTokenRatio = 2
-  expect(compare(a, b)).toBe("not-comparable")
-  for (const name of ["baseline", "control-a-paired", "control-a-full-flow"]) expect(evalConfigSchema.safeParse(await Bun.file(`evals/configs/${name}.json`).json()).success).toBe(true)
-})
-
-test("recall gain never overrides a precision drop or a normal false-alert regression", () => {
-  const a = comparedVector(["tp", "tp", "none", "none", "none"])
-  expect(compare(a, comparedVector(["tp", "tp", "tp", "fp", "none"]))).toBe("keep-baseline")
-  const normalA = comparedVector(["tp", "fp", "none", "none", "none"])
-  expect(compare(normalA, comparedVector(["tp", "tp", "tp", "none", "fp"]))).toBe("keep-baseline")
-})
-
-test("quality improvements and same-quality efficiency gains both promote within resource limits", () => {
-  const baseline = comparedVector(["tp", "tp", "none", "none", "none"])
-  expect(compare(baseline, comparedVector(["tp", "tp", "tp", "none", "none"]))).toBe("promote")
-  expect(compare(comparedVector(["tp", "tp", "fp", "none", "none"]), baseline)).toBe("promote")
-  expect(compare(comparedVector(), comparedVector(undefined, 99))).toBe("promote")
-  expect(compare(comparedVector(), comparedVector(undefined, 100, 9))).toBe("promote")
-  expect(compare(comparedVector())).toBe("keep-baseline")
-  expect(comparedVector().metrics.version).toBe("metrics-v3")
-})
-
-test("normal alert improvement can promote with tied precision and recall", () => {
-  const a = comparedVector(["tp", "tp", "fp", "none", "none"]), b = comparedVector(["tp", "tp", "none", "none", "fp"])
-  expect(compare(b, a)).toBe("promote")
-  expect(compare(a, b)).toBe("keep-baseline")
-})
-
-test("positive precision thresholds stay strict and prohibit efficiency-only promotion", () => {
-  const a = comparedVector(["tp", "tp", "fp", "fp", "none"]), b = comparedVector(["tp", "tp", "fp", "none", "none"])
-  const gain = b.metrics.precision.kind === "value" && a.metrics.precision.kind === "value" ? b.metrics.precision.value - a.metrics.precision.value : 0
-  for (const value of [a, b]) value.batch.config.rules.minPrecisionGain = gain
-  expect(compare(a, b)).toBe("keep-baseline")
-  for (const value of [a, b]) value.batch.config.rules.minPrecisionGain = gain / 2
-  expect(compare(a, b)).toBe("promote")
-  b.metrics = { ...a.metrics, tokens: { ...a.metrics.tokens, settledInput: 0 } }
-  expect(compare(a, b)).toBe("keep-baseline")
-})
-
-test("latency and token limits constrain both promotion paths and zero normal denominators are neutral", () => {
-  for (const [wall, tokens] of [[101, 5], [50, 11]]) expect(compare(comparedVector(), comparedVector(undefined, wall, tokens))).toBe("keep-baseline")
-  const a = comparedVector(), b = comparedVector(undefined, 90, 9)
-  for (const value of [a, b]) {
-    value.batch.schedule.pop(); value.observations.pop()
-    value.metrics = computeMetrics(value.batch, value.observations, value.judgements)
-    expect(value.metrics.normalFalseAlertRate).toEqual(ratio(0, 0))
+}
+function priced(s: SealedEvaluation) {
+  s.batch.prices.entries = [
+    {
+      providerId: "local",
+      modelId: "model",
+      endpoint: "http://localhost/v1",
+      effectiveDate: "2026-01-01",
+      currency: "USD",
+      microUsdPerMillion: { uncachedInput: 2, cacheRead: 3, cacheWrite: 5, visibleOutput: 7, reasoningOutput: 11 },
+      basis: "preregistered exact test prices"
+    }
+  ]
+}
+const matrix: Record<string, () => void | Promise<void>> = {
+  A1: () => {
+    const a = fixture(),
+      b = candidate(a)
+    expect(() => compareMetrics(a, { ...b, inputsDigest: hashJson("fabricated") })).toThrow("inputs-digest-mismatch")
+    expect(() => computeMetrics({ ...a, cases: [] })).toThrow()
+    expect(computeMetrics(a).version).toBe("metrics-v4")
+  },
+  A2: () => {
+    const a = fixture()
+    expect(() =>
+      reseal(a, (s) => {
+        s.cases[0]!.attempts[1]!.receipt!.physicalRunId = attempt(s).receipt!.physicalRunId
+        s.cases[0]!.attempts[1]!.receipt!.physicalUsage = knownUsage(999, 0)
+      })
+    ).toThrow("physical-usage-conflict")
+  },
+  A3: () => {
+    const a = reseal(fixture(), (s) => {
+      const b = structuredClone(attempt(s))
+      b.observationId = hashJson("paired")
+      b.arm = "paired-b"
+      s.cases[0]!.attempts = [attempt(s), b]
+    })
+    const m = computeMetrics(a)
+    expect(m.tokens.physicalRuns).toBe(1)
+    expect(m.tokens.logicalObservations).toBe(2)
+    expect(compareMetrics(a, candidate(a)).reasonCodes).toContain("arm-selection-required")
+  },
+  A4: () => expect(compareMetrics(fixture(), fixture()).verdict).toBe("reproducibility-check"),
+  A5: () => {
+    const a = fixture()
+    for (const key of ["registryDigest", "truthDigest", "matcherVersion", "suite", "evidenceClass"]) {
+      const b = candidate(a, (s) => {
+        if (key === "registryDigest") s.batch.provenance.registryDigest = hashJson("other")
+        if (key === "truthDigest") s.batch.truthDigest = hashJson("other")
+        if (key === "matcherVersion") s.batch.matcherVersion = "other"
+        if (key === "suite") s.batch.suite = "acceptance"
+        if (key === "evidenceClass") {
+          s.batch.evidenceClass = "automated-locator-proxy"
+          s.cases.forEach((c) => (c.evidenceClass = "automated-locator-proxy"))
+        }
+      })
+      expect(compareMetrics(a, b).verdict).toBe("not-comparable")
+    }
+    expect(
+      compareMetrics(
+        a,
+        candidate(a, (s) => {
+          s.batch.provenance.promptDigests.discovery = hashJson("other")
+          s.batch.provenance.registeredVariants["discovery-prompt"].push(hashJson("other"))
+        })
+      ).verdict
+    ).toBe("not-comparable")
+  },
+  A6: async () => {
+    const dir = await mkdtemp(join(tmpdir(), "s7-identity-"))
+    try {
+      await mkdir(join(dir, "src"))
+      await mkdir(join(dir, "evals"))
+      await mkdir(join(dir, "fixtures/java-eval"), { recursive: true })
+      for (const p of ["package.json", "bun.lock", "scripts/check-boundaries.ts"]) {
+        await mkdir(join(dir, p, ".."), { recursive: true })
+        await writeFile(join(dir, p), "baseline")
+      }
+      await writeFile(join(dir, "src/product.ts"), "export const value=1")
+      await writeFile(join(dir, "src/eval-metrics.ts"), "evaluator")
+      const product = await hashProductSources(undefined, join(dir, "src")),
+        registry = await hashEvaluationRegistry(undefined, dir)
+      await writeFile(join(dir, "src/eval-metrics.ts"), "new evaluator")
+      await writeFile(join(dir, "src/a.test.ts"), "test change")
+      expect(await hashProductSources(undefined, join(dir, "src"))).toBe(product)
+      expect(await hashEvaluationRegistry(undefined, dir)).not.toBe(registry)
+      await writeFile(join(dir, "src/product.ts"), "export const value=2")
+      expect(await hashProductSources(undefined, join(dir, "src"))).not.toBe(product)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  },
+  A7: () => {
+    const a = reseal(fixture(), (s) => {
+      const b = structuredClone(attempt(s))
+      b.observationId = hashJson("another-arm")
+      b.arm = "paired-b"
+      s.cases[0]!.attempts.push(b)
+    })
+    expect(compareMetrics(a, candidate(a)).verdict).toBe("not-comparable")
+    const selected = reseal(a, (s) => (s.arm = "standard"))
+    expect(compareMetrics(selected, candidate(selected)).verdict).toBe("keep-baseline")
+  },
+  A8: () => {
+    const digest = hashJson("observed"),
+      fresh = hashJson("new holdout")
+    expect(acceptanceExposure([{ kind: "acceptance-observed", truthDigest: digest }], fresh, [])).toBe(
+      "first-observation"
+    )
+    expect(acceptanceExposure([{ kind: "acceptance-observed", truthDigest: digest }], digest, [])).toBe(
+      "previously-observed"
+    )
+    expect(acceptanceExposure([], digest, [digest])).toBe("previously-observed")
+  },
+  B1: () => {
+    const s = reseal(fixture(), (d) => {
+      d.cases[0]!.attempts = [attempt(d)]
+      attempt(d).occurrences = Array.from({ length: 5 }, (_, i) => ({ ...occurrence(d), id: `C-${i}` }))
+    })
+    expect(q(s).ledger.displayed).toBe(5)
+    expect(q(s).groundedValidity).toEqual(applicable(rational(1, 5)))
+  },
+  B2: () => {
+    const s = reseal(fixture(), (d) => {
+      d.cases[0]!.attempts = [attempt(d)]
+      const o = occurrence(d)
+      attempt(d).occurrences = [
+        o,
+        { ...o, id: "dup" },
+        { ...o, id: "novel", disposition: { kind: "novel", rootId: "new" } },
+        { ...o, id: "fp", disposition: { kind: "false-positive" } },
+        pendingCard(d, "undecidable"),
+        { ...pendingCard(d), id: "pending2" }
+      ]
+    })
+    expect(q(s).ledger).toMatchObject({
+      displayed: 6,
+      confirmed_known: 1,
+      confirmed_novel: 1,
+      duplicate_of_credited_root: 1,
+      false_positive: 1,
+      undecidable: 1,
+      pending: 1
+    })
+    expect(q(s).groundedValidity).toEqual(applicable(rational(1, 3)))
+  },
+  B3: () => {
+    const a = reseal(fixture(), (s) => (root(s).severity = "critical")),
+      b = candidate(a, noCards)
+    expect(q(b).groundedValidity).toEqual({ kind: "unavailable", reason: "no-claims" })
+    expect(compareMetrics(a, b).verdict).toBe("keep-baseline")
+  },
+  B4: () => expect(q(fixture()).cleanQuietRate).toEqual({ kind: "not-applicable", reason: "no-clean-cases" }),
+  B5: () => {
+    const s = reseal(fixture(), (d) => {
+      d.cases[0]!.caseKind = "unlabeled"
+      d.cases[0]!.roots = []
+      noCards(d)
+    })
+    expect(q(s).cleanQuietRate.kind).toBe("not-applicable")
+  },
+  B6: () => {
+    const a = reseal(fixture(), (s) => {
+      const c = cleanCase(s)
+      c.attempts[0]!.occurrences = [{ ...occurrence(s), disposition: { kind: "novel", rootId: "new-on-clean" } }]
+    })
+    expect(q(a).cleanQuietRate).toEqual({ kind: "unavailable", reason: "clean-truth-invalidated" })
+    expect(compareMetrics(a, candidate(a)).reasonCodes).toEqual(["clean-truth-invalidated"])
+  },
+  B7: () => {
+    const a = reseal(fixture(), (s) => {
+      s.cases[0]!.supportedTasks.push("recheck")
+      attempt(s).rechecks = [
+        { taskId: hashJson(1), actual: "persists", predicted: "unknown-model", provenance: hashJson(1) },
+        { taskId: hashJson(2), actual: "addressed", predicted: "unknown-not-run", provenance: hashJson(2) }
+      ]
+    })
+    expect(q(a).recheckBalancedAccuracy).toEqual(applicable(rational(0)))
+    expect(q(a).recheck.unknownShare).toEqual(applicable(rational(1)))
+    const b = candidate(a, (s) => (attempt(s).rechecks[0]!.predicted = "addressed"))
+    expect(q(b).recheck.falseAddressedRate).toEqual(applicable(rational(1)))
+  },
+  B8: () => {
+    const a = reseal(fixture(), (s) => {
+      root(s).severity = "critical"
+      cleanCase(s)
+    })
+    const b = candidate(a, (s) => {
+      const p = pendingCard(fixture())
+      s.cases.find((c) => c.caseKind === "defect")!.attempts.forEach((a) => (a.occurrences = []))
+      s.cases.find((c) => c.caseKind === "clean")!.attempts[0]!.occurrences = [p]
+    })
+    expect(compareMetrics(a, b).verdict).toBe("keep-baseline")
+  },
+  C1: () => {
+    const a = fixture(),
+      b = candidate(a)
+    const permute = (s: SealedEvaluation) =>
+      reseal(s, (d) => {
+        d.cases.reverse()
+        for (const c of d.cases) {
+          c.attempts.reverse()
+          c.attempts.forEach((a, i) => (a.repeat = 100 + i))
+        }
+      })
+    expect(q(permute(a)).capture).toEqual(q(a).capture)
+    expect(compareMetrics(permute(a), permute(b)).verdict).toBe(compareMetrics(a, b).verdict)
+  },
+  C2: () => {
+    const a = reseal(fixture(), (s) => {
+        s.cases[0]!.attempts[0]!.occurrences = []
+        s.cases[0]!.attempts[1]!.occurrences = []
+      }),
+      b = candidate(a, (s) => {
+        ;[s.cases[0]!.attempts[0]!.occurrences, s.cases[0]!.attempts[2]!.occurrences] = [
+          s.cases[0]!.attempts[2]!.occurrences,
+          s.cases[0]!.attempts[0]!.occurrences
+        ]
+      })
+    expect(compareMetrics(a, b).changedRoots).toEqual([])
+  },
+  C3: () => {
+    const s = reseal(fixture(), (d) => {
+      const second = structuredClone(d.cases[0]!)
+      second.caseId = "second"
+      second.familyId = "second-family"
+      second.attempts.forEach((a, i) => {
+        a.observationId = hashJson(`s${i}`)
+        a.occurrences = []
+        a.receipt!.physicalRunId = crypto.randomUUID()
+      })
+      d.cases.push(second)
+      d.cases[0]!.roots = Array.from({ length: 10 }, (_, i) => ({ ...root(d), rootId: `r${i}` }))
+      for (const a of d.cases[0]!.attempts)
+        a.occurrences = d.cases[0]!.roots.map((r) => ({
+          ...a.occurrences[0]!,
+          id: r.rootId,
+          disposition: { kind: "known", rootId: r.rootId }
+        }))
+    })
+    expect(q(s).capture).toEqual(applicable(rational(1, 2)))
+  },
+  C4: () => {
+    const s = reseal(fixture(), (d) => {
+      d.cases[0]!.attempts = [attempt(d)]
+      const o = occurrence(d)
+      attempt(d).occurrences = [
+        { ...o, id: "reject", displayed: false, stage: "verification-reject" },
+        { ...o, id: "unknown", displayed: false, stage: "verification-unknown" }
+      ]
+    })
+    expect(q(s).rootLosses[0]?.reason).toBe("verification-unknown")
+    const captured = reseal(s, (d) =>
+      attempt(d).occurrences.push({ ...occurrence(d), id: "capture", displayed: true, stage: "displayed" })
+    )
+    expect(q(captured).rootLosses[0]?.reason).toBeNull()
+  },
+  C5: () => {
+    for (const [n, expected] of [
+      [9, -1],
+      [10, 0],
+      [11, 1]
+    ])
+      expect(compareRational(rational(n!, 100), rational(1, 10))).toBe(expected)
+    expect(compareRational(rational(9007199254740993n, 90071992547409930n), rational(1, 10))).toBe(0)
+    const full = reseal(fixture(), (s) => {
+      const c = s.cases[0]!,
+        extra = { ...root(s), rootId: "second" }
+      c.roots.push(extra)
+      for (const a of c.attempts)
+        a.occurrences.push({ ...a.occurrences[0]!, id: "second", disposition: { kind: "known", rootId: extra.rootId } })
+    })
+    const half = reseal(full, (s) => s.cases[0]!.attempts.forEach((a) => (a.occurrences = a.occurrences.slice(0, 1))))
+    for (const [n, passes] of [
+      [49, false],
+      [50, true],
+      [51, true]
+    ] as const) {
+      const a = reseal(full, (s) => (s.batch.config.rules.margins.highRecall = rational(n, 100))),
+        b = candidate(a, (s) => s.cases[0]!.attempts.forEach((a) => (a.occurrences = a.occurrences.slice(0, 1))))
+      expect(compareMetrics(a, b).gates.find((g) => g.code === "highRecall-non-inferiority")?.passed).toBe(passes)
+    }
+    for (const [n, verdict] of [
+      [49, "promote"],
+      [50, "keep-baseline"],
+      [51, "keep-baseline"]
+    ] as const) {
+      const a = reseal(half, (s) => (s.batch.config.rules.deltaMin = rational(n, 100))),
+        b = candidate(a, (s) =>
+          s.cases[0]!.attempts.forEach(
+            (a, i) => (a.occurrences = structuredClone(full.cases[0]!.attempts[i]!.occurrences))
+          )
+        )
+      expect(compareMetrics(a, b).verdict).toBe(verdict)
+    }
+  },
+  C6: () => {
+    const all = fixture()
+    expect(q(all).pass["1"]).toEqual(applicable(rational(1)))
+    expect(q(all).pass["3"]).toEqual(applicable(rational(1)))
+    expect(q(all).pass.n).toEqual(applicable(rational(1)))
+    const mixed = reseal(all, (s) => (attempt(s).occurrences = []))
+    expect(q(mixed).pass["1"]).toEqual(applicable(rational(3, 4)))
+    expect(q(mixed).pass["3"]).toEqual(applicable(rational(1, 4)))
+    expect(q(mixed).pass.n).toEqual(applicable(rational(0)))
+    expect(q(reseal(all, (s) => (s.cases[0]!.attempts = s.cases[0]!.attempts.slice(0, 2)))).pass["3"]).toEqual({
+      kind: "not-applicable",
+      reason: "insufficient-repeats"
+    })
+  },
+  C7: () => {
+    const a = reseal(fixture(), priced),
+      b = candidate(a, (s) => {
+        for (const c of s.cases)
+          for (const a of c.attempts) {
+            a.receipt!.physicalUsage = knownUsage(1, 1)
+            a.receipt!.logicalUsage = knownUsage(1, 1)
+          }
+      })
+    expect(compareMetrics(a, b)).toMatchObject({ verdict: "promote", promotionTier: "provisional" })
+  },
+  C8: () => {
+    const a = reseal(fixture(), (s) => (root(s).severity = "critical")),
+      b = candidate(a, (s) => {
+        const p = pendingCard(s)
+        s.cases[0]!.attempts.forEach((a) => (a.occurrences = [p]))
+      })
+    expect(compareMetrics(a, b).verdict).toBe("inconclusive")
+    const u = candidate(a, (s) => {
+      const p = pendingCard(s, "undecidable")
+      s.cases[0]!.attempts.forEach((a) => (a.occurrences = [p]))
+    })
+    expect(compareMetrics(a, u).verdict).toBe("inconclusive")
+  },
+  C9: () => {
+    const a = reseal(fixture(), (s) => {
+        root(s).severity = "critical"
+        const second = structuredClone(s.cases[0]!)
+        second.caseId = "other"
+        second.attempts.forEach((a, i) => {
+          a.observationId = hashJson(`other${i}`)
+          a.receipt!.physicalRunId = crypto.randomUUID()
+          a.occurrences = []
+        })
+        s.cases.push(second)
+      }),
+      b = candidate(a, (s) => {
+        const cards = structuredClone(attempt(s).occurrences)
+        s.cases[0]!.attempts.forEach((a) => (a.occurrences = []))
+        s.cases[1]!.attempts.forEach((a) => (a.occurrences = cards))
+      })
+    expect(compareMetrics(a, b).verdict).toBe("keep-baseline")
+  },
+  C10: () => {
+    const a = reseal(fixture(), priced),
+      b = candidate(a, (s) => {
+        s.cases[0]!.attempts.forEach((a, i) => {
+          a.receipt!.wallMs = i === 3 ? 200 : 50
+          a.receipt!.physicalUsage = knownUsage(1, 0)
+          a.receipt!.logicalUsage = knownUsage(1, 0)
+        })
+      })
+    expect(compareMetrics(a, b).verdict).toBe("keep-baseline")
+  },
+  D1: () => {
+    for (const state of ["missing", "failed", "skipped", "partial", "budget-truncated"] as const) {
+      const s = reseal(fixture(), (d) => {
+        attempt(d).execution = state
+        attempt(d).occurrences = []
+        if (state === "missing") attempt(d).receipt = null
+      })
+      expect(q(s).capture).toEqual(applicable(rational(3, 4)))
+      expect(computeMetrics(s).perProtocol.capture).toEqual(applicable(rational(1)))
+      expect(computeMetrics(s).completionRate).toEqual(applicable(rational(3, 4)))
+    }
+  },
+  D2: () => {
+    const s = reseal(fixture(), (d) => {
+      d.cases[0]!.attempts = d.cases[0]!.attempts.slice(0, 2)
+      d.cases[0]!.attempts.forEach((a, i) => {
+        a.occurrences = []
+        a.materialLoss = [{ rootId: root(d).rootId, reason: i ? "material-incomplete" : "intentional-exclusion" }]
+      })
+    })
+    expect(q(s).rootLosses.map((l) => l.reason)).toEqual(["intentional-exclusion", "material-incomplete"])
+    expect(q(s).capture).toEqual(applicable(rational(0)))
+  },
+  D3: () => {
+    const a = reseal(fixture(), (s) => {
+        s.cases[0]!.attempts.slice(0, 3).forEach((a) => (a.occurrences = []))
+      }),
+      b = candidate(a, (s) => {
+        s.cases[0]!.attempts.forEach((a) => (a.occurrences = [structuredClone(occurrence(fixture()))]))
+        attempt(s).receipt!.physicalUsage = { kind: "unknown", reason: "unsettled" }
+      })
+    expect(computeMetrics(b).cost.kind).toBe("unavailable")
+    expect(compareMetrics(a, b).verdict).toBe("promote")
+  },
+  D4: () => {
+    const a = fixture()
+    expect(computeMetrics(a).cost).toEqual({ kind: "unavailable", reason: "missing-price" })
+    const s = reseal(a, (d) => {
+      priced(d)
+      for (const a of d.cases[0]!.attempts) {
+        const u = knownUsage(0, 0)
+        Object.assign(u, { uncachedInput: 1, cacheRead: 2, cacheWrite: 3, visibleOutput: 4, reasoningOutput: 5 })
+        a.receipt!.logicalUsage = u
+        a.receipt!.physicalUsage = u
+      }
+    })
+    expect(computeMetrics(s).cost).toEqual(applicable(rational(4 * (2 + 6 + 15 + 28 + 55), 1000000)))
+  },
+  D5: () => {
+    const a = reseal(fixture(), priced),
+      b = candidate(a, (s) => {
+        s.batch.provenance.acceptance = "previously-observed"
+        for (const a of s.cases[0]!.attempts) {
+          a.receipt!.physicalUsage = knownUsage(1, 0)
+          a.receipt!.logicalUsage = knownUsage(1, 0)
+        }
+      })
+    expect(compareMetrics(a, b).promotionTier).toBe("provisional")
+  },
+  D6: () => {
+    const a = reseal(fixture(), (s) => {
+        s.batch.config.rules.scope = "family-clustered"
+        s.batch.suite = "acceptance"
+        s.batch.provenance.exposureReceipt = hashJson("new-blind-truth-audit")
+        s.batch.provenance.acceptance = "first-observation"
+        s.batch.config.rules.primaryEndpoint = "capture"
+        const c = s.cases[0]!
+        s.cases = Array.from({ length: 20 }, (_, i) => {
+          const copy = structuredClone(c)
+          copy.caseId = `case-${i}`
+          copy.familyId = `family-${i}`
+          copy.attempts.forEach((a, j) => {
+            a.observationId = hashJson(`${i}/${j}`)
+            a.receipt!.physicalRunId = crypto.randomUUID()
+            if (j < 3) a.occurrences = []
+          })
+          return copy
+        })
+      }),
+      b = candidate(a, (s) =>
+        s.cases.forEach((c) =>
+          c.attempts.forEach((a) => (a.occurrences = structuredClone(attempt(fixture()).occurrences)))
+        )
+      )
+    expect(compareMetrics(a, b)).toMatchObject({ verdict: "promote", promotionTier: "provisional" })
+    const pilot = (s: SealedEvaluation) => {
+      s.batch.config.rules.mde.priorFamilyEffects = Array(20).fill(rational(1, 10))
+    }
+    const qualifiedA = reseal(a, pilot),
+      qualifiedB = reseal(b, pilot)
+    expect(compareMetrics(qualifiedA, qualifiedB)).toMatchObject({ verdict: "promote", promotionTier: "confirmed" })
+    expect(
+      exactSignFlip(
+        Array.from({ length: 21 }, (_, i) => rational(2n ** BigInt(i))),
+        1048576
+      )
+    ).toEqual({
+      kind: "unavailable",
+      reason: "exact-computation-limit"
+    })
+  },
+  D7: () => {
+    const a = fixture()
+    expect(q(a).recheckBalancedAccuracy).toEqual({ kind: "not-applicable", reason: "task-absent" })
+    const required = reseal(a, (s) => s.batch.config.rules.requiredCapabilities.push("recheck"))
+    expect(compareMetrics(required, candidate(required)).verdict).toBe("not-comparable")
+  },
+  D8: () => {
+    const a = reseal(fixture(), (s) => {
+      const c = cleanCase(s)
+      c.attempts[0]!.occurrences = [{ ...occurrence(s), disposition: { kind: "false-positive" } }]
+      c.attempts[1]!.execution = "missing"
+      c.attempts[1]!.receipt = null
+    })
+    expect(q(a).cleanQuietRate).toEqual(applicable(rational(1, 2)))
+    expect(q(a).cleanUniqueAlertsPer100).toEqual(applicable(rational(25)))
   }
-  expect(compare(a, b)).toBe("promote")
+}
+test.each(Object.entries(matrix))("Segment 7 red-team %s", async (_id, run) => {
+  await run()
+})
+test("the red-team matrix contains every required acceptance row", () => expect(Object.keys(matrix)).toHaveLength(34))
+test("current strict evaluation schemas reject old and unversioned inputs", () => {
+  const v = vector(),
+    o = v.observation(0)
+  for (const schemaVersion of [1, 2])
+    expect(evalConfigSchema.safeParse({ ...v.batch.config, schemaVersion }).success).toBe(false)
+  for (const schemaVersion of [1, 2, 3])
+    expect(frozenBatchSchema.safeParse({ ...v.batch, schemaVersion }).success).toBe(false)
+  const { schemaVersion: _version, ...old } = o
+  expect(observationSchema.safeParse(old).success).toBe(false)
+  expect(observationSchema.safeParse({ ...o, schemaVersion: 1 }).success).toBe(false)
+  expect(comparisonReportSchema.safeParse({ verdict: "promote" }).success).toBe(false)
+  expect(metricReportSchema.safeParse({ ...computeMetrics(fixture()), version: "metrics-v3" }).success).toBe(false)
+})
+test("verification false kills require every discovered occurrence to be rejected", () => {
+  const a = reseal(fixture(), (s) => {
+    for (const a of s.cases[0]!.attempts)
+      a.occurrences.forEach((o) => {
+        o.displayed = false
+        o.stage = "verification-reject"
+      })
+  })
+  expect(q(a).verificationFalseKillRate).toEqual(applicable(rational(1)))
+  const b = candidate(a, (s) => {
+    for (const a of s.cases[0]!.attempts)
+      a.occurrences.push({ ...a.occurrences[0]!, id: "survivor", displayed: true, stage: "displayed" })
+  })
+  expect(q(b).verificationFalseKillRate).toEqual(applicable(rational(0)))
+  const base = reseal(fixture(), (s) => {
+    s.batch.config.rules.margins.highRecall = rational(1)
+    s.batch.config.rules.margins.groundedValidity = rational(1)
+    for (const a of s.cases[0]!.attempts)
+      a.occurrences.push({ ...a.occurrences[0]!, id: "fp", disposition: { kind: "false-positive" } })
+  })
+  const killed = candidate(base, (s) => {
+    for (const a of s.cases[0]!.attempts) {
+      a.occurrences[0]!.displayed = false
+      a.occurrences[0]!.stage = "verification-reject"
+    }
+  })
+  expect(compareMetrics(base, killed).reasonCodes).toEqual(["verificationFalseKillRate-regression"])
 })
 
-test("explicit undecidable tips are separate from pending and never masquerade as missing judgements", () => {
-  const { batch, observation, judge } = vector()
-  const item = observation(4), undecidable = judge(item, { decision: "undecidable", rootId: null, knownInFrozenTruth: false })
-  batch.schedule = [batch.schedule[4]!]
-  const displayed = computeMetrics(batch, [item], [undecidable])
-  expect(displayed.pendingAdjudications).toBe(0)
-  expect(displayed.undecidableClaims).toBe(1)
-  expect(displayed.displayedUndecidable).toBe(1)
-  expect(displayed.precision).toMatchObject({ kind: "na", reason: "undecidable-adjudication", pending: 0 })
-  expect(displayed.normalFalseAlertRate).toMatchObject({ kind: "na", reason: "undecidable-adjudication", pending: 0 })
-  const hidden = { ...item, displayedIds: [] }
-  const metrics = computeMetrics(batch, [hidden], [undecidable])
-  expect(metrics.pendingAdjudications).toBe(0)
-  expect(metrics.normalFalseAlertRate).toEqual(ratio(0, 1))
-  expect(metrics.undecidableClaims).toBe(1)
-  expect(computeMetrics(batch, [item], []).pendingAdjudications).toBe(1)
-  const conflict = [undecidable, judge(item, { decision: "fp", rootId: null, knownInFrozenTruth: false })]
-  expect(computeMetrics(batch, [item], conflict).pendingAdjudications).toBe(1)
+test("bounded pending completions cannot erase a critical veto in another case", () => {
+  const a = reseal(fixture(), (s) => {
+    root(s).severity = "critical"
+    cleanCase(s)
+  })
+  const b = candidate(a, (s) => {
+    s.cases.find((c) => c.caseKind === "defect")!.attempts.forEach((a) => (a.occurrences = []))
+    const c = s.cases.find((c) => c.caseKind === "clean")!
+    c.attempts[0]!.occurrences = [pendingCard(fixture()), { ...pendingCard(fixture()), id: "other-pending" }]
+  })
+  expect(compareMetrics(a, b).verdict).toBe("keep-baseline")
+  for (const first of ["false-positive", "undecidable", "novel"] as const)
+    for (const second of ["false-positive", "undecidable", "novel"] as const) {
+      const completed = reseal(b, (s) => {
+        const cards = s.cases.find((c) => c.caseKind === "clean")!.attempts[0]!.occurrences
+        for (const [i, kind] of [first, second].entries())
+          cards[i]!.disposition = kind === "novel" ? { kind, rootId: `novel-${i}` } : { kind }
+      })
+      expect(compareMetrics(a, completed).verdict).toBe("keep-baseline")
+    }
+})
+test("false addressed predictions fail safety even when balanced accuracy is unchanged", () => {
+  const a = reseal(fixture(), (s) => {
+    s.cases[0]!.supportedTasks.push("recheck")
+    for (const a of s.cases[0]!.attempts)
+      a.rechecks = [
+        { taskId: hashJson("persist"), actual: "persists", predicted: "persists", provenance: hashJson(1) },
+        { taskId: hashJson("addressed"), actual: "addressed", predicted: "unknown-model", provenance: hashJson(2) }
+      ]
+  })
+  const b = candidate(a, (s) => {
+    for (const a of s.cases[0]!.attempts) a.rechecks.forEach((r) => (r.predicted = "addressed"))
+  })
+  expect(q(a).recheckBalancedAccuracy).toEqual(q(b).recheckBalancedAccuracy)
+  expect(compareMetrics(a, b).reasonCodes).toEqual(["falseAddressedRate-regression"])
 })
 
-test("tiered token attribution uses both model prices and refuses incomplete phase accounting", () => {
-  const { batch, observation, judge } = vector()
-  batch.schedule = [batch.schedule[0]!]
-  batch.provenance.routing = resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_ID: "model", REVIEW_VERIFICATION_MODEL_ID: "verifier", REVIEW_MODEL_BASE_URL: "http://localhost/v1" } })
-  batch.prices.entries = ["model", "verifier"].map((modelId, index) => ({ providerId: "local", modelId, effectiveDate: "2026-01-01", currency: "USD", inputPerMillion: index + 1, outputPerMillion: index + 2, basis: "test" }))
-  const sessions = [{ name: "discover", modelId: "model", usage: knownUsage(7, 3) }, { name: "verify", modelId: "verifier", usage: knownUsage(3, 2) }]
-  const item = observation(0, { evidence: { sessions } })
-  const metrics = computeMetrics(batch, [item], [judge(item)])
-  expect(metrics.tokens.byModel).toEqual({ "local/model": { input: 7, output: 3 }, "local/verifier": { input: 3, output: 2 } })
-  expect(metrics.cost.kind).toBe("known")
-  if (metrics.cost.kind === "known") expect(metrics.cost.amount).toBeCloseTo(0.000025, 12)
-  const missing = observation(0, { evidence: { sessions: sessions.slice(0, 1) } })
-  expect(computeMetrics(batch, [missing], [judge(missing)]).cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
-})
-
-test("Control B compares matching cases across arms and retains the baseline without quality gain", () => {
-  const { batch, observation, judge } = vector()
-  batch.config.experiment = "control-b"
-  batch.config.rules.minPrecisionGain = 0.01
-  const first = batch.schedule[0]!
-  batch.schedule = ["monolithic", "forced-specialists", "tiered-specialists"].map((arm) => ({ ...first, arm: armSchema.parse(arm), observationId: hashJson(arm) }))
-  const items = batch.schedule.map((_slot, index) => observation(index))
-  const comparisons = compareControlB(batch, items, items.map((item) => judge(item)))
-  expect(comparisons.map(({ arm, decision }) => ({ arm, decision }))).toEqual([{ arm: "forced-specialists", decision: "keep-baseline" }, { arm: "tiered-specialists", decision: "keep-baseline" }])
-  expect(comparisons.map(({ changedFactors }) => changedFactors)).toEqual([[], []])
-})
-
-test("a true candidate lost at admission is distinct from discovery misses and verification false kills", () => {
-  const { batch, observation, judge, candidate } = vector()
-  batch.schedule = [batch.schedule[0]!]
-  const item = observation(0, { status: "partial", candidates: [], candidateCap: [candidate], candidateDigest: hashJson([]), displayedIds: [] })
-  const metrics = computeMetrics(batch, [item], [judge(item)])
-  expect(metrics.recall).toEqual(ratio(0, 1))
-  expect(metrics.losses).toMatchObject({ candidateCap: 1, candidateCapClaims: 1, discoveryMiss: 0, verificationReject: 0 })
-  expect(metrics.falseKills).toEqual(ratio(0, 0))
-})
-
-test("matching failed defect slots with settled usage cannot justify promotion", () => {
-  const { batch, observation, judge } = vector()
-  batch.schedule = batch.schedule.slice(0, 2)
-  const good = observation(0), failed = observation(1, { status: "failed", candidates: [], displayedIds: [], candidateDigest: hashJson([]) })
-  const metrics = computeMetrics(batch, [good, failed], [judge(good)])
-  expect(metrics.tokens.unknownRuns).toBe(0)
-  expect(metrics.counts.failed).toBe(1)
-  expect(compareMetrics({ batch, metrics }, { batch, metrics }).decision).toBe("inconclusive")
-})
-
-
-test("missing token categories block totals without changing evaluation contracts", () => {
-  const { batch, observation } = vector()
-  const item = observation(0)
-  if (item.usage.kind !== "known") throw new Error("fixture requires known usage")
-  const usage = { ...item.usage, cacheRead: null, missing: { ...item.usage.missing, cacheRead: 1 } }
-  const modified = observation(0, { usage, physicalUsage: usage })
-  const report = computeMetrics(batch, [modified], [])
-  expect(report.tokens.unknownRuns).toBe(1)
-  expect(report.cost).toEqual({ kind: "unavailable", reason: "unknown-usage" })
+test("sealing preserves repeatable scoring with roots supplied in arbitrary order", () => {
+  const s = reseal(fixture(), (s) => s.cases[0]!.roots.push({ ...root(s), rootId: "aaa-first" }))
+  expect(computeMetrics(s).endToEnd.capture).toEqual(applicable(rational(1, 2)))
 })

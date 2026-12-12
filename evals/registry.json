@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "evaluatorDigest": "a9dbd3b336d27c134dfbc2b504e3a43010c225d1b291fd6dfca71562da38cf37",
+  "variants": {
+    "code": [
+      "993a657f7f0b54026cf9bb8c04694a8c17c79865e712735005399224b62e2836"
+    ],
+    "discovery-prompt": [
+      "50fc232187b206fd89d059af65af7a486ccac8fddc827daee5820c7e546cd5fc"
+    ],
+    "verification-prompt": [
+      "e70b5b98a02a06c12c277dbacb59afe396153bfbecec891c22220a406ab701fe"
+    ],
+    "routing": [
+      "3c08baa39fed6e8ec88b165d7225bb9fd4274254f9f81744ed41f20f0315a2ea",
+      "aa97d1a4caf808e079206d6ba49d7091d45f4e16d8e68967a6b1d2dd3ae49fda"
+    ],
+    "discovery-policy": [
+      "019f1cf2d27efff42e774025338ccf5156bef4c5c8d4eb571321590f39c057da",
+      "ca278b7e5f185360bcec0e70bb246a68cf358e643b46f88013ebd3727b58e556",
+      "d33d848d5a2bbba85539e045b11b7c1c06e81dc1e7ac9a36773f8161238bcfdb"
+    ],
+    "verification-policy": [
+      "3d50e8dfbd6e9d98d503dbdd371f0896b67b6f98884de6b1bbc711bff2508994",
+      "c70cabcd2fe68df48d42ee4bc4e2ee72ef3f141f7fc5294f9c44e3ee08f1ed88"
+    ]
+  }
+}

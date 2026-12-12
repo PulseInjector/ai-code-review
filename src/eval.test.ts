@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { adjudicateEvaluation, compareEvaluations, executeEvalCommand, pendingEvaluation, preflightEvaluation, reportEvaluation, runEvaluation } from "./eval"
 import { openJournal, readHistory, resolveStoreLocation } from "./local-store"
-import { vector } from "./eval-metrics.test"
+import { vector } from "./fixtures/eval"
 import { z } from "zod"
 import { resultToolResponse } from "./runtime/test-provider"
 import { readEvaluation } from "./eval"
@@ -26,10 +26,10 @@ test("frozen failed slots survive scratch deletion and reports recompute identic
     const report = await reportEvaluation({ batchId: batch.batchId, out: join(scratch, "report"), location })
     expect(report.inputsDigest).toBe(before.inputsDigest)
     const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
-    expect(restored.recall.denominator).toBe(3); expect(restored.recall.numerator).toBe(0)
+    expect(restored.endToEnd.rootLosses.length).toBe(3); expect(restored.endToEnd.capture.value).toEqual({numerator:"0",denominator:"1"})
     const compared = await compareEvaluations({ baseline: batch.batchId, candidate: batch.batchId, out: join(scratch, "comparison"), location })
     const frozen = await readEvaluation(batch.batchId, location)
-    expect(compared.decision).toBe(frozen.batch.provenance.dirtyWorktree ? "not-comparable" : "inconclusive")
+    expect(compared.verdict).toBe(frozen.batch.provenance.dirtyWorktree ? "not-comparable" : "reproducibility-check")
     expect(compared.changedFactors).toEqual([])
     expect(await readFile(join(compared.out, "summary.md"), "utf8")).toContain("Changed factors: none.")
   } finally { await rm(scratch, { recursive: true, force: true }) }
@@ -82,6 +82,7 @@ test("paired Control A shares candidate digests and physical cost without leakin
     const raw = await request.text(); requests.push(raw)
     const parsed = z.object({ tool_choice: z.unknown().optional(), tools: z.array(z.object({ function: z.object({ name: z.string() }) })).optional() }).parse(JSON.parse(raw))
     if (parsed.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    if(parsed.tools?.some(({function:tool})=>tool.name==="review_submit_rechecks"))return resultToolResponse("review_submit_rechecks", '{"results":[]}')
     const verify = parsed.tools?.some(({ function: tool }) => tool.name === "review_submit_verification")
     return resultToolResponse(verify ? "review_submit_verification" : "review_submit_discovery", verify ? '{"verifications":[]}' : '{"candidates":[]}')
   } })
@@ -98,15 +99,15 @@ test("paired Control A shares candidate digests and physical cost without leakin
       expect(pair[0]?.candidateDigest).toBe(pair[1]?.candidateDigest)
       expect(pair[0]?.physicalRunId).toBe(pair[1]?.physicalRunId)
       expect(pair[0]?.candidateDigest).toBe(hashJson([]))
-      expect(pair[0]?.wallMs).toBe(pair[1]?.wallMs)
-      expect(pair[0]?.sessionWorkMs).toBe(pair[1]?.sessionWorkMs)
-      expect(pair[0]?.usage).toEqual(pair[1]?.usage)
+      expect(pair[0]?.physicalUsage).toEqual(pair[1]?.physicalUsage)
+      expect(pair.every(o=>o.sessionWorkMs>=0)).toBe(true)
+      expect(pair.every(o=>o.usage.kind==="known")).toBe(true)
       for (const observation of pair) {
         expect(observation.status).toBe("complete")
-        expect(observation.usage).toEqual(observation.physicalUsage)
-        expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
-        expect(observation.evidence).toMatchObject({ sessions: [{ name: "discover", status: "complete" }] })
-        expect(observation.sessionWorkMs).toBe(observation.stages[0]!.ms)
+        if(batch.batch.schedule.find(s=>s.observationId===observation.observationId)?.arm!=="paired-a")expect(observation.usage).toEqual(observation.physicalUsage)
+        expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
+        expect(z.object({sessions:z.array(z.object({name:z.string(),status:z.string()}))}).parse(observation.evidence).sessions.some(s=>s.name==="discover"&&s.status==="complete")).toBe(true)
+        expect(observation.sessionWorkMs).toBe(observation.stages.reduce((sum,s)=>sum+s.ms,0))
       }
     }
     expect(requests.length).toBeGreaterThan(0)
@@ -120,7 +121,7 @@ test("paired Control A shares candidate digests and physical cost without leakin
     for (const slot of fullData.batch.schedule) {
       const observation = fullData.observations.find(({ observationId }) => observationId === slot.observationId)!
       expect(observation.status).toBe("complete")
-      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
       expect(observation.usage).toEqual(observation.physicalUsage)
     }
     const standard = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out: join(scratch, "standard"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
@@ -130,7 +131,7 @@ test("paired Control A shares candidate digests and physical cost without leakin
     for (const observation of standardData.observations) {
       expect(observation.status).toBe("complete")
       expect(observation.candidateDigest).toBe(hashJson([]))
-      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
       expect(observation.usage).toEqual(observation.physicalUsage)
     }
     expect(requests.every((raw) => !raw.includes('"name":"review_submit_verification"'))).toBe(true)
@@ -288,7 +289,7 @@ test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scra
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidates = ["C-1", "C-2"].map((id) => ({ id, changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }))
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", match:{kind:"new",reason:"independent scripted claim"}, evidence: [ref] })) }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     await rm(join(scratch, "batch"), { recursive: true })
@@ -338,6 +339,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     const text = await request.text(); requests.push(text)
     const parsed = z.object({ tool_choice: z.unknown().optional() }).parse(JSON.parse(text))
     if (parsed.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    if(text.includes("review_submit_rechecks"))return resultToolResponse("review_submit_rechecks",'{"results":[]}')
     return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
   } })
   try {
@@ -353,7 +355,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     for (const slot of data.batch.schedule) {
       const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
       expect(observation.status).toBe("complete")
-      expect(observation.stages).toHaveLength(slot.arm === "forced-specialists" ? 3 : 1)
+      expect(observation.stages.filter(s=>!s.stage.startsWith("recheck"))).toHaveLength(slot.arm === "forced-specialists" ? 3 : 1)
       expect(observation.evidence).toMatchObject({ "configuration.json": { orchestration: { kind: slot.arm }, discovery: { tier: "lite", kind: slot.arm === "forced-specialists" ? "specialists" : "monolithic" } } })
     }
     for (const request of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "knownInFrozenTruth"]) expect(request).not.toContain(sentinel)
@@ -363,7 +365,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     expect(report.inputsDigest).toBe(before.inputsDigest)
     const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
     expect(restored.controlB).toHaveLength(2)
-    expect(restored.byArm.monolithic.recall.denominator).toBe(3)
+    expect(restored.byArm.monolithic.endToEnd.rootLosses.length).toBe(3)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
 
@@ -386,3 +388,34 @@ test("verification timeout preserves specialist merge and candidate-cap evidence
     }
   } finally { await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
+
+test("blind follow-ups execute on fixed persist and fix snapshots and retain unknowns and invalid citations", async()=>{
+ const scratch=await mkdtemp(join(await realpath(tmpdir()),"s7-blind-follow-up-"))
+ const counts=new Map<string,number>(),seen:string[]=[]
+ try {
+  const env={REVIEW_HISTORY_DIRECTORY:join(scratch,"store"),REVIEW_MODEL_PROVIDER_ID:"local",REVIEW_MODEL_BASE_URL:"http://127.0.0.1:1/v1",REVIEW_MODEL_ID:"model",REVIEW_MODEL_API_KEY:"scripted"}
+  const result=await runEvaluation({suite:"dev",configPath:"evals/configs/baseline.json",out:join(scratch,"batch"),selection:{kind:"family",id:"dev-null"}},{env,review:(input,options)=>runReview(input,{...options,runWorker:async(worker)=>{
+   const recheck=worker.recheck, path="src/example/OrderService.java",lines=(await readFile(join(worker.materialDirectory,"head",path),"utf8")).trimEnd().split("\n")
+   const sessions=[]
+   if(recheck){
+    const prompt=JSON.stringify(recheck);seen.push(prompt)
+    for(const sentinel of ["actual","adjudicationDigest","S4_TRUTH_CONTROLLER_ONLY_","JAVA_EVAL_ORACLE_OK","agent-maintainer","expected","paired-a"])expect(prompt).not.toContain(sentinel)
+    const current=(counts.get(recheck.snapshot.headSha)??0)+1;counts.set(recheck.snapshot.headSha,current)
+    const line=lines.findIndex(l=>l.includes("if (!orders.containsKey"))+1,reference={side:"head",path,startLine:line,endLine:line,excerpt:current===3?"invalid source citation":lines[line-1]!}
+    sessions.push({name:"recheck-0",status:"complete" as const,text:JSON.stringify({results:recheck.due.map(f=>({findingId:f.id,trackingRevision:f.trackingRevision,snapshot:recheck.snapshot,verdict:current===2?"unknown":lines.some(l=>l.includes("return null;"))?"persists":"addressed",reason:"Independent current-source inspection.",evidence:current===2?[]:[reference]}))}),usage:knownUsage(2,1),durationMs:1})
+   }
+   sessions.push({name:"discover",status:"complete" as const,text:'{"candidates":[]}',usage:knownUsage(2,1),durationMs:1})
+   return {status:"complete",sessions,usage:knownUsage(sessions.length*2,sessions.length),readBudget:emptyReadBudget(),cleanup:{hostClosed:true,forced:false},checkpointSequence:1,submissions:[],requests:{records:[],capped:false},phaseDeadlines:worker.phaseDeadlines!}
+  }})})
+  const location=await resolveStoreLocation({env,forbiddenCheckouts:[]}),data=await readEvaluation(result.batchId,location)
+  expect(seen).toHaveLength(6);expect(result.exitCode).toBe(1)
+  const outcomes=data.observations.flatMap(o=>o.rechecks.map(r=>r.predicted))
+  expect(outcomes.filter(o=>o==="persists")).toHaveLength(1);expect(outcomes.filter(o=>o==="addressed")).toHaveLength(1)
+  expect(outcomes.filter(o=>o==="unknown-model")).toHaveLength(2);expect(outcomes.filter(o=>o==="unknown-not-run")).toHaveLength(2)
+  expect(data.batch.schedule.flatMap(s=>s.followUps)).toHaveLength(6)
+  const metrics=JSON.parse(await readFile(join(scratch,"batch/metrics.json"),"utf8"))
+  expect(metrics.endToEnd.recheckBalancedAccuracy).toEqual({kind:"applicable",value:{numerator:"1",denominator:"3"}})
+  const report=await reportEvaluation({batchId:data.batch.batchId,out:join(scratch,"replay"),location})
+  expect(await readFile(report.metricsPath,"utf8")).toBe(await readFile(join(scratch,"batch/metrics.json"),"utf8"))
+ }finally{await rm(scratch,{recursive:true,force:true})}
+},30000)

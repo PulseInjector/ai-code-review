@@ -282,8 +282,9 @@ and read-only telemetry over current history.
 ## Segment 7: evaluation core, follow-up experiments, and external benchmarks
 
 [The Segment 7 design](docs/segment-7-design.md) owns metric definitions,
-comparison stages, schemas, adapters, and the 34-case red-team matrix. Status is
-draft, pending design review. Implementation follows Segment 6 acceptance.
+comparison stages, schemas, adapters, and the 34-case red-team matrix. C1 is
+implemented on `feat/segment-7`, with checkpoint verification recorded in the
+design. C2 and its separate live acceptance remain pending.
 
 ### Goal
 

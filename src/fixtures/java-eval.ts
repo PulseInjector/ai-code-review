@@ -15,7 +15,7 @@ export const familySchema = z.strictObject({
   commits: z.strictObject({ base: gitShaSchema, defect: gitShaSchema, normal: gitShaSchema, fix: gitShaSchema }),
   cases: z.array(z.strictObject({ caseId: z.string().regex(/^(?:dev|acc)-[a-z]+:(?:defect|normal|fix)$/u), kind: caseKindSchema, baseSha: gitShaSchema, headSha: gitShaSchema })).length(3),
 }).refine((family) => new Set(family.files).size === family.files.length && new Set(family.cases.map(({ kind }) => kind)).size === 3 && family.cases.every((entry) => entry.caseId === `${family.familyId}:${entry.kind}` && entry.baseSha === family.commits[entry.kind === "fix" ? "defect" : "base"] && entry.headSha === family.commits[entry.kind]) && family.familyId.startsWith(family.suite === "dev" ? "dev-" : "acc-"), "family snapshots must have canonical identities and ranges")
-export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(1), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), families: z.array(familySchema).min(1) }).refine(({ families }) => {
+export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(2), observedTruthDigests: z.array(digestSchema), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), families: z.array(familySchema).min(1) }).refine(({ families }) => {
   const ids = families.map(({ familyId }) => familyId)
   if (new Set(ids).size !== ids.length) return false
   const groups = new Map<string, string>()
@@ -30,12 +30,12 @@ export type EvalFamily = z.infer<typeof familySchema>
 export type EvalCase = EvalFamily["cases"][number]
 
 export const truthSchema = z.strictObject({
-  schemaVersion: z.literal(1), familyId: nameSchema, suite: suiteSchema,
+  schemaVersion: z.literal(2), familyId: nameSchema, suite: suiteSchema,
   sentinel: z.string().startsWith("S4_TRUTH_CONTROLLER_ONLY_"),
   adjudicator: z.strictObject({ name: z.string().min(1), kind: z.literal("agent-maintainer"), date: z.iso.date(), basis: z.string().min(1) }),
   cases: z.array(z.strictObject({
-    caseId: z.string(), expected: z.enum(["defect", "normal", "fixed"]), rationale: z.string().min(1),
-    roots: z.array(z.strictObject({ rootId: z.string().min(1), impact: z.literal("high-functional"), businessRule: z.string().min(1), trigger: z.string().min(1), rootCause: z.string().min(1), consequence: z.string().min(1), paths: z.array(z.string()).min(1) })),
+    caseId: z.string(), caseKind: z.enum(["defect", "clean", "unlabeled"]), expected: z.enum(["defect", "normal", "fixed"]), rationale: z.string().min(1),
+    roots: z.array(z.strictObject({ rootId: z.string().min(1), severity: z.enum(["critical", "high", "medium", "low", "unknown"]), businessRule: z.string().min(1), trigger: z.string().min(1), rootCause: z.string().min(1), consequence: z.string().min(1), paths: z.array(z.string()).min(1) })),
   })).length(3),
 })
 export type FamilyTruth = z.infer<typeof truthSchema>
@@ -50,7 +50,7 @@ export async function readFamilyTruth(family: EvalFamily): Promise<FamilyTruth> 
 
 export function parseFamilyTruth(family: EvalFamily, value: unknown): FamilyTruth {
   const truth = truthSchema.parse(value)
-  if (truth.familyId !== family.familyId || truth.suite !== family.suite || truth.cases.some((entry) => !family.cases.some(({ caseId }) => caseId === entry.caseId)) || new Set(truth.cases.map(({ caseId }) => caseId)).size !== 3 || truth.cases.some((entry) => entry.expected === "defect" && entry.roots.length === 0)) throw new Error("truth does not match the fixed family")
+  if (truth.familyId !== family.familyId || truth.suite !== family.suite || truth.cases.some((entry) => !family.cases.some(({ caseId }) => caseId === entry.caseId)) || new Set(truth.cases.map(({ caseId }) => caseId)).size !== 3 || truth.cases.some((entry) => entry.caseKind === "defect" && entry.roots.length === 0)) throw new Error("truth does not match the fixed family")
   return truth
 }
 

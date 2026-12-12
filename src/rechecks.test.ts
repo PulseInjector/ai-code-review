@@ -121,3 +121,15 @@ test.each(["headers", "stream"])("the installed SDK retries stalled %s within pe
     expect(attempts[2]?.deadlineEpochMs).toBeGreaterThan(attempts[1]?.deadlineEpochMs ?? Number.POSITIVE_INFINITY)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 15_000)
+
+test("blind recheck validation keeps unknown-model and unknown-not-run distinct",async()=>{
+ const root=await mkdtemp(join(tmpdir(),"blind-recheck-unknown-"))
+ try{
+  await mkdir(join(root,"head"));await writeFile(join(root,"head/Service.java"),"return null;\n")
+  const due=[finding(1),finding(2)],validation={snapshot,deletedAnchors:[],changedHeadPaths:[],includedFiles:[{side:"head" as const,path:"Service.java"}]}
+  const results=await validateRecheckValue({results:[{findingId:due[0]!.id,trackingRevision:0,snapshot,verdict:"unknown",reason:"Current evidence is insufficient.",evidence:[]}]},due,snapshot,validation,root)
+  const complete=completeRechecks(due,results,snapshot)
+  expect(complete.map(r=>r.code.kind==="unknown"?r.code.notRun:null)).toEqual([false,true])
+  expect(complete.map(r=>r.code.kind==="unknown"?r.code.lastConclusive:null)).toEqual(due.map(f=>f.evidence))
+ }finally{await rm(root,{recursive:true,force:true})}
+})

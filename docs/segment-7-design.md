@@ -1,8 +1,9 @@
 # Segment 7 design: evaluation core, follow-up experiments, and external benchmarks
 
-Status: draft on `feat/segment-6`, pending design review. Implementation starts
-after Segment 6 acceptance. This document defines the target evaluation contract
-and the evidence needed to accept it. It does not report new benchmark results.
+Status: C1 implemented and deterministic checkpoint checks passed on
+`feat/segment-7`, based on merged Segment 6 at
+`2f57a77`. C2 and its live pilots remain pending. The checkpoint record below
+separates deterministic checks from live benchmark evidence.
 
 ## 1. Inherited baseline and proposed change
 
@@ -101,10 +102,11 @@ one JSON summary. Progress and sanitized errors use standard error.
 | --- | --- |
 | `src/eval.ts` | CLI dispatch, execution, journal reads and writes, adapter selection, sealing, and report export. It never trusts an exported metric file as comparison input. |
 | `src/eval-metrics.ts` | Pure scoring, exact rational aggregation, all comparison gates, and deterministic rendering data. It accepts validated normalized records only. |
-| Proposed `src/eval-contracts.ts` | Current strict schemas, normalized types, metric applicability, sealed bundles, and report schemas. It has no side effects. |
-| Proposed `src/eval-internal.ts` | Internal schedule normalization, adjudication DAG resolution, truth binding, and follow-up records. Untrusted journals become validated normalized cases here. |
+| `src/eval-contracts.ts` | Current strict schemas, normalized types, metric applicability, sealed bundles, and report schemas. It has no side effects. |
+| `src/eval-internal.ts` | Internal schedule normalization, adjudication DAG resolution, truth binding, and follow-up records. Untrusted journals become validated normalized cases here. |
 | Proposed `src/eval-external.ts` | Dataset parsing, leakage removal, archive admission, fixed snapshot reconstruction, and locator normalization. External fields never bypass validation. |
 | Proposed `src/eval-locator.ts` | Pure maximum-cardinality, minimum-distance matching with deterministic tie-breaking. It emits proxy outcomes, not human truth. |
+| `src/eval-follow-up.ts` | Loads fixed prior cards and independently recorded later-snapshot classes. Only the prior finding enters model requests. |
 | `src/fixtures/java-eval.ts` | Internal fixture commits, tri-state case truth, severity labels, and family separation. |
 | `src/product-identity.ts` | Separate product-source identity and committed evaluation registry identity. |
 | `src/model-routing.ts` | Price table version 2 and secret-free route identity. |
@@ -274,6 +276,12 @@ arm output, or expected resolution. Human adjudicators inspect the later code
 independently and without model verdicts or route labels. The controller joins
 these two records only after they are fixed. Runs reuse production recheck
 validation and record real `rechecks` observations instead of empty arrays.
+Standard reviews and the full review arms execute follow-ups. Control A's
+`paired-a` and `full-a` arms declare discovery-only capability. Their follow-up
+axis is `NotApplicable(task-absent)`. Paired execution always runs the full arm's
+fixed tasks once, regardless of which logical arm is scheduled first. Its
+physical receipt stays shared while discovery-only logical usage omits
+verification and recheck work.
 
 ### 4.5 Five-stage monotone comparison
 
@@ -294,7 +302,13 @@ produce `not-comparable`.
 from the product hash. A committed registry separately covers evaluation code,
 fixtures, labels, dependencies and lockfile, matcher, and all allowed prompt
 and product variants. Both compared treatments reference the same preregistered
-registry. Their selected variant digests identify the one changed factor.
+registry. `evals/registry.json` binds the evaluator digest and the allowed
+variant digests. `scripts/freeze-eval-registry.ts` refreshes this manifest before
+an experiment. Commit the manifest before model work. Preflight reports
+unregistered treatments. Diagnostic runs can preserve their observations, but
+Stage 0 rejects their promotion comparisons. The treatment factors include
+`verification-policy` for the discovery-only and verified Control A arms;
+Control B selects its actual arm discovery policy. Their selected variant digests identify the one changed factor.
 This separates a shared experiment registry from the selected prompt treatment,
 so a prompt experiment need not pretend that its prompt bytes are identical.
 Unexpected source, fixture, or dependency changes fail attribution.
@@ -338,7 +352,8 @@ Tests permute repeat indices and schedule order without changing a verdict.
 The fixed guardrail order is critical deterministic loss, severity-stratified
 high recall, grounded validity, clean quietness, recheck fidelity,
 `verificationFalseKillRate`, and per-case regression tails. The config freezes
-each margin and the sequence before execution. A failed earlier guardrail stops
+each margin and the sequence before execution. The follow-up guard also checks
+`falseAddressedRate`, so improved addressed accuracy cannot hide unsafe closures. A failed earlier guardrail stops
 promotion. A missing required bound produces `inconclusive`.
 
 The non-inferiority decision uses the preregistered one-sided uncertainty bound,
@@ -370,10 +385,17 @@ latency superiority only. No qualifying improvement returns `keep-baseline`.
 
 A repeated snapshot is not an independent family. Correlated PRs share a family
 cluster. Exact sign-flip inference uses family-level paired differences and an
-exact enumeration or exact counting method. If the configured computation bound
+exact counting method. Equal absolute effects share binomial counts. The
+registered computation limit bounds the product of those group state counts. If the configured computation bound
 cannot produce an exact result, the gate is unavailable. It does not silently
 substitute an approximate test. The pre-run MDE check uses prior or pilot data,
-never the held-out candidate outcomes. A failed MDE check prevents confirmed
+never the held-out candidate outcomes. C1 uses the preregistered pilot-family
+sample variance and a conservative one-sided Cantelli criterion. With `N`
+families, target effect `d`, and pilot variance `v`, its estimated power lower
+bound is `N*d^2 / (4*v + N*d^2)`. The check requires this bound to reach both
+`1-alpha` and the registered minimum power. The estimate assumes that the pilot
+variance represents the new family population. Missing pilot data fails this
+check. Preflight reports the same calculation used by comparison. A failed MDE check prevents confirmed
 promotion. Smaller or already observed suites retain provisional scope.
 
 `ComparisonReport` has `comparisonSchemaVersion: 1`, `verdict`, `promotionTier`,
@@ -618,3 +640,44 @@ and dependent tests. C1 closes with full tests green and real recheck execution
 in place, leaving no stub intermediate checkpoint. C2 adds
 `externalSnapshotSchema` version 1 and external pilot evidence without modifying
 any C1 schema or introducing a legacy decoder.
+
+
+## 12. C1 checkpoint record
+
+C1 replaces the old scoring engine and its callers in one change. The internal
+controller seals normalized records from immutable journals. Report exports use
+canonical JSON, and comparison never accepts an exported metric summary as its
+input. Config, batch, observation, metrics, comparison, prices, catalog, and
+truth use the target versions in Section 4.2.
+
+The 34 matrix rows are executable table-driven tests in
+`src/eval-metrics.test.ts`. Additional tests cover exact threshold boundaries,
+completion-invariant vetoes, unsafe addressed predictions, verification false
+kills, and strict old-version rejection. The scripted follow-up journey in
+`src/eval.test.ts` drives production recheck validation on persisting and fixed
+snapshots. Unknown results and invalid citations retain their scheduled class
+denominators. The existing SDK recheck journey in `src/rechecks.test.ts` remains
+a separate check of fresh runtime sessions and batching.
+
+The catalog records both the historical acceptance truth digest and its current
+schema representation as already observed. The audit receipt prevents a schema
+change from creating a new holdout. Existing acceptance families therefore
+cannot establish confirmed promotion.
+
+C1 deterministic checkpoint checks passed on 2026-12-12:
+
+| Check | Result |
+| --- | --- |
+| `bun run verify doctor` | Passed on the main-derived baseline. |
+| Before-cutover eval tests | 61 passed, 0 failed. |
+| `bun run typecheck` | Passed, including import-boundary checks. |
+| Full `bun test` | 825 passed, 0 failed, including all 34 matrix rows and the blind follow-up journey. |
+| `bun run verify --area cli --area java --area runtime --area orchestration` | All six checks passed. Runtime tests: 157 passed. Orchestration tests: 30 passed. |
+| Canonical journal replay | Scripted report reconstruction is byte-identical. |
+| `git diff --check` | Passed. |
+
+A regression test first reproduced a multi-root ordering failure at the seal
+boundary, then passed after both frozen and normalized roots used canonical
+ordering. Verification logs and generated run evidence remain outside commits.
+C1 has no new live model comparison or external benchmark result. C2 owns the
+external adapters, source pilots, and separate live segment acceptance.

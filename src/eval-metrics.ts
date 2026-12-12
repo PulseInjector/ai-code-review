@@ -1,241 +1,977 @@
-import { usageTotals } from "./usage"
-import { discoveryPolicySchema } from "./orchestration"
-import { modelRoutingSchema, priceTableSchema, lookupModelPrice } from "./model-routing"
-import { z } from "zod"
-import { hashJson } from "./canonical-json"
-import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema } from "./history-wire"
-import { digestSchema, instantSchema } from "./identity"
+import { canonicalJson, hashJson } from "./canonical-json"
+import { lookupModelPrice } from "./model-routing"
+import { tokenCategories, usageTotals } from "./usage"
+import {
+  metricReportSchema,
+  comparisonReportSchema,
+  factors,
+  sealedBodySchema,
+  sealedEvaluationSchema,
+  type Attempt,
+  type FrozenBatch,
+  type ComparisonReport,
+  type Metric,
+  type NormalizedEvaluationCase,
+  type Occurrence,
+  type Rational,
+  type SealedEvaluation,
+  type Severity
+} from "./eval-contracts"
 
-export const armSchema = z.enum(["standard", "paired-a", "paired-b", "full-a", "full-b", "monolithic", "forced-specialists", "tiered-specialists"])
-export const evalConfigSchema = z.strictObject({
-  schemaVersion: z.literal(2), discovery: discoveryPolicySchema, experiment: z.enum(["standard", "control-a-paired", "control-a-full-flow", "control-b"]), repeats: z.int().min(3).max(20),
-  rules: z.strictObject({ minPrecisionGain: z.number().min(0).max(1), maxRecallDrop: z.literal(0), maxWallRatio: z.number().positive(), maxTokenRatio: z.number().positive() }),
-}).refine((config) => config.experiment === "standard" || config.discovery.kind === "monolithic", "control experiments fix their discovery policies")
-export const pricesSchema = priceTableSchema
-const rootSchema = z.strictObject({ rootId: z.string(), impact: z.literal("high-functional"), businessRule: z.string(), trigger: z.string(), rootCause: z.string(), consequence: z.string(), paths: z.array(z.string()) })
-export const slotSchema = z.strictObject({ observationId: digestSchema, caseId: z.string(), familyId: z.string(), repeat: z.int().positive(), arm: armSchema, normal: z.boolean(), roots: z.array(rootSchema), baseSha: z.string(), headSha: z.string() })
-export const frozenBatchSchema = z.strictObject({
-  schemaVersion: z.literal(3), batchId: z.uuidv4(), at: instantSchema, suite: z.enum(["dev", "acceptance"]),
-  viewsDirectory: z.string().startsWith("/"),
-  truthDigest: digestSchema, config: evalConfigSchema, configDigest: digestSchema, prices: pricesSchema,
-  schedule: z.array(slotSchema).min(1),
-  provenance: z.strictObject({ gitRevision: z.string(), dirtyWorktree: z.boolean(), programDigest: digestSchema, promptDigests: z.strictObject({ discovery: digestSchema, verification: digestSchema }), routing: modelRoutingSchema, registryDigest: digestSchema, budgetPolicy: z.literal("segment-3-budget-v1"), acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"]) }),
-}).refine((batch) => new Set(batch.schedule.map(({ observationId }) => observationId)).size === batch.schedule.length && batch.configDigest === hashJson(batch.config), "invalid frozen schedule or config digest")
-export const observationBodySchema = z.strictObject({
-  batchId: z.uuidv4(), observationId: digestSchema, at: instantSchema, physicalRunId: z.uuidv4(),
-  status: z.enum(["complete", "partial", "budget-truncated", "failed", "skipped"]), failureCode: z.string().nullable(),
-  candidates: z.array(historyCandidateSchema), verifications: z.array(historyVerificationSchema), displayedIds: z.array(z.string()), duplicateIds: z.array(z.string()), cappedIds: z.array(z.string()), candidateCap: z.array(historyCandidateSchema),
-  candidateDigest: digestSchema, wallMs: z.number().nonnegative(), sessionWorkMs: z.number().nonnegative(), stages: z.array(z.strictObject({ stage: z.string(), ms: z.number().nonnegative() })),
-  usage: historyUsageSchema, physicalUsage: historyUsageSchema,
-  evidence: z.json(),
-  rechecks: z.array(z.strictObject({ actual: z.enum(["persists", "addressed"]), predicted: z.enum(["persists", "addressed", "unknown-model", "unknown-not-run"]) })),
-})
-export const observationSchema = observationBodySchema.extend({ digest: digestSchema }).refine(({ digest, ...body }) => digest === hashJson(body) && body.candidateDigest === hashJson(body.candidates) && new Set([...body.candidates, ...body.candidateCap].map(({ id }) => id)).size === body.candidates.length + body.candidateCap.length && body.displayedIds.every((id) => body.candidates.some((candidate) => candidate.id === id)), "observation digest or candidates mismatch")
-export const judgementSchema = z.strictObject({
-  judgementId: z.uuidv4(), batchId: z.uuidv4(), observationId: digestSchema, observationDigest: digestSchema,
-  candidateId: z.string(), predecessors: z.array(z.uuidv4()), decision: z.enum(["tp", "fp", "undecidable"]), rootId: z.string().nullable(), knownInFrozenTruth: z.boolean(),
-  actor: z.string().min(1), reason: z.string().min(1), at: instantSchema,
-}).refine((value) => value.decision === "tp" ? value.rootId !== null : value.rootId === null && !value.knownInFrozenTruth, "only true positives bind a root")
-export type FrozenBatch = z.infer<typeof frozenBatchSchema>
-export type Observation = z.infer<typeof observationSchema>
-export type Judgement = z.infer<typeof judgementSchema>
-export type Arm = z.infer<typeof armSchema>
-export type Ratio = { kind: "value"; numerator: number; denominator: number; value: number; pending: 0 } | { kind: "na"; numerator: number; denominator: number; pending: number; reason: "zero-denominator" | "pending-adjudication" | "conflicting-adjudication" | "incomplete-evaluation" | "undecidable-adjudication" }
-export type Distribution = { kind: "empty" } | { kind: "observed"; count: number; min: number; median: number; max: number; values: number[] }
-export type Cost = { kind: "known"; currency: "USD"; amount: number; priceDates: string[] } | { kind: "unavailable"; reason: "missing-price" | "unknown-usage" }
-export function ratio(numerator: number, denominator: number, pending = 0, conflict = false, unavailable?: "incomplete-evaluation" | "undecidable-adjudication"): Ratio {
-  if (unavailable) return { kind: "na", numerator, denominator, pending, reason: unavailable }
-  if (conflict || pending || denominator === 0) return { kind: "na", numerator, denominator, pending, reason: conflict ? "conflicting-adjudication" : pending ? "pending-adjudication" : "zero-denominator" }
-  return { kind: "value", numerator, denominator, value: numerator / denominator, pending: 0 }
+const gcd = (a: bigint, b: bigint): bigint => (b === 0n ? (a < 0n ? -a : a) : gcd(b, a % b))
+export function rational(n: number | bigint, d: number | bigint = 1): Rational {
+  const a = BigInt(n),
+    b = BigInt(d)
+  if (b <= 0n) throw new Error("rational denominator must be positive")
+  const g = gcd(a, b)
+  return { numerator: String(a / g), denominator: String(b / g) }
 }
-export function distribution(values: number[]): Distribution {
-  if (!values.length) return { kind: "empty" }
-  const sorted = [...values].sort((a, b) => a - b), mid = Math.floor(sorted.length / 2)
-  return { kind: "observed", count: sorted.length, min: sorted[0]!, median: sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2, max: sorted.at(-1)!, values: [...values] }
+export const add = (a: Rational, b: Rational) =>
+  rational(
+    BigInt(a.numerator) * BigInt(b.denominator) + BigInt(b.numerator) * BigInt(a.denominator),
+    BigInt(a.denominator) * BigInt(b.denominator)
+  )
+export const negate = (a: Rational) => rational(-BigInt(a.numerator), BigInt(a.denominator))
+export const subtract = (a: Rational, b: Rational) => add(a, negate(b))
+export const multiply = (a: Rational, b: Rational) =>
+  rational(BigInt(a.numerator) * BigInt(b.numerator), BigInt(a.denominator) * BigInt(b.denominator))
+export const compareRational = (a: Rational, b: Rational) => {
+  const d = BigInt(a.numerator) * BigInt(b.denominator) - BigInt(b.numerator) * BigInt(a.denominator)
+  return d < 0n ? -1 : d > 0n ? 1 : 0
 }
-const subject = (value: Pick<Judgement, "observationId" | "candidateId">) => `${value.observationId}:${value.candidateId}`
-export function resolveJudgements(judgements: readonly Judgement[]) {
-  const ids = new Map<string, Judgement>()
-  for (const judgement of judgements) {
-    const previous = ids.get(judgement.judgementId)
-    if (previous && hashJson(previous) !== hashJson(judgement)) throw new Error("conflicting judgement ID")
-    ids.set(judgement.judgementId, judgement)
-  }
-  const visit = (value: Judgement, visiting: Set<string>) => {
-    if (visiting.has(value.judgementId)) throw new Error("cyclic judgement predecessors")
-    for (const id of value.predecessors) {
-      const parent = ids.get(id)
-      if (!parent || subject(parent) !== subject(value) || parent.batchId !== value.batchId || parent.observationDigest !== value.observationDigest) throw new Error("invalid judgement predecessor")
-      visit(parent, new Set([...visiting, value.judgementId]))
-    }
-  }
-  for (const judgement of ids.values()) visit(judgement, new Set())
-  const superseded = new Set([...ids.values()].flatMap(({ predecessors }) => predecessors))
-  const tips = new Map<string, Judgement[]>()
-  for (const judgement of ids.values()) if (!superseded.has(judgement.judgementId)) tips.set(subject(judgement), [...tips.get(subject(judgement)) ?? [], judgement])
-  return tips
+const mean = (v: Rational[]) => multiply(v.reduce(add, rational(0)), rational(1, v.length))
+export const applicable = (value: Rational): Metric => ({ kind: "applicable", value })
+export const unavailable = (reason: string): Metric => ({ kind: "unavailable", reason })
+export const notApplicable = (reason: string): Metric => ({ kind: "not-applicable", reason })
+const ratio = (n: number, d: number, reason = "no-claims"): Metric =>
+  d ? applicable(rational(n, d)) : unavailable(reason)
+const macro = (v: Metric[], absent: string): Metric => {
+  const values = v.flatMap((m) => (m.kind === "applicable" ? [m.value] : []))
+  return values.length ? applicable(mean(values)) : (v.find((m) => m.kind === "unavailable") ?? notApplicable(absent))
 }
-
-export function computeMetrics(batch: FrozenBatch, observations: readonly Observation[], judgements: readonly Judgement[], arm?: Arm) {
-  const schedule = batch.schedule.filter((slot) => arm === undefined || slot.arm === arm)
-  const byId = new Map(observations.map((observation) => [observation.observationId, observation]))
-  const tips = resolveJudgements(judgements)
-  const counts = { scheduled: schedule.length, complete: 0, partial: 0, budgetTruncated: 0, failed: 0, skipped: 0, unfinished: 0 }
-  const losses = { executionFailed: 0, budgetTruncated: 0, discoveryMiss: 0, candidateCap: 0, candidateCapClaims: 0, verificationReject: 0, verificationUnknown: 0, displayDedup: 0, publishCap: 0, pending: 0 }
-  let tp = 0, fp = 0, fn = 0, knownFound = 0, knownTotal = 0, pending = 0, pendingRoots = 0, unresolvedClaims = 0, conflicts = false, novel = 0, undecidable = 0, repeated = 0, falseKills = 0, discoveredTrue = 0, normalTotal = 0, normalAlerts = 0, normalPending = 0, normalIncomplete = 0, normalUndecidable = 0, displayedUndecidable = 0, undecidableRoots = 0
-  let persistsTotal = 0, persistsCorrect = 0, addressedTotal = 0, addressedCorrect = 0, unknownModel = 0, unknownNotRun = 0
-  const walls: number[] = [], works: number[] = [], spread: number[] = [], stages = new Map<string, number[]>(), physical = new Map<string, Observation>()
-  const highMisses: string[] = []
-  for (const slot of schedule) {
-    knownTotal += slot.roots.length
-    if (slot.normal) normalTotal++
-    const observation = byId.get(slot.observationId)
-    if (!observation) { counts.unfinished++; if (slot.normal) { normalPending++; normalIncomplete++ }; fn += slot.roots.length; losses.executionFailed += slot.roots.length; highMisses.push(...slot.roots.map(({ rootId }) => `${slot.caseId}:${slot.repeat}:${rootId}`)); continue }
-    if (observation.status === "budget-truncated") counts.budgetTruncated++
-    else counts[observation.status]++
-    walls.push(observation.wallMs); works.push(observation.sessionWorkMs)
-    for (const stage of observation.stages) stages.set(stage.stage, [...stages.get(stage.stage) ?? [], stage.ms])
-    physical.set(observation.physicalRunId, observation)
-    const totals = usageTotals(observation.usage)
-    if (totals) spread.push(totals.inputTokens + totals.outputTokens)
-    for (const recheck of observation.rechecks) {
-      if (recheck.actual === "persists") { persistsTotal++; if (recheck.predicted === "persists") persistsCorrect++ }
-      else { addressedTotal++; if (recheck.predicted === "addressed") addressedCorrect++ }
-      if (recheck.predicted === "unknown-model") unknownModel++
-      if (recheck.predicted === "unknown-not-run") unknownNotRun++
-    }
-    const cappedRoots = new Set<string>(), displayedRoots = new Set<string>(), discoveredRoots = new Set<string>(), rejectedRoots = new Set<string>(), unknownRoots = new Set<string>()
-    let unresolved = 0, undecided = 0, displayedUndecided = 0, wrong = false
-    for (const candidate of [...observation.candidates, ...observation.candidateCap]) {
-      const revisions = tips.get(`${observation.observationId}:${candidate.id}`) ?? []
-      if (revisions.length !== 1) { unresolved++; if (observation.displayedIds.includes(candidate.id)) pending++; if (revisions.length > 1) conflicts = true; continue }
-      const judgement = revisions[0]!
-      const displayed = observation.displayedIds.includes(candidate.id)
-      if (judgement.decision === "undecidable") { undecidable++; undecided++; if (displayed) { displayedUndecidable++; displayedUndecided++ }; continue }
-      if (judgement.decision === "fp") { if (displayed) { fp++; wrong = true }; continue }
-      const root = judgement.rootId!
-      if (observation.candidateCap.some(({ id }) => id === candidate.id)) { cappedRoots.add(root); continue }
-      discoveredRoots.add(root)
-      if (!displayed) {
-        const verification = observation.verifications.find(({ candidateId }) => candidateId === candidate.id)
-        if (observation.duplicateIds.includes(candidate.id)) losses.displayDedup++
-        else if (observation.cappedIds.includes(candidate.id)) losses.publishCap++
-        else if (verification?.decision === "reject") rejectedRoots.add(root)
-        else if (verification?.decision === "unknown" || !verification) unknownRoots.add(root)
+const order = <T>(values: readonly T[], key: (v: T) => string) =>
+  [...values].sort((a, b) => key(a).localeCompare(key(b)))
+function canonicalCases(cases: readonly NormalizedEvaluationCase[]) {
+  return order(cases, (c) => c.caseId).map((c) => ({
+    ...c,
+    supportedTasks: [...c.supportedTasks].sort(),
+    roots: order(c.roots, (r) => r.rootId),
+    attempts: order(c.attempts, (a) => a.observationId).map((a) => ({
+      ...a,
+      occurrences: order(a.occurrences, (o) => o.id),
+      materialLoss: order(a.materialLoss, (r) => r.rootId),
+      rechecks: order(a.rechecks, (r) => r.taskId)
+    }))
+  }))
+}
+export function sealEvaluation(raw: unknown): SealedEvaluation {
+  const body = sealedBodySchema.parse(raw)
+  const ids = new Set<string>(),
+    cases = new Set<string>(),
+    receipts = new Map<string, string>()
+  for (const c of body.cases) {
+    if (cases.has(c.caseId) || c.evidenceClass !== body.batch.evidenceClass)
+      throw new Error("conflicting normalized case identity")
+    cases.add(c.caseId)
+    for (const a of c.attempts) {
+      const slot = body.batch.schedule.find((s) => s.observationId === a.observationId)
+      if (
+        !slot ||
+        ids.has(a.observationId) ||
+        slot.caseId !== c.caseId ||
+        slot.familyId !== c.familyId ||
+        slot.arm !== a.arm ||
+        slot.repeat !== a.repeat ||
+        slot.caseKind !== c.caseKind ||
+        canonicalJson(order(slot.roots, (r) => r.rootId)) !== canonicalJson(order(c.roots, (r) => r.rootId)) ||
+        slot.baseSha !== c.snapshot.baseSha ||
+        slot.headSha !== c.snapshot.headSha
+      )
+        throw new Error("normalized schedule mismatch")
+      ids.add(a.observationId)
+      if (new Set(a.occurrences.map((o) => o.id)).size !== a.occurrences.length)
+        throw new Error("duplicate occurrence identity")
+      for (const o of a.occurrences) {
+        const d = o.disposition
+        if (d.kind === "known" && !c.roots.some((r) => r.rootId === d.rootId)) throw new Error("unknown frozen root")
       }
-      if (displayed) {
-        if (displayedRoots.has(root)) repeated++
-        else { displayedRoots.add(root); tp++; if (!judgement.knownInFrozenTruth) novel++ }
+      if (a.receipt) {
+        const signature = canonicalJson({
+          route: a.receipt.route,
+          physicalUsage: a.receipt.physicalUsage,
+          sessions: a.receipt.sessions
+        })
+        const previous = receipts.get(a.receipt.physicalRunId)
+        if (previous !== undefined && previous !== signature) throw new Error("physical-usage-conflict")
+        receipts.set(a.receipt.physicalRunId, signature)
       }
     }
-    discoveredTrue += discoveredRoots.size
-    const killedRoots = [...rejectedRoots].filter((root) => !displayedRoots.has(root))
-    falseKills += killedRoots.length; losses.verificationReject += killedRoots.length
-    losses.verificationUnknown += [...unknownRoots].filter((root) => !displayedRoots.has(root) && !rejectedRoots.has(root)).length
-    unresolvedClaims += unresolved
-    for (const root of slot.roots) {
-      if (displayedRoots.has(root.rootId)) knownFound++
-      else {
-        fn++; highMisses.push(`${slot.caseId}:${slot.repeat}:${root.rootId}`)
-        if (unresolved) { pendingRoots++; losses.pending++ }
-        else if (undecided) { undecidableRoots++; losses.pending++ }
-        else if (observation.status === "failed") losses.executionFailed++
-        else if (observation.status === "budget-truncated") losses.budgetTruncated++
-        else if (!discoveredRoots.has(root.rootId) && cappedRoots.has(root.rootId)) losses.candidateCap++
-        else if (!discoveredRoots.has(root.rootId)) losses.discoveryMiss++
+  }
+  if (ids.size !== body.batch.schedule.length) throw new Error("missing normalized scheduled slot")
+  if (body.arm !== null && !body.batch.schedule.some((s) => s.arm === body.arm))
+    throw new Error("unknown comparison arm")
+  const canonical = {
+    ...body,
+    batch: {
+      ...body.batch,
+      schedule: order(body.batch.schedule, (s) => s.observationId).map((s) => ({
+        ...s,
+        roots: order(s.roots, (r) => r.rootId)
+      }))
+    },
+    cases: canonicalCases(body.cases)
+  }
+  return sealedEvaluationSchema.parse({ ...canonical, inputsDigest: hashJson(canonical) })
+}
+function verifySeal(seal: SealedEvaluation) {
+  const { inputsDigest, ...body } = sealedEvaluationSchema.parse(seal)
+  const checked = sealEvaluation(body)
+  if (checked.inputsDigest !== inputsDigest) throw new Error("inputs-digest-mismatch")
+  return checked
+}
+const selectedCases = (s: SealedEvaluation) =>
+  s.cases
+    .map((c) => {
+      const attempts = c.attempts.filter((a) => s.arm === null || a.arm === s.arm)
+      return { ...c, attempts, supportedTasks: [...new Set(attempts.flatMap((a) => a.supportedTasks))].sort() }
+    })
+    .filter((c) => c.attempts.length)
+const rootKey = (caseId: string, rootId: string) => canonicalJson([caseId, rootId])
+const unresolved = (o: Occurrence) => o.disposition.kind === "pending" || o.disposition.kind === "undecidable"
+const knownRoot = (o: Occurrence, rootId: string) => o.disposition.kind === "known" && o.disposition.rootId === rootId
+const hit = (a: Attempt, rootId: string) => a.occurrences.some((o) => o.displayed && knownRoot(o, rootId))
+const possibleHit = (a: Attempt, rootId: string) =>
+  hit(a, rootId) || a.execution === "missing" || a.occurrences.some((o) => o.displayed && unresolved(o))
+const lossStages = [
+  "candidate-cap",
+  "verification-reject",
+  "verification-unknown",
+  "display-dedup",
+  "publication-cap"
+] as const
+function lossFor(a: Attempt, rootId: string): string | null {
+  if (hit(a, rootId)) return null
+  if (a.occurrences.some((o) => unresolved(o)))
+    return a.occurrences.some((o) => o.disposition.kind === "pending") ? "pending" : "undecidable"
+  const occurrences = a.occurrences.filter((o) => knownRoot(o, rootId))
+  for (const stage of [...lossStages].reverse()) if (occurrences.some((o) => o.stage === stage)) return stage
+  const material = a.materialLoss.find((m) => m.rootId === rootId)
+  if (material) return material.reason
+  if (["failed", "skipped", "missing"].includes(a.execution)) return "execution-unavailable"
+  if (a.execution !== "complete") return "material-incomplete"
+  return "discovery-miss"
+}
+const choose = (n: number, k: number): bigint => {
+  if (k > n) return 0n
+  let result = 1n
+  for (let i = 1; i <= k; i++) result = (result * BigInt(n - i + 1)) / BigInt(i)
+  return result
+}
+function capture(cases: NormalizedEvaluationCase[], severity?: Severity, k = 1): Metric {
+  const prs = cases
+    .filter((c) => c.caseKind === "defect")
+    .flatMap((c) => {
+      const roots = c.roots.filter((r) => severity === undefined || r.severity === severity)
+      if (!roots.length || !c.attempts.length) return []
+      if (c.attempts.length < k) return [notApplicable("insufficient-repeats")]
+      return [
+        applicable(
+          mean(
+            roots.map((r) =>
+              rational(choose(c.attempts.filter((a) => hit(a, r.rootId)).length, k), choose(c.attempts.length, k))
+            )
+          )
+        )
+      ]
+    })
+  if (prs.some((p) => p.kind === "not-applicable" && p.reason === "insufficient-repeats"))
+    return notApplicable("insufficient-repeats")
+  return macro(prs, severity ? "no-roots-in-stratum" : "no-defect-cases")
+}
+function ledger(a: Attempt) {
+  const displayed = order(
+      a.occurrences.filter((o) => o.displayed),
+      (o) => `${o.contentDigest}:${o.id}`
+    ),
+    credited = new Set<string>()
+  return displayed.map((o) => {
+    const d = o.disposition
+    if (d.kind === "known" || d.kind === "novel") {
+      const key = `${d.kind}:${d.rootId}`,
+        duplicate = credited.has(key)
+      credited.add(key)
+      return {
+        occurrenceId: o.id,
+        contentDigest: o.contentDigest,
+        disposition: duplicate
+          ? "duplicate_of_credited_root"
+          : d.kind === "known"
+            ? "confirmed_known"
+            : "confirmed_novel",
+        rootId: d.rootId,
+        duplicateKnown: duplicate && d.kind === "known"
       }
     }
-    losses.candidateCapClaims += observation.candidateCap.length
-    if (slot.normal) {
-      if (wrong) normalAlerts++
-      if (unresolved || observation.status !== "complete") normalPending++
-      if (observation.status !== "complete") normalIncomplete++
-      if (displayedUndecided) normalUndecidable++
+    return {
+      occurrenceId: o.id,
+      contentDigest: o.contentDigest,
+      disposition: d.kind === "false-positive" ? "false_positive" : d.kind,
+      rootId: null,
+      duplicateKnown: false
+    }
+  })
+}
+function quality(cases: NormalizedEvaluationCase[]) {
+  const rows = cases.flatMap((c) =>
+    c.attempts.map((a) => ({ caseId: c.caseId, observationId: a.observationId, cards: ledger(a) }))
+  )
+  const allCards = rows.flatMap((r) => r.cards),
+    count = (kind: string) => allCards.filter((c) => c.disposition === kind).length
+  const omittedValidity: { caseId: string; cards: number }[] = []
+  const validity = macro(
+    cases.map((c) => {
+      const cards = rows.filter((r) => r.caseId === c.caseId).flatMap((r) => r.cards)
+      const n = cards.filter((c) => c.disposition === "confirmed_known").length
+      const d = n + cards.filter((c) => c.duplicateKnown || c.disposition === "false_positive").length
+      if (!d) omittedValidity.push({ caseId: c.caseId, cards: cards.length })
+      return ratio(n, d)
+    }),
+    "no-claims"
+  )
+  const clean = cases.filter((c) => c.caseKind === "clean"),
+    defect = cases.filter((c) => c.caseKind === "defect")
+  const rechecks = cases.flatMap((c) => c.attempts.flatMap((a) => a.rechecks))
+  const persists = rechecks.filter((r) => r.actual === "persists"),
+    addressed = rechecks.filter((r) => r.actual === "addressed")
+  const persistsAcc = ratio(
+    persists.filter((r) => r.predicted === "persists").length,
+    persists.length,
+    "missing-persists-class"
+  )
+  const addressedAcc = ratio(
+    addressed.filter((r) => r.predicted === "addressed").length,
+    addressed.length,
+    "missing-addressed-class"
+  )
+  const hasRechecks = cases.some((c) => c.supportedTasks.includes("recheck"))
+  const recheckBalancedAccuracy = !hasRechecks
+    ? notApplicable("task-absent")
+    : persistsAcc.kind === "applicable" && addressedAcc.kind === "applicable"
+      ? applicable(mean([persistsAcc.value, addressedAcc.value]))
+      : unavailable("missing-recheck-class")
+  let falseKills = 0,
+    discovered = 0,
+    unknownVerification = false
+  const rootLosses = cases.flatMap((c) =>
+    c.attempts.flatMap((a) =>
+      c.roots.map((r) => ({
+        caseId: c.caseId,
+        rootId: r.rootId,
+        observationId: a.observationId,
+        reason: lossFor(a, r.rootId)
+      }))
+    )
+  )
+  for (const c of cases)
+    for (const a of c.attempts)
+      for (const r of c.roots) {
+        const occurrences = a.occurrences.filter((o) => knownRoot(o, r.rootId) && o.stage !== "candidate-cap")
+        if (occurrences.length) {
+          discovered++
+          if (!hit(a, r.rootId) && occurrences.some((o) => o.stage === "verification-unknown"))
+            unknownVerification = true
+          if (occurrences.every((o) => o.stage === "verification-reject") && !a.occurrences.some(unresolved))
+            falseKills++
+        }
+      }
+  const cleanTruthInvalidated = clean.some((c) =>
+    c.attempts.some((a) => a.occurrences.some((o) => o.disposition.kind === "novel"))
+  )
+  const cleanAttempts = clean.flatMap((c) => c.attempts),
+    defectAttempts = defect.flatMap((c) => c.attempts)
+  const distinct = new Map<string, string>()
+  for (const c of cases)
+    for (const a of c.attempts)
+      for (const o of a.occurrences.filter((o) => o.displayed)) {
+        const d = o.disposition
+        if (d.kind === "known" || d.kind === "novel") distinct.set(rootKey(c.caseId, d.rootId), "true")
+        else if (d.kind === "false-positive") distinct.set(rootKey(c.caseId, o.contentDigest), "false")
+      }
+  return {
+    capture: capture(cases),
+    severity: Object.fromEntries(
+      (["critical", "high", "medium", "low", "unknown"] as const).map((s) => [s, capture(cases, s)])
+    ),
+    severityPass: Object.fromEntries(
+      (["critical", "high", "medium", "low", "unknown"] as const).map((s) => [
+        s,
+        {
+          "1": capture(cases, s),
+          "3": capture(cases, s, 3),
+          n: macro(
+            defect.map((c) => capture([c], s, c.attempts.length)),
+            "no-roots-in-stratum"
+          )
+        }
+      ])
+    ),
+    pass: {
+      "1": capture(cases),
+      "3": capture(cases, undefined, 3),
+      n: macro(
+        defect.map((c) => capture([c], undefined, c.attempts.length)),
+        "no-defect-cases"
+      )
+    },
+    groundedValidity: validity,
+    pooledGroundedValidity: ratio(
+      count("confirmed_known"),
+      count("confirmed_known") + allCards.filter((c) => c.duplicateKnown).length + count("false_positive")
+    ),
+    omittedValidity,
+    augmentedValidity: ratio(count("confirmed_known") + count("confirmed_novel"), allCards.length),
+    distinctClaimPrecision: ratio([...distinct.values()].filter((d) => d === "true").length, distinct.size),
+    duplicateShare: ratio(count("duplicate_of_credited_root"), allCards.length),
+    novelConfirmedYield: ratio(
+      count("confirmed_novel"),
+      cases.reduce((n, c) => n + c.attempts.length, 0)
+    ),
+    silentDefectRate: defectAttempts.length
+      ? ratio(defectAttempts.filter((a) => !a.occurrences.some((o) => o.displayed)).length, defectAttempts.length)
+      : notApplicable("no-defect-cases"),
+    cleanQuietRate: cleanTruthInvalidated
+      ? unavailable("clean-truth-invalidated")
+      : macro(
+          clean.map((c) =>
+            ratio(
+              c.attempts.filter((a) => a.execution === "complete" && !a.occurrences.some((o) => o.displayed)).length,
+              c.attempts.length
+            )
+          ),
+          "no-clean-cases"
+        ),
+    cleanAlertBurden: clean.length
+      ? ratio(
+          cleanAttempts.reduce((n, a) => n + a.occurrences.filter((o) => o.displayed).length, 0),
+          cleanAttempts.length
+        )
+      : notApplicable("no-clean-cases"),
+    cleanUniqueAlertsPer100: clean.length
+      ? applicable(
+          rational(
+            new Set(cleanAttempts.flatMap((a) => a.occurrences.filter((o) => o.displayed).map((o) => o.contentDigest)))
+              .size * 100,
+            cleanAttempts.length
+          )
+        )
+      : notApplicable("no-clean-cases"),
+    maxCleanAlertSeverity: cleanAttempts.some((a) => a.occurrences.some((o) => o.displayed)) ? "unknown" : null,
+    recheckBalancedAccuracy,
+    recheck: {
+      persists: hasRechecks ? persistsAcc : notApplicable("task-absent"),
+      addressed: hasRechecks ? addressedAcc : notApplicable("task-absent"),
+      persistsCount: persists.length,
+      addressedCount: addressed.length,
+      falseAddressedRate: hasRechecks
+        ? ratio(persists.filter((r) => r.predicted === "addressed").length, persists.length, "missing-persists-class")
+        : notApplicable("task-absent"),
+      unknownShare: hasRechecks
+        ? ratio(rechecks.filter((r) => r.predicted.startsWith("unknown")).length, rechecks.length, "missing-rechecks")
+        : notApplicable("task-absent")
+    },
+    verificationFalseKillRate: unknownVerification
+      ? unavailable("unknown-verification")
+      : discovered
+        ? ratio(falseKills, discovered)
+        : notApplicable("no-discovered-true-roots"),
+    ledger: {
+      displayed: allCards.length,
+      confirmed_known: count("confirmed_known"),
+      confirmed_novel: count("confirmed_novel"),
+      duplicate_of_credited_root: count("duplicate_of_credited_root"),
+      duplicate_known: allCards.filter((c) => c.duplicateKnown).length,
+      false_positive: count("false_positive"),
+      undecidable: count("undecidable"),
+      pending: count("pending"),
+      rows
+    },
+    pooledCapture: {
+      captured: rootLosses.filter((r) => r.reason === null).length,
+      scheduled: rootLosses.length,
+      ratio: rootLosses.length
+        ? ratio(rootLosses.filter((r) => r.reason === null).length, rootLosses.length)
+        : notApplicable("no-defect-cases")
+    },
+    claimSuppressions: Object.fromEntries(
+      lossStages.map((stage) => [
+        stage,
+        cases.reduce(
+          (n, c) =>
+            n +
+            c.attempts.reduce((n, a) => n + a.occurrences.filter((o) => !o.displayed && o.stage === stage).length, 0),
+          0
+        )
+      ])
+    ),
+    rootLosses,
+    cleanTruthInvalidated
+  }
+}
+export function computeMetrics(input: SealedEvaluation) {
+  const seal = verifySeal(input),
+    cases = selectedCases(seal),
+    attempts = cases.flatMap((c) => c.attempts)
+  const endToEnd = quality(cases),
+    perProtocol = quality(
+      cases
+        .map((c) => ({ ...c, attempts: c.attempts.filter((a) => a.execution === "complete") }))
+        .filter((c) => c.attempts.length)
+    )
+  const physical = new Map(attempts.flatMap((a) => (a.receipt ? [[a.receipt.physicalRunId, a.receipt] as const] : [])))
+  let cost = rational(0),
+    missingPrice = false,
+    unknownUsage = false,
+    settledInput = 0,
+    settledOutput = 0
+  const priceDates = new Set<string>()
+  for (const receipt of physical.values()) {
+    const usage = seal.arm === null ? receipt.physicalUsage : receipt.logicalUsage,
+      totals = usageTotals(usage)
+    if (!totals) {
+      unknownUsage = true
+      continue
+    }
+    settledInput += totals.inputTokens
+    settledOutput += totals.outputTokens
+    const single = receipt.route.discovery.id === receipt.route.verification.id
+    const sessions = single
+      ? [{ modelId: receipt.route.discovery.id, usage }]
+      : receipt.sessions.filter((s) => seal.arm !== "paired-a" || s.name.startsWith("discover"))
+    if (
+      !single &&
+      (sessions.length === 0 ||
+        tokenCategories.some(
+          (k) =>
+            usage.kind !== "known" ||
+            sessions.some((s) => s.usage.kind !== "known" || s.usage[k] === null || s.usage.missing[k]) ||
+            sessions.reduce((n, s) => n + (s.usage.kind === "known" ? (s.usage[k] ?? 0) : 0), 0) !== usage[k]
+        ))
+    ) {
+      unknownUsage = true
+      continue
+    }
+    for (const session of sessions) {
+      if (session.usage.kind !== "known" || !usageTotals(session.usage)) {
+        unknownUsage = true
+        continue
+      }
+      const price = lookupModelPrice(
+        seal.batch.prices,
+        {
+          providerId: receipt.route.discovery.providerId,
+          modelId: session.modelId,
+          endpoint: receipt.route.discovery.endpoint
+        },
+        seal.batch.at.slice(0, 10)
+      )
+      if (!price) {
+        missingPrice = true
+        continue
+      }
+      priceDates.add(price.effectiveDate)
+      for (const k of tokenCategories)
+        cost = add(cost, rational(BigInt(session.usage[k] ?? 0) * BigInt(price.microUsdPerMillion[k]), 1_000_000n))
     }
   }
-  let input = 0, output = 0, unknownRuns = 0, amount = 0, missingPrice = false
-  let logicalInput = 0, logicalOutput = 0, logicalUnknown = 0
-  for (const slot of schedule) {
-    const observation = byId.get(slot.observationId)
-    const totals = observation ? usageTotals(observation.usage) : null
-    if (!totals) logicalUnknown++
-    else { logicalInput += totals.inputTokens; logicalOutput += totals.outputTokens }
+  const counts = {
+    scheduled: attempts.length,
+    complete: attempts.filter((a) => a.execution === "complete").length,
+    failed: attempts.filter((a) => a.execution === "failed").length,
+    unfinished: attempts.filter((a) => a.execution === "missing").length,
+    partial: attempts.filter((a) => a.execution === "partial" || a.execution === "budget-truncated").length,
+    skipped: attempts.filter((a) => a.execution === "skipped").length
   }
-  const priceDates = new Set<string>(), byModel: Record<string, { input: number; output: number }> = {}
-  for (const observation of physical.values()) {
-    const usage = arm === undefined ? observation.physicalUsage : observation.usage
-    const totals = usageTotals(usage)
-    if (!totals) { unknownRuns++; continue }
-    input += totals.inputTokens; output += totals.outputTokens
-    const routing = batch.provenance.routing
-    const singleModel = routing.discovery.id === routing.verification.id
-    const parsed = z.object({ sessions: z.array(z.object({ name: z.string(), modelId: z.string(), usage: historyUsageSchema })) }).safeParse(observation.evidence)
-    const sessions = parsed.success ? parsed.data.sessions.filter((session) => arm !== "paired-a" || session.name === "discover") : []
-    const attributed = singleModel ? [{ modelId: routing.discovery.id, usage }] : sessions
-    if (!singleModel && (sessions.some((session) => usageTotals(session.usage) === null) ||
-      sessions.reduce((sum, session) => sum + (usageTotals(session.usage)?.inputTokens ?? 0), 0) !== totals.inputTokens ||
-      sessions.reduce((sum, session) => sum + (usageTotals(session.usage)?.outputTokens ?? 0), 0) !== totals.outputTokens)) { unknownRuns++; continue }
-    for (const session of attributed) {
-      const sessionTotals = usageTotals(session.usage)
-      if (!sessionTotals) continue
-      const key = `${routing.discovery.providerId}/${session.modelId}`
-      byModel[key] = { input: (byModel[key]?.input ?? 0) + sessionTotals.inputTokens, output: (byModel[key]?.output ?? 0) + sessionTotals.outputTokens }
-      const price = lookupModelPrice(batch.prices, { providerId: routing.discovery.providerId, modelId: session.modelId }, batch.at.slice(0, 10))
-      if (!price) missingPrice = true
-      else { amount += (sessionTotals.inputTokens * price.inputPerMillion + sessionTotals.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
-    }
-  }
-  const cost: Cost = unknownRuns || logicalUnknown || counts.unfinished ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }
-  const inputsDigest = hashJson({ batch, observations: [...observations].sort((a, b) => a.observationId.localeCompare(b.observationId)), judgements: [...judgements].sort((a, b) => a.judgementId.localeCompare(b.judgementId)), arm: arm ?? null })
-  const version: "metrics-v3" = "metrics-v3"
-  return { version, inputsDigest, counts, precision: ratio(tp, tp + fp, pending, conflicts, displayedUndecidable ? "undecidable-adjudication" : undefined), recall: ratio(knownFound, knownTotal, pendingRoots, conflicts, undecidableRoots ? "undecidable-adjudication" : undefined), normalFalseAlertRate: ratio(normalAlerts, normalTotal, normalPending, conflicts, normalIncomplete ? "incomplete-evaluation" : normalUndecidable ? "undecidable-adjudication" : undefined), truePositives: tp, falsePositives: fp, falseNegatives: fn, pendingKnownRoots: pendingRoots, novelConfirmedRoots: novel, undecidableClaims: undecidable, displayedUndecidable, repeatedFeedback: repeated, falseKills: ratio(falseKills, discoveredTrue, unresolvedClaims, conflicts, undecidable ? "undecidable-adjudication" : undefined), pendingAdjudications: unresolvedClaims, losses, highMisses,
-    recheck: { persists: ratio(persistsCorrect, persistsTotal), addressed: ratio(addressedCorrect, addressedTotal), unknownShare: ratio(unknownModel + unknownNotRun, persistsTotal + addressedTotal), unknownModel, unknownNotRun },
-    duration: { wallMs: distribution(walls), sessionWorkMs: distribution(works), stages: [...stages].map(([stage, values]) => ({ stage, distribution: distribution(values) })) }, tokens: { settledInput: input, settledOutput: output, unknownRuns, logicalInput, logicalOutput, logicalUnknown, accounting: arm === undefined ? "physical-runs" : "logical-arm", byModel, spread: distribution(spread) }, cost }
+  const pendingAdjudications = attempts.reduce(
+    (n, a) => n + a.occurrences.filter((o) => o.disposition.kind === "pending").length,
+    0
+  )
+  const undecidable = attempts.reduce(
+    (n, a) => n + a.occurrences.filter((o) => o.disposition.kind === "undecidable").length,
+    0
+  )
+  const occurrences = attempts.reduce((n, a) => n + a.occurrences.length, 0)
+  return metricReportSchema.parse({
+    version: "metrics-v4",
+    inputsDigest: seal.inputsDigest,
+    evidenceClass: seal.batch.evidenceClass,
+    counts,
+    completionRate: ratio(counts.complete, counts.scheduled),
+    endToEnd: {
+      ...endToEnd,
+      completionRate: ratio(counts.complete, counts.scheduled),
+      attemptDenominator: counts.scheduled
+    },
+    perProtocol: {
+      ...perProtocol,
+      completionRate: ratio(counts.complete, counts.scheduled),
+      attemptDenominator: counts.complete
+    },
+    pendingAdjudications,
+    undecidableShare: occurrences ? ratio(undecidable, occurrences) : applicable(rational(0)),
+    tokens: {
+      settledInput,
+      settledOutput,
+      unknownRuns: [...physical.values()].filter((r) => !usageTotals(r.physicalUsage)).length,
+      physicalRuns: physical.size,
+      logicalObservations: attempts.length
+    },
+    cost:
+      unknownUsage || attempts.some((a) => !a.receipt)
+        ? unavailable("unknown-usage")
+        : missingPrice || !physical.size
+          ? unavailable("missing-price")
+          : applicable(cost),
+    costUnit: "micro-USD",
+    priceDates: [...priceDates].sort(),
+    timing: attempts.map((a) => ({ observationId: a.observationId, wallMs: a.receipt?.wallMs ?? null }))
+  })
 }
 export type MetricReport = ReturnType<typeof computeMetrics>
-export function compareControlB(batch: FrozenBatch, observations: readonly Observation[], judgements: readonly Judgement[]) {
-  if (batch.config.experiment !== "control-b") return []
-  const project = (arm: Arm) => ({
-    batch: { ...batch, schedule: batch.schedule.filter((slot) => slot.arm === arm).map((slot) => ({ ...slot, arm: "standard" as const })) },
-    metrics: computeMetrics(batch, observations, judgements, arm),
-  })
-  return (["forced-specialists", "tiered-specialists"] as const).map((arm) => ({ arm, ...compareMetrics(project("monolithic"), project(arm)) }))
+
+const shape = (s: SealedEvaluation) =>
+  selectedCases(s)
+    .map((c) => ({
+      ...c,
+      attempts: c.attempts.length,
+      source: c.source,
+      roots: c.roots,
+      supportedTasks: c.supportedTasks
+    }))
+    .map(({ caseId, familyId, snapshot, caseKind, roots, attempts, supportedTasks }) => ({
+      caseId,
+      familyId,
+      snapshot,
+      caseKind,
+      roots,
+      attempts,
+      supportedTasks
+    }))
+const variants = (s: SealedEvaluation) => ({
+  code: s.batch.provenance.programDigest,
+  "discovery-prompt": s.batch.provenance.promptDigests.discovery,
+  "verification-prompt": s.batch.provenance.promptDigests.verification,
+  routing: hashJson(s.batch.provenance.routing),
+  "discovery-policy": hashJson(
+    s.batch.config.experiment === "control-b" && s.arm === "forced-specialists"
+      ? { kind: "forced-specialists" }
+      : s.batch.config.experiment === "control-b" && s.arm === "tiered-specialists"
+        ? { kind: "tiered-specialists", classifierVersion: "scope-v1" }
+        : s.batch.config.discovery
+  ),
+  "verification-policy": hashJson(s.arm === "full-a" || s.arm === "paired-a" ? "discovery-only" : "verified")
+})
+function metricDelta(a: Metric, b: Metric): Rational | null {
+  return a.kind === "applicable" && b.kind === "applicable" ? subtract(b.value, a.value) : null
 }
-type ComparisonFactor = "code" | "discovery-prompt" | "verification-prompt" | "routing" | "discovery-policy"
-export function compareMetrics(baseline: { batch: FrozenBatch; metrics: MetricReport }, candidate: { batch: FrozenBatch; metrics: MetricReport }) {
-  const a = baseline.metrics, b = candidate.metrics
-  const left = baseline.batch.provenance, right = candidate.batch.provenance
-  const changedFactors: ComparisonFactor[] = []
-  if (left.programDigest !== right.programDigest) changedFactors.push("code")
-  if (left.promptDigests.discovery !== right.promptDigests.discovery || left.registryDigest !== right.registryDigest) changedFactors.push("discovery-prompt")
-  if (left.promptDigests.verification !== right.promptDigests.verification) changedFactors.push("verification-prompt")
-  if (hashJson(left.routing) !== hashJson(right.routing)) changedFactors.push("routing")
-  if (hashJson(baseline.batch.config.discovery) !== hashJson(candidate.batch.config.discovery)) changedFactors.push("discovery-policy")
-  const decision = (kind: "promote" | "keep-baseline" | "inconclusive" | "not-comparable", reasons: string[]) => ({ decision: kind, baselineBatchId: baseline.batch.batchId, candidateBatchId: candidate.batch.batchId, changedFactors, changedCases: [...new Set([...a.highMisses, ...b.highMisses].filter((key) => a.highMisses.includes(key) !== b.highMisses.includes(key)))], reasons })
-  const shape = (batch: FrozenBatch) => batch.schedule.map(({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots }) => ({ caseId, familyId, repeat, arm, normal, baseSha, headSha, roots })).sort((x, y) => hashJson(x).localeCompare(hashJson(y)))
-  if (baseline.batch.suite !== candidate.batch.suite || baseline.batch.truthDigest !== candidate.batch.truthDigest || hashJson(shape(baseline.batch)) !== hashJson(shape(candidate.batch)) || hashJson(baseline.batch.config.rules) !== hashJson(candidate.batch.config.rules)) return decision("not-comparable", ["Suites, frozen truth, full evaluation inputs, and preregistered rules must match."])
-  if (left.dirtyWorktree || right.dirtyWorktree) return decision("not-comparable", ["Dirty worktree batches cannot establish a promotable comparison."])
-  if (baseline.batch.config.experiment !== candidate.batch.config.experiment || left.budgetPolicy !== right.budgetPolicy) return decision("not-comparable", ["Experiments and frozen budget policies must match."])
-  if (changedFactors.length > 1) return decision("not-comparable", [`Mixed factors cannot establish single-factor attribution: ${changedFactors.join(", ")}.`])
-  if ([a, b].some((value) => value.counts.unfinished > 0 || value.counts.failed > 0 || value.counts.budgetTruncated > 0 || value.counts.partial > 0 || value.counts.skipped > 0 || value.tokens.logicalUnknown > 0 || value.tokens.unknownRuns > 0)) return decision("inconclusive", ["Execution or logical/physical usage is incomplete; settled tokens are only a subtotal."])
-  if ([a, b].some((value) => value.normalFalseAlertRate.kind === "na" && value.normalFalseAlertRate.reason !== "zero-denominator")) return decision("inconclusive", ["Normal-case evaluation is incomplete, pending, conflicting, or undecidable."])
-  if ([a.precision, b.precision, a.recall, b.recall].some((value) => value.kind === "na") || a.pendingAdjudications || b.pendingAdjudications) return decision("inconclusive", ["Quality ratios have pending, conflicting, undecidable adjudications, or empty denominators."])
-  if (b.highMisses.some((key) => !a.highMisses.includes(key))) return decision("keep-baseline", ["The candidate introduces a high-impact functional miss."])
-  if (a.precision.kind !== "value" || b.precision.kind !== "value" || a.recall.kind !== "value" || b.recall.kind !== "value") return decision("inconclusive", ["Quality is unavailable."])
-  if (a.duration.wallMs.kind === "empty" || b.duration.wallMs.kind === "empty") return decision("inconclusive", ["Latency is unavailable."])
-  const rules = candidate.batch.config.rules
-  const normalA = a.normalFalseAlertRate.kind === "value" ? a.normalFalseAlertRate.value : 0
-  const normalB = b.normalFalseAlertRate.kind === "value" ? b.normalFalseAlertRate.value : 0
-  const total = (value: MetricReport) => value.tokens.settledInput + value.tokens.settledOutput
-  const aWall = a.duration.wallMs.median, bWall = b.duration.wallMs.median, aTokens = total(a), bTokens = total(b)
-  if (b.recall.value < a.recall.value || b.precision.value < a.precision.value || normalB > normalA || bWall > aWall * rules.maxWallRatio || bTokens > aTokens * rules.maxTokenRatio) return decision("keep-baseline", ["The candidate regresses quality or exceeds the frozen latency/token limits."])
-  const qualityGain = b.recall.value > a.recall.value || b.precision.value - a.precision.value > rules.minPrecisionGain || rules.minPrecisionGain === 0 && (b.precision.value > a.precision.value || normalB < normalA)
-  const efficiencyGain = rules.minPrecisionGain === 0 && b.recall.value === a.recall.value && b.precision.value === a.precision.value && (bWall < aWall || bTokens < aTokens)
-  if (!qualityGain && !efficiencyGain) return decision("keep-baseline", ["The candidate has no qualifying quality or efficiency improvement."])
-  return decision("promote", [qualityGain ? "The candidate improves quality without regression and meets the frozen resource limits." : "The candidate preserves quality with strictly lower latency or tokens within the frozen resource limits."])
+function seeded(seed: number) {
+  let state = seed >>> 0
+  return (n: number) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state % n
+  }
+}
+function percentile(values: Rational[], fraction: Rational, upper = false) {
+  const sorted = [...values].sort(compareRational)
+  const n = BigInt(sorted.length - 1) * BigInt(fraction.numerator),
+    d = BigInt(fraction.denominator)
+  const index = Number((n + (upper ? d - 1n : 0n)) / d)
+  return sorted[index]!
+}
+function endpoint(cases: NormalizedEvaluationCase[], key: string): Metric {
+  const q = quality(cases)
+  if (key === "highRecall") return q.severity.high ?? notApplicable("no-high-roots")
+  if (key === "groundedValidity") return q.groundedValidity
+  if (key === "cleanQuietRate") return q.cleanQuietRate
+  if (key === "recheckBalancedAccuracy") return q.recheckBalancedAccuracy
+  if (key === "verificationFalseKillRate") return q.verificationFalseKillRate
+  if (key === "falseAddressedRate") return q.recheck.falseAddressedRate
+  return q.capture
+}
+function bounds(a: SealedEvaluation, b: SealedEvaluation, key: string) {
+  const left = selectedCases(a),
+    right = selectedCases(b),
+    rules = b.batch.config.rules
+  const samples: Rational[] = [],
+    random = seeded(rules.seed)
+  const families = [...new Set(left.map((c) => c.familyId))].sort()
+  for (let i = 0; i < rules.resamples; i++) {
+    const chosen =
+      rules.scope === "family-clustered" ? families.map(() => families[random(families.length)]!) : families
+    const la: NormalizedEvaluationCase[] = [],
+      lb: NormalizedEvaluationCase[] = []
+    for (const f of chosen)
+      for (const c of left.filter((c) => c.familyId === f)) {
+        const d = right.find((d) => d.caseId === c.caseId)!
+        const sorted = (attempts: Attempt[]) =>
+          order(attempts, (x) => canonicalJson({ ...x, observationId: "", repeat: 0, receipt: null })).map((x) => x)
+        const ca = sorted(c.attempts),
+          cb = sorted(d.attempts)
+        la.push({ ...c, attempts: ca.map(() => ca[random(ca.length)]!) })
+        lb.push({ ...d, attempts: cb.map(() => cb[random(cb.length)]!) })
+      }
+    const delta = metricDelta(endpoint(la, key), endpoint(lb, key))
+    if (delta) samples.push(delta)
+  }
+  return samples.length === rules.resamples
+    ? { lower: percentile(samples, rules.alpha), upper: percentile(samples, subtract(rational(1), rules.alpha), true) }
+    : null
+}
+export function exactSignFlip(effects: Rational[], limit: number): Metric {
+  const groups = new Map<string, { effect: Rational; count: number }>()
+  for (const effect of effects) {
+    if (BigInt(effect.numerator) === 0n) continue
+    const absolute = rational(
+      BigInt(effect.numerator) < 0n ? -BigInt(effect.numerator) : BigInt(effect.numerator),
+      BigInt(effect.denominator)
+    )
+    const key = canonicalJson(absolute),
+      group = groups.get(key)
+    groups.set(key, { effect: absolute, count: (group?.count ?? 0) + 1 })
+  }
+  const entries = [...groups.values()]
+  if (entries.reduce((n, g) => n * (g.count + 1), 1) > limit) return unavailable("exact-computation-limit")
+  const observed = effects.reduce(add, rational(0))
+  let extremes = 0n
+  const visit = (index: number, sum: Rational, weight: bigint) => {
+    const group = entries[index]
+    if (!group) {
+      if (compareRational(sum, observed) >= 0) extremes += weight
+      return
+    }
+    for (let k = 0; k <= group.count; k++)
+      visit(index + 1, add(sum, multiply(group.effect, rational(2 * k - group.count))), weight * choose(group.count, k))
+  }
+  visit(0, rational(0), 1n)
+  return applicable(rational(extremes, 2n ** BigInt(entries.reduce((n, g) => n + g.count, 0))))
 }
 
-export function renderMetricSummary(metrics: MetricReport): string {
-  const show = (value: Ratio) => `${value.kind === "value" ? value.value.toFixed(4) : `N/A (${value.reason})`} [${value.numerator}/${value.denominator}; pending ${value.pending}]`
-  return `# Evaluation report\n\nInputs digest: \`${metrics.inputsDigest}\`.\n\nScheduled: ${metrics.counts.scheduled}. Complete: ${metrics.counts.complete}. Partial: ${metrics.counts.partial}. Budget truncated: ${metrics.counts.budgetTruncated}. Failed: ${metrics.counts.failed}. Unfinished: ${metrics.counts.unfinished}.\n\nPrecision: ${show(metrics.precision)}.\n\nKnown-defect recall: ${show(metrics.recall)}.\n\nNormal false-alert rate: ${show(metrics.normalFalseAlertRate)}.\n\nPending adjudications: ${metrics.pendingAdjudications}. Undecidable claims: ${metrics.undecidableClaims} (${metrics.displayedUndecidable} displayed).\n\nVerification false kills: ${show(metrics.falseKills)}.\n\nLosses: ${JSON.stringify(metrics.losses)}.\n\nSettled physical token subtotal: ${metrics.tokens.settledInput} input, ${metrics.tokens.settledOutput} output; ${metrics.tokens.unknownRuns} unknown runs.\n\nCost: ${metrics.cost.kind === "known" ? `${metrics.cost.amount} USD` : `unavailable (${metrics.cost.reason})`}.\n`
+export function mdePreflight(rules: FrozenBatch["config"]["rules"], families: number) {
+  const pilot = rules.mde.priorFamilyEffects,
+    pilotMean = pilot.length ? mean(pilot) : rational(0)
+  const variance =
+    pilot.length > 1
+      ? multiply(
+          pilot.map((v) => multiply(subtract(v, pilotMean), subtract(v, pilotMean))).reduce(add, rational(0)),
+          rational(1, pilot.length - 1)
+        )
+      : null
+  const signal = multiply(rational(families), multiply(rules.mde.target, rules.mde.target)),
+    noise = variance ? multiply(rational(4), variance) : null
+  const powerBound =
+    noise && compareRational(signal, rational(0)) > 0
+      ? multiply(signal, rational(BigInt(add(signal, noise).denominator), BigInt(add(signal, noise).numerator)))
+      : null
+  return {
+    method: "pilot-variance-cantelli" as const,
+    pilotFamilies: pilot.length,
+    powerBound,
+    passes:
+      pilot.length >= rules.mde.requiredFamilies &&
+      families >= rules.mde.requiredFamilies &&
+      powerBound !== null &&
+      compareRational(powerBound, rules.mde.minimumPower) >= 0 &&
+      compareRational(powerBound, subtract(rational(1), rules.alpha)) >= 0
+  }
+}
+
+export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): ComparisonReport {
+  const a = verifySeal(rawA),
+    b = verifySeal(rawB),
+    am = computeMetrics(a),
+    bm = computeMetrics(b),
+    rules = b.batch.config.rules
+  const va = variants(a),
+    vb = variants(b),
+    changedFactors = factors.filter((f) => va[f] !== vb[f])
+  const gates: ComparisonReport["gates"] = [],
+    left = selectedCases(a),
+    right = selectedCases(b)
+  const changedRoots = left.flatMap((c) =>
+    c.roots.flatMap((r) => {
+      const d = right.find((d) => d.caseId === c.caseId)
+      return d &&
+        compareRational(
+          rational(c.attempts.filter((a) => hit(a, r.rootId)).length, c.attempts.length),
+          rational(d.attempts.filter((a) => hit(a, r.rootId)).length, d.attempts.length)
+        ) !== 0
+        ? [{ caseId: c.caseId, rootId: r.rootId }]
+        : []
+    })
+  )
+  const gate = (
+    stage: number,
+    code: string,
+    passed: boolean,
+    evidence: unknown = null,
+    bound: Rational | null = null,
+    threshold: Rational | null = null
+  ) => {
+    gates.push({ stage, code, passed, evidence: JSON.parse(canonicalJson(evidence)), bound, threshold })
+    return passed
+  }
+  const result = (
+    verdict: ComparisonReport["verdict"],
+    code: string,
+    tier: ComparisonReport["promotionTier"] = "none"
+  ) =>
+    comparisonReportSchema.parse({
+      comparisonSchemaVersion: 1,
+      verdict,
+      promotionTier: tier,
+      inferenceScope: rules.scope,
+      evidenceClass: b.batch.evidenceClass,
+      baselineBatchId: a.batch.batchId,
+      candidateBatchId: b.batch.batchId,
+      changedFactors,
+      changedRoots,
+      gates,
+      evidenceQuality:
+        verdict === "not-comparable" ? "invalid" : verdict === "inconclusive" ? "incomplete" : "complete",
+      reasonCodes: [code]
+    })
+  const mismatch: string[] = []
+  for (const key of ["suite", "truthDigest", "evidenceClass", "adapterVersion", "matcherVersion"] as const)
+    if (a.batch[key] !== b.batch[key]) mismatch.push(`${key}-mismatch`)
+  if (
+    a.batch.provenance.registryDigest !== b.batch.provenance.registryDigest ||
+    canonicalJson(a.batch.provenance.registeredVariants) !== canonicalJson(b.batch.provenance.registeredVariants)
+  )
+    mismatch.push("registry-mismatch")
+  if (canonicalJson(shape(a)) !== canonicalJson(shape(b))) mismatch.push("schedule-mismatch")
+  if (
+    canonicalJson(a.batch.config.rules) !== canonicalJson(b.batch.config.rules) ||
+    a.batch.config.experiment !== b.batch.config.experiment
+  )
+    mismatch.push("rules-mismatch")
+  if ([a, b].some((s) => s.batch.provenance.dirtyWorktree)) mismatch.push("dirty-inputs")
+  if ([a, b].some((s) => factors.some((f) => !s.batch.provenance.registeredVariants[f].includes(variants(s)[f]))))
+    mismatch.push("unregistered-treatment")
+  if ([a, b].some((s) => s.arm === null && new Set(s.batch.schedule.map((v) => v.arm)).size > 1))
+    mismatch.push("arm-selection-required")
+  const sharedReceipts = new Map<string, string>()
+  for (const s of [a, b])
+    for (const c of s.cases)
+      for (const attempt of c.attempts)
+        if (attempt.receipt) {
+          const r = attempt.receipt,
+            signature = canonicalJson({ route: r.route, physicalUsage: r.physicalUsage })
+          const previous = sharedReceipts.get(r.physicalRunId)
+          if (previous !== undefined && previous !== signature) mismatch.push("physical-usage-conflict")
+          sharedReceipts.set(r.physicalRunId, signature)
+        }
+  if (changedFactors.length > 1) mismatch.push("multiple-treatment-factors")
+  for (const capability of rules.requiredCapabilities)
+    if (
+      [left, right].some((cases) =>
+        capability === "clean"
+          ? !cases.some((c) => c.caseKind === "clean")
+          : !cases.some((c) => c.supportedTasks.includes(capability))
+      )
+    )
+      mismatch.push(`required-${capability}-absent`)
+  if (!gate(0, "comparability", !mismatch.length, mismatch)) return result("not-comparable", mismatch.sort().join(","))
+  if (changedFactors.length === 0) {
+    gate(0, "unchanged-treatment", true)
+    return result("reproducibility-check", "unchanged-treatment")
+  }
+  const lostCritical = left.flatMap((c) =>
+    c.roots
+      .filter(
+        (r) =>
+          r.severity === "critical" &&
+          c.attempts.every((a) => hit(a, r.rootId)) &&
+          right.find((d) => d.caseId === c.caseId)!.attempts.every((a) => !possibleHit(a, r.rootId))
+      )
+      .map((r) => rootKey(c.caseId, r.rootId))
+  )
+  if (!gate(1, "critical-deterministic-loss", !lostCritical.length, lostCritical))
+    return result("keep-baseline", "critical-deterministic-loss")
+  // Quietness is a hard veto only if every possible completion still violates its margin.
+  const cleanA = am.endToEnd.cleanQuietRate
+  const cleanBest = macro(
+    right
+      .filter((c) => c.caseKind === "clean")
+      .map((c) => ratio(c.attempts.filter((a) => !a.occurrences.some((o) => o.displayed)).length, c.attempts.length)),
+    "no-clean-cases"
+  )
+  const quietBest = metricDelta(cleanA, cleanBest)
+  if (
+    !gate(
+      1,
+      "quietness-completion-bound",
+      quietBest === null || compareRational(quietBest, negate(rules.margins.cleanQuietRate)) >= 0,
+      null,
+      quietBest,
+      negate(rules.margins.cleanQuietRate)
+    )
+  )
+    return result("keep-baseline", "quietness-regression")
+  if ([am, bm].some((m) => m.endToEnd.cleanTruthInvalidated)) return result("inconclusive", "clean-truth-invalidated")
+  const complete = [am, bm].every(
+    (m) =>
+      m.counts.complete === m.counts.scheduled &&
+      m.pendingAdjudications === 0 &&
+      m.undecidableShare.kind === "applicable" &&
+      compareRational(m.undecidableShare.value, rules.maxUndecidableShare) <= 0 &&
+      m.completionRate.kind === "applicable" &&
+      compareRational(m.completionRate.value, rules.minimumCoverage) >= 0
+  )
+  if (!gate(1, "evidence-complete", complete)) return result("inconclusive", "incomplete-quality-evidence")
+  for (const key of [
+    "highRecall",
+    "groundedValidity",
+    "cleanQuietRate",
+    "recheckBalancedAccuracy",
+    "verificationFalseKillRate",
+    "falseAddressedRate"
+  ] as const) {
+    const av = endpoint(left, key),
+      bv = endpoint(right, key)
+    if (av.kind === "not-applicable" && bv.kind === "not-applicable") {
+      gate(2, `${key}-not-applicable`, true, { baseline: av, candidate: bv })
+      continue
+    }
+    const bound = bounds(a, b, key),
+      value = ["verificationFalseKillRate", "falseAddressedRate"].includes(key) ? bound?.upper : bound?.lower
+    if (!value) return result("inconclusive", `${key}-bound-unavailable`)
+    const threshold = ["verificationFalseKillRate", "falseAddressedRate"].includes(key)
+      ? rules.margins[key]
+      : negate(rules.margins[key])
+    if (
+      !gate(
+        2,
+        `${key}-non-inferiority`,
+        ["verificationFalseKillRate", "falseAddressedRate"].includes(key)
+          ? compareRational(value, threshold) <= 0
+          : compareRational(value, threshold) >= 0,
+        null,
+        value,
+        threshold
+      )
+    )
+      return result("keep-baseline", `${key}-regression`)
+  }
+  for (const c of left.filter((c) => c.caseKind === "defect")) {
+    const d = right.find((d) => d.caseId === c.caseId)!,
+      delta = metricDelta(capture([c]), capture([d]))
+    if (
+      delta &&
+      !gate(
+        2,
+        `case-${c.caseId}-capture`,
+        compareRational(delta, negate(rules.margins.highRecall)) >= 0,
+        null,
+        delta,
+        negate(rules.margins.highRecall)
+      )
+    )
+      return result("keep-baseline", "per-case-quality-regression")
+  }
+  const primary = bounds(a, b, rules.primaryEndpoint)?.lower ?? null
+  const qualityGain = primary !== null && compareRational(primary, rules.deltaMin) > 0
+  gate(3, "quality-superiority", qualityGain, null, primary, rules.deltaMin)
+  const costSaving =
+    am.cost.kind === "applicable" && bm.cost.kind === "applicable" && compareRational(am.cost.value, rational(0)) > 0
+      ? subtract(
+          rational(1),
+          multiply(bm.cost.value, rational(BigInt(am.cost.value.denominator), BigInt(am.cost.value.numerator)))
+        )
+      : null
+  const timing = (s: SealedEvaluation) =>
+    selectedCases(s).flatMap((c) => c.attempts.map((a) => ({ caseId: c.caseId, wall: a.receipt?.wallMs ?? null })))
+  const ta = timing(a),
+    tb = timing(b)
+  const completeTiming = ta.every((t) => t.wall !== null) && tb.every((t) => t.wall !== null)
+  const quantile = (t: typeof ta, p: Rational) => {
+    const values = t.map((t) => rational(t.wall!)).sort(compareRational)
+    if (compareRational(p, rational(1, 2)) === 0 && values.length % 2 === 0)
+      return mean([values[values.length / 2 - 1]!, values[values.length / 2]!])
+    const n = BigInt(values.length) * BigInt(p.numerator),
+      d = BigInt(p.denominator)
+    return values[Math.max(0, Number((n + d - 1n) / d) - 1)]!
+  }
+  const within = (x: Rational, y: Rational, cap: Rational) => compareRational(y, multiply(x, cap)) <= 0
+  const latencyGuard =
+    completeTiming &&
+    within(quantile(ta, rational(1, 2)), quantile(tb, rational(1, 2)), rules.maxMedianRatio) &&
+    within(quantile(ta, rational(9, 10)), quantile(tb, rational(9, 10)), rules.maxP90Ratio) &&
+    within(quantile(ta, rational(1)), quantile(tb, rational(1)), rules.maxWallRatio) &&
+    left.every((c) =>
+      within(
+        quantile(
+          ta.filter((t) => t.caseId === c.caseId),
+          rational(1)
+        ),
+        quantile(
+          tb.filter((t) => t.caseId === c.caseId),
+          rational(1)
+        ),
+        rules.maxCaseRatio
+      )
+    )
+  const latencyGain =
+    completeTiming &&
+    compareRational(quantile(ta, rational(1, 2)), rational(0)) > 0 &&
+    compareRational(
+      quantile(tb, rational(1, 2)),
+      multiply(quantile(ta, rational(1, 2)), subtract(rational(1), rules.minimumLatencySaving))
+    ) < 0
+  const efficiencyGain =
+    latencyGuard && ((costSaving !== null && compareRational(costSaving, rules.minimumCostSaving) > 0) || latencyGain)
+  gate(3, "efficiency-superiority", efficiencyGain, { latencyGuard }, costSaving, rules.minimumCostSaving)
+  if (!qualityGain && !efficiencyGain) return result("keep-baseline", "no-qualifying-improvement")
+  const families = [...new Set(left.map((c) => c.familyId))].sort()
+  if (
+    rules.scope !== "family-clustered" ||
+    a.batch.suite !== "acceptance" ||
+    b.batch.suite !== "acceptance" ||
+    families.length < 20 ||
+    b.batch.provenance.acceptance !== "first-observation" ||
+    a.batch.provenance.acceptance !== "first-observation"
+  ) {
+    gate(4, "fixed-corpus-only", true, { families: families.length, acceptance: b.batch.provenance.acceptance })
+    return result("promote", "fixed-corpus-promotion", "provisional")
+  }
+  const effects = families.flatMap((f) => {
+    const delta = metricDelta(
+      endpoint(
+        left.filter((c) => c.familyId === f),
+        rules.primaryEndpoint
+      ),
+      endpoint(
+        right.filter((c) => c.familyId === f),
+        rules.primaryEndpoint
+      )
+    )
+    return delta ? [delta] : []
+  })
+  const inference = exactSignFlip(effects, rules.exactSignFlipLimit)
+  const mde = mdePreflight(rules, families.length)
+
+  const confirmed =
+    effects.length === families.length &&
+    inference.kind === "applicable" &&
+    compareRational(inference.value, rules.alpha) <= 0 &&
+    mde.passes
+  gate(4, "clustered-inference", confirmed, { inference, mde })
+  return result(
+    "promote",
+    confirmed ? "confirmed-promotion" : "inference-limits-provisional",
+    confirmed ? "confirmed" : "provisional"
+  )
+}
+export function renderMetricSummary(m: MetricReport): string {
+  const show = (v: Metric) =>
+    v.kind === "applicable" ? `${v.value.numerator}/${v.value.denominator}` : `${v.kind} (${v.reason})`
+  return `# Evaluation report\n\nInputs digest: \`${m.inputsDigest}\`.\n\nEvidence: ${m.evidenceClass}. Scheduled: ${m.counts.scheduled}. Complete: ${m.counts.complete}.\n\nEnd-to-End capture: ${show(m.endToEnd.capture)}.\n\nGrounded displayed-card validity: ${show(m.endToEnd.groundedValidity)}.\n\nClean-PR quietness: ${show(m.endToEnd.cleanQuietRate)}.\n\nBlind follow-up balanced accuracy: ${show(m.endToEnd.recheckBalancedAccuracy)}.\n\nPending adjudications: ${m.pendingAdjudications}.\n\nPhysical runs: ${m.tokens.physicalRuns}. Cost (${m.costUnit}): ${show(m.cost)}.\n`
 }
