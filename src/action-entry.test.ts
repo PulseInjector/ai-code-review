@@ -168,7 +168,7 @@ test("a quota-exhausted push reads only comments, clears artifacts, and preserve
   const identity = identitySchema.parse({ repository: "owner/repo", repositoryId: "987654321", pr: 17 })
   const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "gh-1000-1", workflowRunId: "1000", attempt: 1,
     trigger: { kind: "pull-request", action: "opened" }, triggeredAt: "2026-12-08T00:00:00Z", startedAt: "2026-12-08T00:00:00Z", runUrl: "https://github.com/owner/repo/actions/runs/1000/attempts/1" })
-  const body = renderCommentBody(commentStateSchema.parse({ schemaVersion: 3, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
+  const body = renderCommentBody(commentStateSchema.parse({ schemaVersion: 4, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
     consecutiveUnconvergedAutoRuns: 3, lastReport: null, duplicateCommentIds: [], additionalDuplicateCount: 0,
     lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" }, failure: { code: "model-auth", stage: "initialization", message: "failed" } } }))
   const requests: string[] = []

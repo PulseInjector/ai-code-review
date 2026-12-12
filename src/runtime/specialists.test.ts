@@ -45,7 +45,7 @@ for (const scenario of ["complete", "invalid-role", "signal", "fatal"] as const)
     pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary", REVIEW_VERIFICATION_MODEL_ID: "verifier" } }),
       apiKey: "specialist-test-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
-      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       discovery: { plan, snapshot, jobs: SPECIALISTS.map(({ id }) => ({ role: id, text: `ROLE_${id}: inspect the snapshot and submit final discovery.` })) },
       prompts: [{ name: "discover", text: "Discovery" }, { name: "verify", text: "Verify the candidates: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })
@@ -177,3 +177,30 @@ test("no completed specialist cannot become an empty verified checkpoint", async
     expect(result.sessions.some(({ name }) => name === "verify")).toBe(false)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
+
+test("three concurrent specialists share a breaker and denied retries never reach the provider", async () => {
+  const root = await mkdtemp(join(tmpdir(), "specialist-breaker-")), material = join(root, "material")
+  await mkdir(material)
+  let requests = 0
+  const allStarted = Promise.withResolvers<void>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
+    if (++requests === 3) allStarted.resolve()
+    await allStarted.promise
+    return Response.json({ error: { message: "temporary server error" } }, { status: 503 })
+  } })
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary" } }),
+      apiKey: "shared-breaker-test-key", timeoutMs: 15_000, cleanupGraceMs: 1_000,
+      discovery: { plan, snapshot, jobs: SPECIALISTS.map(({ id }) => ({ role: id, text: `ROLE_${id}: review the snapshot.` })) },
+      prompts: [{ name: "discover", text: "Discovery" }, { name: "verify", text: "Verification" }],
+    })
+    expect(requests).toBe(3)
+    expect(result.requests.records).toHaveLength(3)
+    expect(result.breakerEvents?.filter(({ kind }) => kind === "failure")).toHaveLength(3)
+    expect(result.breakerEvents?.filter(({ kind }) => kind === "opened")).toHaveLength(1)
+    expect(result.breakerEvents?.filter(({ kind }) => kind === "denied")).toHaveLength(3)
+    expect(result.sessions.every((session) => session.status !== "complete" && session.code === "breaker-open")).toBe(true)
+    expect(result.status).not.toBe("complete")
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 20_000)

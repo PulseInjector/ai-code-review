@@ -35,7 +35,7 @@ test("rechecks reject foreign IDs, stale revisions, wrong snapshots, duplicate I
   await mkdir(join(root, "head"))
   await writeFile(join(root, "head/Service.java"), "return null;\n")
   const due = [finding(1)]
-  const validation = { changedHeadPaths: [], includedFiles: [{ side: "head" as const, path: "Service.java" }] }
+  const validation = { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [{ side: "head" as const, path: "Service.java" }] }
   const result = { findingId: due[0]!.id, trackingRevision: 0, snapshot, verdict: "persists", reason: "still nullable", evidence: [reference] }
   try {
     const valid = await validateRecheckValue({ results: [result] }, due, snapshot, validation, root)

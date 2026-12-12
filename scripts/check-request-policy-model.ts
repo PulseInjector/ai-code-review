@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { requestLimits } from "../src/budget-policy"
-import { MODEL_ADMISSION_MS } from "../src/runtime/request-policy"
+import { MODEL_ADMISSION_MS, breakerPolicy } from "../src/runtime/request-policy"
 
 const TLA_TOOLS_VERSION = "1.7.4"
 const TLA_TOOLS_SHA1 = "bee4a54f3ee3d4afc347c3240ec2d9e93b075104"
@@ -108,6 +108,21 @@ try {
     "(NextAttempt > 1 \\/ s.now + AdmissionSeconds <= AttemptDeadlineForSend) /\\ (NextAttempt = 1 \\/ s.retrying)"),
     ["admissionSafe |-> FALSE", "wireAttempts = 2"])
 
+  const breakerModel = await readFile(join(modelDirectory, "CircuitBreaker.tla"), "utf8")
+  const breakerConfig = await readFile(join(modelDirectory, "CircuitBreaker.cfg"), "utf8")
+  for (const [constant, value] of [["FailureThreshold", breakerPolicy.failureThreshold], ["FailureWindow", breakerPolicy.failureWindowMs / 1_000], ["Cooldown", breakerPolicy.cooldownMs / 1_000]] as const) {
+    if (!breakerConfig.includes(`${constant} = ${value}\n`)) throw new Error("breaker model constants differ from production")
+  }
+  await checkModel("circuit-breaker", breakerConfig, breakerModel, [], "CircuitBreaker")
+  for (const mutation of [
+    { name: "breaker-429-trips", before: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error"}', after: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error", "rate-limit"}', marker: 'rateSafe |-> FALSE' },
+    { name: "breaker-two-probes", before: 'breakers[r].mode = "closed" \\/ (breakers[r].mode = "open" /\\ now >= breakers[r].until)', after: 'breakers[r].mode = "closed" \\/ now >= breakers[r].until', marker: 'probeSafe |-> FALSE' },
+    { name: "breaker-double-failure", before: 'fresh == n \\notin seen', after: 'fresh == TRUE', marker: 'dedupSafe |-> FALSE' },
+    { name: "breaker-mixed-route", before: 'RouteKey(i) == Route(i)', after: 'RouteKey(i) == 1', marker: 'routeSafe |-> FALSE' },
+    { name: "breaker-deadline", before: '/\\ now + AdmissionSeconds <= Deadline(i)\n', after: '/\\ TRUE\n', marker: 'deadlineSafe |-> FALSE' },
+    { name: "breaker-late-failure-evicts-probe", before: 'breakers[r].mode = "closed" /\\ Len(failures)', after: 'Len(failures)', marker: 'ownershipSafe |-> FALSE' },
+  ]) await checkModel(mutation.name, breakerConfig, replaceOnce(breakerModel, mutation.before, mutation.after), [mutation.marker], "CircuitBreaker")
+
   const tests = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], repositoryDirectory)
   await writeFile(join(evidenceDirectory, "product-tests.out"), tests.output)
   summary.push({ name: "product-tests", exitCode: tests.exitCode, expected: "pass" })
@@ -133,6 +148,20 @@ try {
     { name: "product-skipped-readmission", source: replaceOnce(source,
       "if (now() + limits.sendAdmissionMs > attemptDeadline)", "if (attempt === 1 && now() + limits.sendAdmissionMs > attemptDeadline)"),
       failure: "(fail) request admission > a retry rechecks send admission after backoff" },
+    { name: "product-breaker-429", source: replaceOnce(source,
+      '["transport", "timeout", "server-error"].includes(failureClass)', '["transport", "timeout", "server-error", "rate-limit"].includes(failureClass)'),
+      failure: "(fail) shared route breaker > 429 and terminal" },
+    { name: "product-breaker-two-probes", source: replaceOnce(source,
+      'breaker.state === "half-open" || breaker.state === "open" && now() < breaker.until', 'breaker.state === "open" && now() < breaker.until'),
+      failure: "(fail) shared route breaker > three distinct failures" },
+    { name: "product-breaker-double-failure", source: replaceOnce(source, 'if (counted.has(record)) return', 'if (false) return'),
+      failure: "(fail) shared route breaker > three distinct failures" },
+    { name: "product-breaker-late-failure-evicts-probe", source: replaceOnce(source,
+      'breaker.state === "closed" && breaker.failures.length', 'breaker.failures.length'),
+      failure: "(fail) shared route breaker > a late qualifying failure preserves the active half-open probe" },
+    { name: "product-breaker-mixed-route", source: replaceOnce(source,
+      'JSON.stringify([route.providerId, route.endpoint, route.id])', 'JSON.stringify([route.providerId, route.endpoint])'),
+      failure: "(fail) shared route breaker > three distinct failures" },
   ]
   for (const mutation of mutations) {
     const directory = join(evidenceDirectory, mutation.name)

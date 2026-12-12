@@ -1,3 +1,4 @@
+import { canonicalizeCandidates } from "../contracts"
 import { resolveModelRouting } from "../model-routing"
 import { z } from "zod"
 import { expect, test } from "bun:test"
@@ -349,7 +350,7 @@ test("a discovery signal delivered during verification does not interrupt it", a
     runDirectory: root, materialDirectory: material,
     routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }),
     apiKey: "scripted-provider-key", timeoutMs: 12_000, cleanupGraceMs: 1_000,
-    phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+    phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
     prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
   })
   try {
@@ -392,7 +393,7 @@ test("one host sends discovery and verification to their configured model IDs", 
       runDirectory: root, materialDirectory: material,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary", REVIEW_VERIFICATION_MODEL_ID: "candidate" } }),
       apiKey: "routing-test-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
-      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
     })
     expect(result.status).toBe("complete")
@@ -403,3 +404,78 @@ test("one host sends discovery and verification to their configured model IDs", 
       .toEqual([{ modelId: "primary", sessionRole: "discover", usage: "known" }, { modelId: "candidate", sessionRole: "verify", usage: "known" }])
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
+
+test("verification batches receive occurrence IDs from the complete discovery set", async () => {
+  const root = await mkdtemp(join(tmpdir(), "global-occurrence-")), material = join(root, "material")
+  await mkdir(join(material, "head"), { recursive: true })
+  await writeFile(join(material, "head/change.txt"), "change\n")
+  const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } as const
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ id: `C-${index + 1}`, changeLocation: reference, trigger: "trigger", consequence: "effect", rootCause: "same cause", citations: [reference] }))
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const seen: unknown[] = []
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = await request.text()
+    if (body.includes('"tool_choice":"none"')) return streamResponse("Done")
+    const match = /Batch candidates: (.+)/u.exec(body)
+    if (!match) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates }))
+    // Decode the JSON string embedded in the provider's messages before parsing the batch.
+    const messages = z.object({ messages: z.array(z.looseObject({ content: z.union([z.string(), z.array(z.looseObject({ text: z.string().optional() }))]).nullish() })) }).parse(JSON.parse(body)).messages
+    const text = messages.map(({ content }) => typeof content === "string" ? content : content?.map(({ text }) => text ?? "").join("\n") ?? "").find((value) => value.includes("Batch candidates: ")) ?? ""
+    const batchText = text.slice(text.indexOf("Batch candidates: ") + "Batch candidates: ".length)
+    const batch = z.object({ candidates: z.array(z.object({ id: z.string() })), identities: z.array(z.object({ occurrenceId: z.string(), canonicalId: z.string(), modelId: z.string() })) }).parse(JSON.parse(batchText))
+    seen.push(batch.identities)
+    return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: batch.candidates.map(({ id }) => ({ candidateId: id, decision: "reject", reason: "guarded", evidence: [reference] })) }))
+  } })
+  try {
+    const result = await runIsolatedWorker({
+      runDirectory: root, materialDirectory: material,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }),
+      apiKey: "scripted-provider-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
+      phaseValidation: { deletedAnchors: [], snapshot, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Batch candidates: {{PREVIOUS_PHASE_OUTPUT}}" }],
+    })
+    expect(result.status).toBe("complete")
+    expect(result).toMatchObject({ acceptedOutputsCapped: false, breakerEvents: [], breakerEventsCapped: false })
+    expect(result.acceptedOutputs).toHaveLength(3)
+    expect(seen).toEqual([canonicalizeCandidates(candidates, snapshot).occurrences.slice(0, 4), canonicalizeCandidates(candidates, snapshot).occurrences.slice(4)])
+    expect(seen[1]).toMatchObject([{ occurrenceId: expect.stringMatching(/-5$/u), modelId: "C-5" }])
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
+for (const stop of ["interrupted", "deadline", "transport"] as const) {
+  test(`a ${stop} session preserves usage from its completed earlier request`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "settled-subtotal-")), material = join(root, "material")
+    await mkdir(join(material, "head"), { recursive: true })
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    let requests = 0
+    const secondRequest = Promise.withResolvers<void>()
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
+      if (++requests === 1) {
+        const body = await resultToolResponse("read", JSON.stringify({ path: "head/change.txt", offset: 1, limit: 1 })).text()
+        const usage = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 20, prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 3 }, completion_tokens: 7, completion_tokens_details: { reasoning_tokens: 2 } } })}\n\n`
+        return new Response(body.replace("data: [DONE]", `${usage}data: [DONE]`), { headers: { "content-type": "text/event-stream" } })
+      }
+      secondRequest.resolve()
+      return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(sseChunk("unfinished", null)))
+        if (stop === "transport") setTimeout(() => controller.error(new Error("stream disconnected")), 10)
+      } }), { headers: { "content-type": "text/event-stream" } })
+    } })
+    const started = Date.now()
+    const pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }), apiKey: "scripted-provider-key", timeoutMs: 12_000, cleanupGraceMs: 1_000,
+      phaseDeadlines: { prepareInitEpochMs: started + 5_000, discoveryEpochMs: started + 6_000, analysisStopEpochMs: started + 9_000, workerKillEpochMs: started + 11_000, finalEpochMs: started + 12_000, requestLimits: { requestMs: 10_000, batchMs: 10_000, batchAdmissionMs: 100, sendAdmissionMs: 100 } },
+      prompts: [{ name: "smoke", text: "Read head/change.txt, then explain it." }],
+    })
+    try {
+      expect(await Promise.race([secondRequest.promise.then(() => true), pending.then(() => false)])).toBe(true)
+      if (stop === "interrupted") {
+        const processRecord = z.object({ pid: z.number() }).parse(JSON.parse(await readFile(join(root, "runtime/process.json"), "utf8")))
+        process.kill(processRecord.pid, "SIGINT")
+      }
+      const result = await pending
+      expect(result.sessions[0]?.usage).toMatchObject({ kind: "unknown", settled: { uncachedInput: 12, cacheRead: 5, cacheWrite: 3, visibleOutput: 5, reasoningOutput: 2, missing: { uncachedInput: 1 } } })
+      expect(result.usage).toMatchObject({ kind: "unknown", settled: { uncachedInput: 12, visibleOutput: 5 } })
+    } finally { await server.stop(true); await pending.catch(() => undefined); await rm(root, { recursive: true, force: true }) }
+  }, 20_000)
+}

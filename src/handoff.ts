@@ -1,5 +1,5 @@
 import { modelRoutingSchema, type ModelRouting } from "./model-routing"
-import { productReviewConfigPath, reviewLimitsSchema, type ReviewLimits } from "./context"
+import { parseReviewConfiguration, productReviewConfigPath, type ReviewLimits } from "./context"
 import { buildStateProposal, stateProposalSchema, stateCoreSchema, commentReceiptSchema, type StateProposal } from "./state"
 import { createReviewFingerprint } from "./state"
 import { reviewFingerprintInputSchema, type ReviewFingerprintInput } from "./scope"
@@ -19,7 +19,7 @@ import {
   prOutcomeSchema, type ActionsExecution, type Execution, type Failure, type JobResult, type PrOutcome,
   type PullRequestIdentity,
 } from "./pr-contracts"
-import { validateReferences } from "./phase-validation"
+import { validateReferences, validateChangeAnchor } from "./phase-validation"
 import type { CodeReference } from "./contracts"
 import type { FixedSnapshotEvidence, FixedRepository } from "./github"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
@@ -66,7 +66,7 @@ export const capturedSnapshotSchema = z.strictObject({
 })
 
 export const reviewResultFileSchema = z.strictObject({
-  schemaVersion: z.literal(3),
+  schemaVersion: z.literal(4),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -266,7 +266,7 @@ const REPLAY_MANIFEST_RESERVE = 4 * 1024
 const REPLAY_FILES = [
   "result.json", "manifest.json", "report.md", "input.json", "candidates.json", "verifications.json",
   "sessions.json", "tool-trace.json", "timing.json", "usage.json", "cleanup.json", "configuration.json",
-  "prompts.json", "versions.json", "previous-comment.json", "state-proposal.json", "requests.json", "coverage.json",
+  "runtime-evidence.json", "candidate-identities.json", "prompts.json", "versions.json", "previous-comment.json", "state-proposal.json", "requests.json", "coverage.json",
   "work-plan.json",
 ] as const
 const OMITTIONS_FILE = "artifact-omissions.json"
@@ -291,7 +291,7 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
     reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result,
   }) : null
   return reviewResultFileSchema.parse({
-    schemaVersion: 3, identity: input.identity, execution: input.execution, captured: input.captured,
+    schemaVersion: 4, identity: input.identity, execution: input.execution, captured: input.captured,
     outcome, backup: input.backup, proposal, completedAt: input.completedAt,
   })
 }
@@ -773,9 +773,7 @@ async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence
   if (run.outcome.kind !== "reviewed") return
   try {
     for (const issue of [...run.outcome.result.issues, ...run.outcome.result.followUp.verifiedCandidates]) {
-      if (!evidence.changedHeadPaths.includes(issue.candidate.changeLocation.path)) {
-        throw new Error(`the finding location is not a changed head path: ${issue.candidate.changeLocation.path}`)
-      }
+      validateChangeAnchor(issue.candidate.changeLocation, { ...evidence, snapshot: run.outcome.result.snapshot })
     }
     await validateReferences(runReferences(run.outcome), async (ref) => {
       budget.assertRemaining("publish")
@@ -893,11 +891,11 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
       let limits: ReviewLimits
       if (manifest.config?.kind === "base-blob") {
         if (fixedEvidence.configuration === null || fixedEvidence.configuration.path !== manifest.config.path || sha256(fixedEvidence.configuration.bytes) !== manifest.config.sourceDigest) return admissionForFailure("artifact-provenance", "the frozen configuration differs from its source receipt")
-        limits = reviewLimitsSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fixedEvidence.configuration.bytes)))
+        limits = parseReviewConfiguration(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fixedEvidence.configuration.bytes)))
       } else {
         const bytes = await readFile(productReviewConfigPath)
         if (manifest.config === null || sha256(bytes) !== manifest.config.sourceDigest) return admissionForFailure("artifact-provenance", "the product default configuration differs from its source receipt")
-        limits = reviewLimitsSchema.parse(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)))
+        limits = parseReviewConfiguration(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)))
       }
       if (manifest.fingerprintInput === null || canonicalJson(limits) !== canonicalJson(manifest.fingerprintInput.limits) || canonicalJson(limits) !== canonicalJson(manifest.config?.limits)) return admissionForFailure("artifact-provenance", "effective review limits differ from the frozen configuration")
     }

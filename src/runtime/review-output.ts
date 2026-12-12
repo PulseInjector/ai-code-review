@@ -8,6 +8,9 @@ import type { OutputSubmissionTrace, PhaseValidation } from "./contracts"
 import { recheckOutputSchema, validateRecheckValue } from "../rechecks"
 import type { Finding } from "../finding"
 import type { Snapshot } from "../contracts"
+import { hashText } from "../canonical-json"
+import type { PhaseResult, RuntimeResult, RequestRecord } from "./contracts"
+import type { Failure } from "../pr-contracts"
 
 const definitions = {
   discover: { name: "review_submit_discovery", schema: discoveryOutputSchema },
@@ -17,7 +20,7 @@ const definitions = {
 
 export type ReviewPhase = { name: "discover" } | { name: "verify"; candidates: Candidate[] }
   | { name: "recheck"; due: Finding[]; snapshot: Snapshot }
-type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number }
+type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText> }
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 
 export function reviewOutputTool(name: string): string | undefined {
@@ -25,8 +28,11 @@ export function reviewOutputTool(name: string): string | undefined {
     : (name === "discover" || specialistSessionNameSchema.safeParse(name).success) ? definitions.discover.name : undefined
 }
 
-export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string }) {
+export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string; onChange?: () => void }) {
   const bindings = new Map<string, Binding & { submitted: boolean }>()
+  const acceptedOutputs: NonNullable<RuntimeResult["acceptedOutputs"]> = []
+  const failures = new Map<string, string>()
+  let capped = false
   const plugin = Plugin.define({
     id: "review.structured-output",
     async setup(ctx) {
@@ -39,26 +45,46 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
             options: { codemode: false, permission: definition.name },
             async execute(input, context) {
               const binding = bindings.get(context.sessionID)
-              if (!binding || binding.phase.name !== name) throw new Error("result submission does not belong to this review phase")
-              const checkActive = () => {
-                context.signal.throwIfAborted()
-                binding.signal.throwIfAborted()
-                if (bindings.get(context.sessionID) !== binding || Date.now() >= binding.deadlineEpochMs) {
-                  throw new Error("review result validation exceeded its phase deadline")
+              try {
+                if (!binding || binding.phase.name !== name) throw new Error("result submission does not belong to this review phase")
+                if (failures.has(context.sessionID)) throw new Error("result submission failed after acceptance")
+                const checkActive = () => {
+                  context.signal.throwIfAborted()
+                  binding.signal.throwIfAborted()
+                  if (bindings.get(context.sessionID) !== binding || Date.now() >= binding.deadlineEpochMs) {
+                    throw new Error("review result validation exceeded its phase deadline")
+                  }
                 }
+                checkActive()
+                if (Buffer.byteLength(JSON.stringify(input)) > 256 * 1024) throw new Error("review output exceeds the phase output limit")
+                if (binding.phase.name === "discover") {
+                  await validateDiscoveryValue(input, options.validation, options.materialDirectory)
+                } else if (binding.phase.name === "verify") {
+                  await validateVerificationValue(input, binding.phase.candidates, options.validation, options.materialDirectory)
+                } else {
+                  await validateRecheckValue(input, binding.phase.due, binding.phase.snapshot, options.validation, options.materialDirectory)
+                }
+                checkActive()
+                const receipt = { sessionId: context.sessionID, promptDigest: binding.promptDigest,
+                  snapshot: options.validation.snapshot, phase: binding.phase.name,
+                  candidateIds: binding.phase.name === "verify" ? binding.phase.candidates.map(({ id }) => id)
+                    : binding.phase.name === "recheck" ? binding.phase.due.map(({ id }) => id) : [],
+                  callId: context.id, text: JSON.stringify(input) }
+                if (!acceptedOutputs.some(({ sessionId, callId }) => sessionId === receipt.sessionId && callId === receipt.callId)) {
+                  if (acceptedOutputs.length < 24 && acceptedOutputs.reduce((sum, output) => sum + Buffer.byteLength(output.text), 0) + Buffer.byteLength(receipt.text) <= 1_048_576) acceptedOutputs.push(receipt)
+                  else capped = true
+                }
+                binding.submitted = true
+                options.onChange?.()
+                return { content: "Review result accepted. End your turn without another submission.", metadata: { reviewAccepted: true } }
+              } catch (error) {
+                if (binding?.submitted) {
+                  for (let index = acceptedOutputs.length - 1; index >= 0; index--) if (acceptedOutputs[index]!.sessionId === context.sessionID) acceptedOutputs.splice(index, 1)
+                  failures.set(context.sessionID, error instanceof Error ? error.message.slice(0, 2_000) : "result validation failed after acceptance")
+                  options.onChange?.()
+                }
+                throw error
               }
-              checkActive()
-              if (Buffer.byteLength(JSON.stringify(input)) > 256 * 1024) throw new Error("review output exceeds the phase output limit")
-              if (binding.phase.name === "discover") {
-                await validateDiscoveryValue(input, options.validation, options.materialDirectory)
-              } else if (binding.phase.name === "verify") {
-                await validateVerificationValue(input, binding.phase.candidates, options.validation, options.materialDirectory)
-              } else {
-                await validateRecheckValue(input, binding.phase.due, binding.phase.snapshot, options.validation, options.materialDirectory)
-              }
-              checkActive()
-              binding.submitted = true
-              return { content: "Review result accepted. End your turn without another submission.", metadata: { reviewAccepted: true } }
             },
           })
         }
@@ -84,11 +110,87 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
   })
   return {
     plugin,
+    evidence: () => ({ acceptedOutputs: [...acceptedOutputs], acceptedOutputsCapped: capped }),
+    failures,
     bind(sessionID: string, binding: Binding): () => void {
       bindings.set(sessionID, { ...binding, submitted: false })
       return () => { bindings.delete(sessionID) }
     },
   }
+}
+
+// A receipt contains only output already validated at tool acceptance. Keep the
+// timeout status; downstream consumers independently validate its fixed sources.
+export function salvagePhase(result: PhaseResult, runtime: Pick<RuntimeResult, "acceptedOutputs" | "acceptedOutputsCapped" | "submissions">,
+  expected: { promptDigest: ReturnType<typeof hashText>; snapshot: Snapshot; phase: ReviewPhase["name"]; candidateIds: string[] }): PhaseResult {
+  if (result.status !== "timeout") return result
+  const { salvage: _prior, ...base } = result
+  result = base
+  if (!result.sessionID || runtime.acceptedOutputsCapped) return result
+  const registrations = runtime.submissions.filter(({ sessionId }) => sessionId === result.sessionID)
+  const registration = registrations[0]
+  if (registrations.length !== 1 || !registration || registration.name !== result.name ||
+    (registration.submission.kind !== "submitting" && registration.submission.kind !== "accepted") ||
+    registration.submission.sessionId !== result.sessionID || registration.submission.promptDigest !== expected.promptDigest) return result
+  const records = (runtime.acceptedOutputs ?? []).filter(({ sessionId }) => sessionId === result.sessionID)
+  if (!records.length || records.some((record) => record.promptDigest !== expected.promptDigest || record.phase !== expected.phase ||
+    JSON.stringify(record.snapshot) !== JSON.stringify(expected.snapshot) || JSON.stringify(record.candidateIds) !== JSON.stringify(expected.candidateIds))) return result
+  const texts = new Set(records.map(({ text }) => text))
+  if (new Set(records.map(({ callId }) => callId)).size !== records.length) return result
+  if (texts.size !== 1) return { ...result, status: "failed", code: "model-format", error: "model submitted conflicting review results" }
+  const text = records[0]!.text
+  return { ...result, salvage: { kind: "accepted", sessionId: result.sessionID, promptDigest: expected.promptDigest,
+    snapshot: expected.snapshot, candidateIds: expected.candidateIds, callIds: records.map(({ callId }) => callId), textDigest: hashText(text) } }
+}
+
+export function terminalRequestFailure(sessionId: string, records: RequestRecord[]): Failure["code"] | undefined {
+  for (const record of records) {
+    if (record.sessionId !== sessionId) continue
+    if (record.failureClass === "content-filter") return "model-refusal"
+    if (record.failureClass === "auth" || record.failureClass === "quota") return "model-auth"
+    if (record.failureClass === "invalid-request") return "model-format"
+  }
+  return undefined
+}
+
+// The parent verifies the worker's existing receipt; it never creates a new
+// receipt from untrusted accepted-output text.
+export function verifySalvagedPhase(session: PhaseResult, runtime: Pick<RuntimeResult, "acceptedOutputs" | "acceptedOutputsCapped" | "submissions" | "requests">,
+  expected: Parameters<typeof salvagePhase>[2]): string | undefined {
+  if (session.status === "complete") return session.text
+  if (session.status !== "timeout" || session.salvage?.kind !== "accepted") return undefined
+  const salvage = session.salvage
+  const registrations = runtime.submissions.filter(({ sessionId }) => sessionId === session.sessionID)
+  const registration = registrations[0]
+  const records = (runtime.acceptedOutputs ?? []).filter(({ sessionId }) => sessionId === session.sessionID)
+  if (!session.sessionID || session.sessionID !== salvage.sessionId || runtime.acceptedOutputsCapped ||
+    registrations.length !== 1 || !registration || registration.name !== session.name ||
+    (registration.submission.kind !== "submitting" && registration.submission.kind !== "accepted") ||
+    registration.submission.sessionId !== session.sessionID || registration.submission.promptDigest !== expected.promptDigest ||
+    terminalRequestFailure(salvage.sessionId, runtime.requests.records) ||
+    salvage.promptDigest !== expected.promptDigest ||
+    JSON.stringify(salvage.snapshot) !== JSON.stringify(expected.snapshot) ||
+    JSON.stringify(salvage.candidateIds) !== JSON.stringify(expected.candidateIds) ||
+    !salvage.callIds.length || new Set(salvage.callIds).size !== salvage.callIds.length ||
+    records.length !== salvage.callIds.length || new Set(records.map(({ callId }) => callId)).size !== records.length ||
+    new Set(records.map(({ text }) => text)).size !== 1 || records.some((record) => !salvage.callIds.includes(record.callId) ||
+      record.promptDigest !== expected.promptDigest || record.phase !== expected.phase ||
+      JSON.stringify(record.snapshot) !== JSON.stringify(expected.snapshot) ||
+      JSON.stringify(record.candidateIds) !== JSON.stringify(expected.candidateIds) || hashText(record.text) !== salvage.textDigest)) {
+    throw new Error("accepted salvage receipt failed integrity verification")
+  }
+  return records[0]!.text
+}
+
+export function acceptedPhaseText(session: PhaseResult | undefined, runtime: Pick<RuntimeResult, "acceptedOutputs">): string | undefined {
+  if (!session) return undefined
+  if (session.status === "complete") return session.text
+  if (session.status !== "timeout" || session.salvage?.kind !== "accepted" || session.sessionID !== session.salvage.sessionId) return undefined
+  const salvage = session.salvage
+  const records = (runtime.acceptedOutputs ?? []).filter((record) => record.sessionId === salvage.sessionId && salvage.callIds.includes(record.callId))
+  if (!records.length || records.length !== new Set(salvage.callIds).size || records.some((record) => record.promptDigest !== salvage.promptDigest ||
+    JSON.stringify(record.snapshot) !== JSON.stringify(salvage.snapshot) || JSON.stringify(record.candidateIds) !== JSON.stringify(salvage.candidateIds) || hashText(record.text) !== salvage.textDigest)) return undefined
+  return records[0]!.text
 }
 
 export function collectReviewOutput(name: ReviewPhase["name"], assistants: Assistant[]) {

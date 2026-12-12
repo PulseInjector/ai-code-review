@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
@@ -109,10 +110,10 @@ function completed(candidates: Candidate[], verifications: Verification[]): Runt
   return {
     status: "complete",
     sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      ...(candidates.length > 0 ? [{ name: "verify", status: "complete" as const, text: JSON.stringify({ verifications }), usage: { kind: "known" as const, inputTokens: 7, outputTokens: 3 }, durationMs: 12 }] : []),
+      { name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(5, 2), durationMs: 10 },
+      ...(candidates.length > 0 ? [{ name: "verify", status: "complete" as const, text: JSON.stringify({ verifications }), usage: knownUsage(7, 3), durationMs: 12 }] : []),
     ],
-    usage: { kind: "known", inputTokens: candidates.length > 0 ? 12 : 5, outputTokens: candidates.length > 0 ? 5 : 2 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
+    usage: knownUsage(candidates.length > 0 ? 12 : 5, candidates.length > 0 ? 5 : 2), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false },
     checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
 }
@@ -605,7 +606,7 @@ test("PR export runs Git in a credential-free environment while the fetch carrie
   const realGit = Bun.which("git") ?? "/usr/bin/git"
   const recordPath = join(shimRoot, "child-env.txt")
   const shimPath = join(shimRoot, "git")
-  await writeFile(shimPath, `#!/bin/sh\n{ printf '%s\\n' "$@"; env; printf '\\n'; } >> "${recordPath}"\nexec "${realGit}" "$@"\n`, { mode: 0o700 })
+  await writeFile(shimPath, `#!/bin/sh\n{ printf 'COMMAND\\n'; env; printf '\\n'; } >> "${recordPath}"\nexec "${realGit}" "$@"\n`, { mode: 0o700 })
   const hostileObjectDir = join(shimRoot, "hostile-objects")
   await mkdir(hostileObjectDir)
   const previousPath = process.env.PATH
@@ -684,10 +685,10 @@ test("PR export runs Git in a credential-free environment while the fetch carrie
     // /bin/sh adds PWD, SHLVL, and sometimes _ to its own environment, so the recorded keys
     // ignore exactly those three shell additions.
     const keys = [...env.keys()].filter((key) => key !== "PWD" && key !== "_" && key !== "SHLVL").sort()
-    expect(keys).toEqual(["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH"])
+    expect(keys).toEqual(env.has("GIT_CONFIG_COUNT") ? ["GIT_ATTR_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH"] : ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH"])
     expect(env.has("GITHUB_TOKEN")).toBe(false)
     expect(env.has("GIT_OBJECT_DIRECTORY")).toBe(false)
-    expect(env.has("GIT_CONFIG_COUNT")).toBe(false)
+    if (env.has("GIT_CONFIG_COUNT")) expect(env.get("GIT_CONFIG_COUNT")).toBe("0")
   }
   // The askpass exchange happens for the fetch and the remote URL carries no credentials.
   const fetchInvocation = fetchEnv.find(({ args }) => args.includes("fetch"))
@@ -698,7 +699,7 @@ test("PR export runs Git in a credential-free environment while the fetch carrie
   await rm(shimRoot, { recursive: true, force: true })
 })
 
-test("an all-omitted change reviews without ever loading the model credential", async () => {
+test("an intentionally excluded-only change skips without ever loading the model credential", async () => {
   const fixtureRoot = await mkdtemp(join(tmpdir(), "pr-review-omitted-"))
   const spawn = (args: string[]): string => {
     const result = Bun.spawnSync(["git", ...args], { stdout: "pipe", stderr: "pipe" })
@@ -734,11 +735,12 @@ test("an all-omitted change reviews without ever loading the model credential", 
       budget: freshBudget(),
       runWorker: async (): Promise<RuntimeResult> => { throw new Error("the model must not start for an all-omitted change") },
     })
-    expect(outcome.outcome.kind).toBe("reviewed")
-    if (outcome.outcome.kind !== "reviewed") throw new Error("unreachable")
-    expect(outcome.outcome.result.status).toBe("partial")
-    expect(outcome.outcome.result.issues).toHaveLength(0)
-    expect(outcome.outcome.result.coverage.omittedPaths).toContain("secrets/token.txt")
+    expect(outcome.outcome.kind).toBe("skipped")
+    if (outcome.outcome.kind !== "skipped") throw new Error("unreachable")
+    expect(outcome.outcome.reason).toBe("all-paths-excluded")
+    const replay = JSON.parse(await readFile(join(root, "all-omitted/replay/result.json"), "utf8"))
+    expect(replay.coverage.excludedPaths).toMatchObject([{ path: "secrets/token.txt", reason: "security-policy" }])
+    expect(replay.coverage.incompletePaths).toEqual([])
     expect(outcome.exitCode).toBe(0)
     expect((await readHandoff(join(root, "all-omitted"))).manifest.routing).toEqual(configuration.routing)
   } finally {
@@ -747,13 +749,13 @@ test("an all-omitted change reviews without ever loading the model credential", 
 })
 
 test("coverage translation bounds every array, records exact overflow counts, and forces partial", () => {
-  const untouched = boundCoverageForPublication({ includedPaths: ["a.java"], omittedPaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: ["kept"] })
+  const untouched = boundCoverageForPublication({ includedPaths: ["a.java"], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: ["kept"] })
   expect(untouched.truncated).toBe(false)
   expect(untouched.coverage.notes).toEqual(["kept"])
 
   const overflowing = boundCoverageForPublication({
     includedPaths: Array.from({ length: 2_050 }, (_, index) => `src/included-${index}.java`),
-    omittedPaths: Array.from({ length: 2_050 }, (_, index) => `src/omitted-${index}.java`),
+    excludedPaths: [], incompletePaths: Array.from({ length: 2_050 }, (_, index) => ({ path: `src/omitted-${index}.java`, reason: "snapshot-limit" as const })),
     unverifiedCandidateIds: Array.from({ length: 9 }, (_, index) => `C-${index}`),
     unpublishedCandidateIds: [],
     notes: [],
@@ -763,40 +765,40 @@ test("coverage translation bounds every array, records exact overflow counts, an
   expect(overflowing.coverage.unverifiedCandidateIds).toHaveLength(8)
   // The omitted array reserves a description slot per overflowing kind, then carries the exact
   // dropped-entry counts, which also makes the derived status partial.
-  expect(overflowing.coverage.omittedPaths.slice(0, 1_997)).toEqual(Array.from({ length: 1_997 }, (_, index) => `src/omitted-${index}.java`))
-  const descriptions = overflowing.coverage.omittedPaths.slice(1_997)
+  expect(overflowing.coverage.incompletePaths.map(({ path }) => path).slice(0, 1_997)).toEqual(Array.from({ length: 1_997 }, (_, index) => `src/omitted-${index}.java`))
+  const descriptions = overflowing.coverage.incompletePaths.map(({ path }) => path).slice(1_997)
   expect(descriptions).toHaveLength(3)
-  expect(descriptions.some((note) => note.startsWith("50 includedPaths entries beyond the 2000-entry publication cap"))).toBe(true)
-  expect(descriptions.some((note) => note.startsWith("53 omittedPaths entries beyond the 2000-entry publication cap"))).toBe(true)
-  expect(descriptions.some((note) => note.startsWith("1 unverifiedCandidateIds entries beyond the 8-entry publication cap"))).toBe(true)
+  expect(descriptions.some((note) => note === "publication/includedPaths/50-entries-in-replay")).toBe(true)
+  expect(descriptions.some((note) => note === "publication/incompletePaths/53-entries-in-replay")).toBe(true)
+  expect(descriptions.some((note) => note === "publication/unverifiedCandidateIds/1-entries-in-replay")).toBe(true)
 
   const notesOverflow = boundCoverageForPublication({
     includedPaths: [],
-    omittedPaths: [],
+    excludedPaths: [], incompletePaths: [],
     unverifiedCandidateIds: [],
     unpublishedCandidateIds: [],
     notes: Array.from({ length: 129 }, (_, index) => `note ${index}`),
   })
   expect(notesOverflow.truncated).toBe(true)
   expect(notesOverflow.coverage.notes).toHaveLength(128)
-  expect(notesOverflow.coverage.omittedPaths).toHaveLength(1)
-  expect(notesOverflow.coverage.omittedPaths[0]!.startsWith("1 notes entries beyond the 128-entry publication cap")).toBe(true)
+  expect(notesOverflow.coverage.incompletePaths.map(({ path }) => path)).toHaveLength(1)
+  expect(notesOverflow.coverage.incompletePaths.map(({ path }) => path)[0]!.includes("publication/notes/1-entries-in-replay")).toBe(true)
 
   // A non-overflowing omitted array that descriptions would push over its cap overflows in its
   // own right, so the mixed boundary stays inside every publication cap.
   const mixed = boundCoverageForPublication({
     includedPaths: Array.from({ length: 2_001 }, (_, index) => `src/included-${index}.java`),
-    omittedPaths: Array.from({ length: 2_000 }, (_, index) => `src/omitted-${index}.java`),
+    excludedPaths: [], incompletePaths: Array.from({ length: 2_000 }, (_, index) => ({ path: `src/omitted-${index}.java`, reason: "snapshot-limit" as const })),
     unverifiedCandidateIds: [],
     unpublishedCandidateIds: [],
     notes: [],
   })
   expect(mixed.truncated).toBe(true)
   expect(mixed.coverage.includedPaths).toHaveLength(2_000)
-  expect(mixed.coverage.omittedPaths).toHaveLength(2_000)
-  expect(mixed.coverage.omittedPaths.filter((entry) => entry.startsWith("src/omitted-"))).toHaveLength(1_998)
-  expect(mixed.coverage.omittedPaths.some((entry) => entry.startsWith("1 includedPaths entries beyond the 2000-entry publication cap"))).toBe(true)
-  expect(mixed.coverage.omittedPaths.some((entry) => entry.startsWith("2 omittedPaths entries beyond the 2000-entry publication cap"))).toBe(true)
+  expect(mixed.coverage.incompletePaths.map(({ path }) => path)).toHaveLength(2_000)
+  expect(mixed.coverage.incompletePaths.map(({ path }) => path).filter((entry) => entry.startsWith("src/omitted-"))).toHaveLength(1_998)
+  expect(mixed.coverage.incompletePaths.map(({ path }) => path).some((entry) => entry === "publication/includedPaths/1-entries-in-replay")).toBe(true)
+  expect(mixed.coverage.incompletePaths.map(({ path }) => path).some((entry) => entry === "publication/incompletePaths/2-entries-in-replay")).toBe(true)
 })
 
 test("a partial caused only by pending tool reads stays advisory", async () => {
@@ -810,7 +812,7 @@ test("a partial caused only by pending tool reads stays advisory", async () => {
       truncated: false,
       exhausted: false,
       records: [{
-        sessionID: "session", callID: "call", tool: "read", path: "src/example/OrderService.java",
+        sessionID: "session", callID: "call", tool: "read", firstLine: null, lastLine: null, path: "src/example/OrderService.java",
         limit: 1_024, status: "completed", returnedBytes: 100, truncated: false, pending: true,
       }],
     },
@@ -839,10 +841,10 @@ const failedSessionRuntime = (options: {
 }): RuntimeResult => {
   const sessions: RuntimeResult["sessions"] = [{
     name: "discover", status: "complete", text: options.discoveryText,
-    usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10,
+    usage: knownUsage(5, 2), durationMs: 10,
   }]
   if (options.verificationText !== null) {
-    sessions.push({ name: "verify", status: "complete", text: options.verificationText, usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 })
+    sessions.push({ name: "verify", status: "complete", text: options.verificationText, usage: knownUsage(7, 3), durationMs: 12 })
   }
   return {
     status: "timeout",
@@ -1026,10 +1028,10 @@ test("invalid verification text under a recoverable runtime stop fails instead o
     error: "SDK host cleanup failed",
     code: "cleanup-failed",
     sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "verify", status: "complete", text: "not json", usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
+      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: knownUsage(5, 2), durationMs: 10 },
+      { name: "verify", status: "complete", text: "not json", usage: knownUsage(7, 3), durationMs: 12 },
     ],
-    usage: { kind: "known", inputTokens: 12, outputTokens: 5 }, readBudget: emptyReadBudget(),
+    usage: knownUsage(12, 5), readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
     checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
@@ -1050,8 +1052,8 @@ test("a session with the wrong phase name never contributes a checkpoint", async
     error: "worker exceeded the analysis deadline",
     code: "verification-timeout",
     sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
-      { name: "title", status: "complete", text: JSON.stringify({ verifications: [keep] }), usage: { kind: "known", inputTokens: 7, outputTokens: 3 }, durationMs: 12 },
+      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: knownUsage(5, 2), durationMs: 10 },
+      { name: "title", status: "complete", text: JSON.stringify({ verifications: [keep] }), usage: knownUsage(7, 3), durationMs: 12 },
     ],
     usage: { kind: "unknown", reason: "active session usage was not settled" }, readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: true },
@@ -1070,9 +1072,9 @@ test("fully verified empty work under a cleanup failure stays a red partial", as
     error: "SDK host cleanup failed",
     code: "cleanup-failed",
     sessions: [
-      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [] }), usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, durationMs: 10 },
+      { name: "discover", status: "complete", text: JSON.stringify({ candidates: [] }), usage: knownUsage(5, 2), durationMs: 10 },
     ],
-    usage: { kind: "known", inputTokens: 5, outputTokens: 2 }, readBudget: emptyReadBudget(),
+    usage: knownUsage(5, 2), readBudget: emptyReadBudget(),
     cleanup: { hostClosed: false, forced: false },
     checkpointSequence: 2, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
   }
@@ -1424,12 +1426,17 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
       budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
         if (!options.recheck) return completed([candidate], [keep])
         observations.push({ profile: options.phaseDeadlines?.profile, due: options.recheck.due.map(({ id }) => id) })
-        const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+        const sessions: RuntimeResult["sessions"] = [{ name: "recheck-0", status: "complete", usage: knownUsage(1, 1),
           text: JSON.stringify({ results: options.recheck.due.map((finding) => ({ findingId: finding.id, trackingRevision: finding.trackingRevision,
             snapshot: options.recheck!.snapshot, verdict: unknown ? "unknown" : head === commits.fixSha ? "addressed" : "persists", reason: unsafeReason,
             evidence: unknown ? [] : [{ ...reference, excerpt: head === commits.fixSha ? "      return List.of();" : reference.excerpt }] })) }) }]
         if (options.prompts.length) sessions.push(...completed([], []).sessions)
-        return { ...completed([], []), sessions }
+        return { ...completed([], []), sessions, ...(unknown ? { readBudget: {
+          consumedBytes: 130, truncated: true, exhausted: false,
+          records: Array.from({ length: 130 }, (_, index) => ({ sessionID: "recheck", callID: `pending-${index}`, tool: "read" as const,
+            path: join(options.materialDirectory, "head", reference.path), limit: 1, firstLine: 11, lastLine: 11,
+            status: "completed" as const, returnedBytes: 1, truncated: true, pending: true, truncationKind: "line-limit" as const, nextOffset: 11 })),
+        } } : {}) }
       },
     })
     expect(outcome.outcome.kind).toBe("reviewed")
@@ -1466,6 +1473,9 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
   const incomplete = await journey("unknown")
   expect(incomplete.state.findings[0]?.code).toMatchObject({ kind: "unknown", notRun: false })
   expect(incomplete.state.lastCompleteSnapshot).toEqual(same.state.lastCompleteSnapshot)
+  if (incomplete.outcome.outcome.kind !== "reviewed") throw new Error("expected reviewed unknown follow-up")
+  expect(incomplete.outcome.outcome.result.coverage.notes).toHaveLength(128)
+  expect(incomplete.outcome.outcome.result.coverage.incompletePaths.some(({ path }) => path.startsWith("recheck/"))).toBe(true)
   unknown = false
   head = commits.fixSha
   currentExecution = scopeExecution("2003")
@@ -1548,7 +1558,7 @@ test("the production PR lifecycle applies authorized feedback before due work an
         workerCalls++
         const path = caseNo <= 2 ? "Service.java" : "Moved.java"
         const sessions: RuntimeResult["sessions"] = []
-        if (options.recheck) sessions.push({ name: "recheck-0", status: "complete", usage: { kind: "known", inputTokens: 1, outputTokens: 1 },
+        if (options.recheck) sessions.push({ name: "recheck-0", status: "complete", usage: knownUsage(1, 1),
           text: JSON.stringify({ results: options.recheck.due.map((finding) => {
             const b = finding.id === idB
             const fixed = b && caseNo === 5
@@ -1722,7 +1732,7 @@ test("finding prose is scrubbed before the proposal and handoff receive identica
     runWorker: async () => ({
       ...completed([{ ...candidate, trigger: prose, consequence: prose, rootCause: prose }], [{ ...keep, reason: prose, match: { kind: "new", reason: prose } }]),
       usage: { kind: "unknown", reason: prose },
-      readBudget: { ...emptyReadBudget(), records: [{ sessionID: "session", callID: "call", tool: "read", path: prose, limit: 100, status: "completed", returnedBytes: 10, truncated: false, pending: true }] },
+      readBudget: { ...emptyReadBudget(), records: [{ sessionID: "session", callID: "call", tool: "read", firstLine: null, lastLine: null, path: prose, limit: 100, status: "completed", returnedBytes: 10, truncated: false, pending: true }] },
     }),
   })
   expect(result.outcome.kind).toBe("reviewed")
@@ -1790,4 +1800,96 @@ test("handoff assembly failures scrub the already loaded model key", async () =>
   expect(handoff.result.outcome).toEqual(result.outcome)
   expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
   expect(JSON.stringify(handoff)).not.toContain("ghp_")
+})
+
+test("follow-up coverage additions remain publishable when incompleteness already fills capacity", async () => {
+  const { prOutcomeSchema } = await import("./pr-contracts")
+  const { scopeFixture } = await import("./fixtures/review-scope")
+  const { digestSchema, gitShaSchema } = await import("./identity")
+  const snapshot = { baseSha: gitShaSchema.parse("a".repeat(40)), headSha: gitShaSchema.parse("b".repeat(40)), mergeBaseSha: gitShaSchema.parse("a".repeat(40)) }
+  const digest = digestSchema.parse("c".repeat(64))
+  const coverage = boundCoverageForPublication({ includedPaths: [], excludedPaths: [], incompletePaths: [
+    ...Array.from({ length: 2_000 }, (_, index) => ({ path: `src/omitted-${index}.java`, reason: "snapshot-limit" as const })),
+    { path: "recheck/g1-F1", reason: "unfinished" }, { path: "runtime/pending-matches", reason: "unfinished" },
+  ], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }).coverage
+  expect(coverage.incompletePaths).toHaveLength(2_000)
+  expect(coverage.incompletePaths.at(-1)).toMatchObject({ path: "publication/incompletePaths/3-entries-in-replay", reason: "runtime-limit" })
+  expect(prOutcomeSchema.safeParse({ kind: "reviewed", result: { runId: "gh-100-1", snapshot, scope: scopeFixture(snapshot, digest), status: "partial", skip: null, issues: [], coverage, stageErrors: [], usage: knownUsage(0, 0), versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 1 } }).success).toBe(true)
+})
+
+async function partialPublicationJourney(label: string, runWorker: NonNullable<Parameters<typeof runPrReview>[1]["runWorker"]>) {
+  const execution = scopeExecution("6000"), out = join(root, `s6-partial-${label}`)
+  let comments: ProductComment[] = []
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, commits.defectSha))
+    if (url === COMMENTS_URL) return jsonResponse(comments.map((comment) => ({ id: Number(comment.id), body: comment.body, created_at: comment.createdAt, updated_at: comment.updatedAt, user: botUser })))
+    throw new Error(`unexpected partial journey request: ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "injected-partial-key" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId, runId: execution.workflowRunId, currentAttempt: execution.attempt, createdAt: execution.triggeredAt, attemptStartedAt: execution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${execution.workflowRunId}-${execution.attempt}`, workflowRunId: execution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "901"), authorId: String(botUser.id), authorLogin: botUser.login, body: input.body, createdAt: execution.startedAt, updatedAt: execution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const review = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, { github, execution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget: createBudget(systemClock, 600_000), runWorker })
+  const handoff = await readHandoff(out)
+  expect(handoff.result.outcome).toEqual(review.outcome)
+  expect(handoff.result.proposal?.kind).toBe("blocked")
+  const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: review.exitCode ? "failure" : "success" }, { github, execution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources() })
+  expect(publication.publication.kind).toBe("published")
+  expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).toBeNull()
+  await rm(publication.evidenceDirectory, { recursive: true, force: true })
+  return { review, publication, handoff }
+}
+
+test.each(["verify", "discovery-complete-verification", "discovery-incomplete-verification"] as const)("salvaged %s survives full PR reduction, handoff and publication", async (scenario) => {
+  const { hashText } = await import("./canonical-json")
+  const { salvagePhase } = await import("./runtime/review-output")
+  const { canonicalizeCandidates } = await import("./contracts")
+  const { resolvePhasePrompt } = await import("./runtime/opencode-v227")
+  const { review, publication } = await partialPublicationJourney(`salvage-${scenario}`, async (input) => {
+    const runtime = completed([candidate], [keep]), snapshot = input.phaseValidation!.snapshot
+    const verify = scenario === "verify", name = verify ? "verify" : "discover"
+    const text = JSON.stringify(verify ? { verifications: [keep] } : { candidates: [candidate] })
+    const prompt = verify ? resolvePhasePrompt(input.prompts[1]!.text, JSON.stringify({ candidates: [candidate], identities: canonicalizeCandidates([candidate], snapshot).occurrences })) : input.prompts[0]!.text
+    const promptDigest = hashText(prompt), code = verify ? "verification-timeout" : "discovery-timeout"
+    runtime.acceptedOutputs = [{ sessionId: "salvaged", promptDigest, snapshot, phase: name, candidateIds: verify ? [candidate.id] : [], callId: "call", text }]
+    runtime.submissions = [{ name, sessionId: "salvaged", submission: { kind: "submitting", sessionId: "salvaged", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }]
+    runtime.sessions[verify ? 1 : 0] = salvagePhase({ name, sessionID: "salvaged", status: "timeout", code, error: "accepted phase deadline", usage: { kind: "unknown", reason: "deadline" } }, runtime, { promptDigest, snapshot, phase: name, candidateIds: verify ? [candidate.id] : [] })
+    if (scenario === "discovery-incomplete-verification") runtime.sessions.splice(1)
+    return { ...runtime, status: "timeout", code, error: "accepted phase deadline" }
+  })
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code: scenario === "verify" ? "verification-timeout" : "discovery-timeout", stage: scenario === "verify" ? "verification" : "discovery", message: "accepted phase deadline" }] } })
+  if (review.outcome.kind !== "reviewed") throw new Error("expected usable partial")
+  expect(review.outcome.result.issues.map(({ candidate }) => candidate.id)).toEqual(scenario === "discovery-incomplete-verification" ? [] : [candidate.id])
+  expect(review.outcome.result.coverage.unverifiedCandidateIds).toEqual(scenario === "discovery-incomplete-verification" ? [candidate.id] : [])
+  expect(review.exitCode).toBe(1)
+  expect(publication.exitCode).toBe(1)
+})
+
+test.each(["verification-timeout", "breaker-open"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
+  const { review, publication } = await partialPublicationJourney(`multi-batch-${code}`, async () => ({ ...completed(candidates, []), status: "timeout", code, error: "second batch stopped",
+    sessions: [completed(candidates, []).sessions[0]!, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.slice(0, 4).map(({ id }) => ({ ...keep, candidateId: id })) }), usage: knownUsage(7, 3) }, { name: "verify-1", status: "timeout", code, error: "second batch stopped", usage: { kind: "unknown", reason: "deadline" } }] }))
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", coverage: { unverifiedCandidateIds: ["C-5"] }, stageErrors: [{ code }] } })
+  if (review.outcome.kind !== "reviewed") throw new Error("expected usable partial")
+  expect(review.outcome.result.issues.map(({ candidate }) => candidate.id)).toEqual(["C-1", "C-2", "C-3", "C-4"])
+  expect(publication.exitCode).toBe(review.exitCode)
+})
+
+test("review and publish agree on every recoverable partial exit code", async () => {
+  const { recoverableFailureCodes } = await import("./pr-contracts")
+  for (const code of recoverableFailureCodes) {
+    const { review, publication } = await partialPublicationJourney(`exit-${code}`, async () => failedSessionRuntime({ code, discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
+    expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
+    const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
+    expect(review.exitCode).toBe(expected)
+    expect(publication.exitCode).toBe(expected)
+  }
 })

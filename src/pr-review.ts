@@ -14,7 +14,7 @@ import { loadModelConfiguration } from "./runtime/worker-process"
 import type { DiscoveryWorker } from "./discovery"
 import { BudgetExhaustedError, withinDeadline, withinStage } from "./budget"
 import {
-  prOutcomeSchema, phaseCheckpointSchema, prReviewResultSchema, recoverableFailureCodes, reduceTerminalReview,
+  prOutcomeSchema, phaseCheckpointSchema, prReviewResultSchema, isRedPartialFailureCode, recoverableFailureCodes, reduceTerminalReview,
   type Execution, type Failure, type PhaseCheckpoint, type PrOutcome, type PrReviewResult, type PullRequestIdentity,
 } from "./pr-contracts"
 import { deriveReviewStatus, deriveKeepPublication, type Candidate, type ReviewResult, type Verification } from "./contracts"
@@ -154,69 +154,28 @@ async function readPreviousReportBackup(input: { identity: PullRequestIdentity; 
 
 // A stage interruption or cleanup failure leaves the job red even when its partial report is
 // usable, while a read or request cap alone is advisory coverage.
-const redJobFailureCodes = new Set<Failure["code"]>([
-  "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
-  "run-interrupted", "cleanup-failed",
-])
-
 function exitCodeFor(outcome: PrOutcome): 0 | 1 {
   if (outcome.kind === "failed") return 1
   if (outcome.kind === "skipped") return 0
-  return outcome.result.stageErrors.some((error) => redJobFailureCodes.has(error.code)) ? 1 : 0
+  return outcome.result.stageErrors.some((error) => isRedPartialFailureCode(error.code)) ? 1 : 0
 }
 
-const COVERAGE_PUBLICATION_CAPS = {
-  includedPaths: 2_000,
-  omittedPaths: 2_000,
-  unverifiedCandidateIds: 8,
-  unpublishedCandidateIds: 8,
-  notes: 128,
-} as const
-type CoverageKind = keyof typeof COVERAGE_PUBLICATION_CAPS
-
-// The PR publication schema bounds the coverage arrays. Overflow never fails the run or truncates
-// silently: each overflowing kind records its exact dropped-entry count as an omitted coverage
-// description, the omitted-path array reserves a slot for every description before slicing, and
-// the status becomes partial. A non-overflowing omitted array that descriptions would push over
-// its own cap overflows in its own right, so the reservation accounts for that case too. The
-// complete inventory stays in the replay context manifest the caller already receives.
-export function boundCoverageForPublication(coverage: ReviewResult["coverage"] & { unverifiedCandidateIds: string[] }): {
-  coverage: PrReviewResult["coverage"]
-  truncated: boolean
-} {
-  const kinds = Object.keys(COVERAGE_PUBLICATION_CAPS) as CoverageKind[]
-  const overflowKinds = kinds.filter((kind) => kind !== "omittedPaths" && coverage[kind].length > COVERAGE_PUBLICATION_CAPS[kind])
-  const omittedPushedOver = coverage.omittedPaths.length + overflowKinds.length > COVERAGE_PUBLICATION_CAPS.omittedPaths
-  const descriptions = overflowKinds.length + (omittedPushedOver ? 1 : 0)
-  if (descriptions === 0) {
-    return {
-      coverage: {
-        includedPaths: coverage.includedPaths,
-        omittedPaths: coverage.omittedPaths,
-        unverifiedCandidateIds: coverage.unverifiedCandidateIds,
-        unpublishedCandidateIds: coverage.unpublishedCandidateIds,
-        notes: coverage.notes,
-      },
-      truncated: false,
-    }
+export function boundCoverageForPublication(coverage: ReviewResult["coverage"]): { coverage: PrReviewResult["coverage"]; truncated: boolean } {
+  const keys = ["includedPaths", "excludedPaths", "incompletePaths", "unverifiedCandidateIds", "unpublishedCandidateIds", "notes"] as const
+  const caps = { includedPaths: 2_000, excludedPaths: 2_000, incompletePaths: 2_000, unverifiedCandidateIds: 8, unpublishedCandidateIds: 8, notes: 128 }
+  const overflow = keys.filter((key) => coverage[key].length > caps[key])
+  if (!overflow.length) return { coverage, truncated: false }
+  const descriptions = overflow.length + (coverage.incompletePaths.length + overflow.length > caps.incompletePaths && !overflow.includes("incompletePaths") ? 1 : 0)
+  const room = caps.incompletePaths - descriptions
+  const incompletePaths = coverage.incompletePaths.slice(0, room)
+  for (const key of keys) {
+    const cap = key === "incompletePaths" ? room : caps[key]
+    if (coverage[key].length > cap) incompletePaths.push({ path: `publication/${key}/${coverage[key].length - cap}-entries-in-replay`, reason: "runtime-limit" })
   }
-  const omittedRoom = COVERAGE_PUBLICATION_CAPS.omittedPaths - descriptions
-  const bounded: Record<CoverageKind, string[]> = {
-    includedPaths: coverage.includedPaths,
-    omittedPaths: coverage.omittedPaths.slice(0, omittedRoom),
-    unverifiedCandidateIds: coverage.unverifiedCandidateIds,
-    unpublishedCandidateIds: coverage.unpublishedCandidateIds,
-    notes: coverage.notes,
-  }
-  for (const kind of overflowKinds) {
-    const cap = COVERAGE_PUBLICATION_CAPS[kind]
-    bounded[kind] = coverage[kind].slice(0, cap)
-    bounded.omittedPaths.push(`${coverage[kind].length - cap} ${kind} entries beyond the ${cap}-entry publication cap are recorded only in the replay manifest`)
-  }
-  if (omittedPushedOver) {
-    bounded.omittedPaths.push(`${coverage.omittedPaths.length - omittedRoom} omittedPaths entries beyond the 2000-entry publication cap are recorded only in the replay manifest`)
-  }
-  return { coverage: bounded, truncated: true }
+  return { truncated: true, coverage: {
+    includedPaths: coverage.includedPaths.slice(0, caps.includedPaths), excludedPaths: coverage.excludedPaths.slice(0, caps.excludedPaths), incompletePaths,
+    unverifiedCandidateIds: coverage.unverifiedCandidateIds.slice(0, caps.unverifiedCandidateIds), unpublishedCandidateIds: coverage.unpublishedCandidateIds.slice(0, caps.unpublishedCandidateIds), notes: coverage.notes.slice(0, caps.notes),
+  } }
 }
 
 function pendingToolPages(run: ReviewRun): number {
@@ -269,12 +228,15 @@ function prResultFromRun(run: ReviewRun): PrReviewResult {
       .map((candidate) => candidate.id)
   const { coverage } = boundCoverageForPublication({ ...result.coverage, unverifiedCandidateIds })
   const rechecks = completeRechecks(run.due, run.discovery?.rechecks ?? run.failure?.rechecks ?? [], result.snapshot)
-  if (rechecks.some(({ code }) => code.kind === "unknown")) coverage.notes.push("Some due findings lack conclusive current-code evidence.")
+  if (rechecks.some(({ code }) => code.kind === "unknown")) {
+    coverage.notes.push("Some due findings lack conclusive current-code evidence.")
+    for (const finding of run.due) if (rechecks.some((result) => result.findingId === finding.id && result.code.kind === "unknown") && !coverage.incompletePaths.some(({ path }) => path === finding.path)) coverage.incompletePaths.push({ path: finding.path, reason: "unfinished" })
+  }
   return prReviewResultSchema.parse({
     ...result,
     followUp: { ...emptyFollowUp(), due: run.due.map(({ id }) => id), rechecks },
     status: deriveReviewStatus({ ...result, coverage }, pendingToolPages(run)),
-    coverage,
+    coverage: boundCoverageForPublication(coverage).coverage,
   })
 }
 
@@ -580,15 +542,15 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
             if (matches.unpublished.length) outcome.result.coverage.notes.push(`Verified findings exceeded the publication limit: ${matches.unpublished.join(", ")}.`)
             outcome.result.status = deriveReviewStatus(outcome.result)
           }
-          if ((due.length > 0 || pendingMatches > 0 || feedback.events.length > 0 || feedback.rejections.length > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && outcome.reason === "no-changes")) {
+          if ((due.length > 0 || pendingMatches > 0 || feedback.events.length > 0 || feedback.rejections.length > 0) && (outcome.kind === "reviewed" || outcome.kind === "skipped" && (outcome.reason === "no-changes" || outcome.reason === "all-paths-excluded"))) {
             const result = outcome.kind === "reviewed" ? outcome.result : preparedRun.artifacts.result
             outcome = prOutcomeSchema.parse({ kind: "reviewed", result: { ...result,
-              followUp: { ...emptyFollowUp(), due: due.map(({ id }) => id), rechecks, feedback, verifiedCandidates },
+              skip: null, followUp: { ...emptyFollowUp(), due: due.map(({ id }) => id), rechecks, feedback, verifiedCandidates },
               status: unknown.length || pendingMatches ? "partial" : result.status === "skipped" ? "complete" : result.status,
-              coverage: { ...result.coverage, notes: [...result.coverage.notes.filter((note) => !note.includes("model sessions were skipped")),
+              coverage: boundCoverageForPublication({ ...result.coverage, incompletePaths: [...result.coverage.incompletePaths, ...unknown.map(({ findingId }) => ({ path: `recheck/${findingId}`, reason: "unfinished" as const })), ...(pendingMatches ? [{ path: "runtime/pending-matches", reason: "unfinished" as const }] : [])], notes: [...result.coverage.notes.filter((note) => !note.includes("model sessions were skipped")),
                 ...(unknown.length === 0 ? [] : [`Old findings have inconclusive rechecks: ${unknown.map(({ findingId }) => findingId).join(", ")}.`]),
                 ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates have unresolved root-cause matches.`]),
-              ].slice(0, 128) } } })
+              ].slice(0, 128) }).coverage } })
           }
           outcome = scrubOutcome(outcome)
           if (outcome.kind === "reviewed" && backup.stateInput) {
@@ -643,8 +605,8 @@ function reducePrRun(run: ReviewRun, execution: Execution, disposeFailure: Failu
   const result = run.artifacts.result
   let outcome: PrOutcome
   if (result.status === "skipped") {
-    outcome = { kind: "skipped", reason: "no-changes", snapshot: result.snapshot }
-  } else if (result.status === "failed") {
+    outcome = { kind: "skipped", reason: result.skip?.reason ?? "no-changes", snapshot: result.snapshot }
+  } else if (result.status === "failed" || run.failure !== undefined) {
     const runtimeFailureData = run.failure
     // The recoverable gate reads the validated checkpoint, not array lengths: a verified
     // checkpoint with zero candidates is still completed work worth a partial, while kind none

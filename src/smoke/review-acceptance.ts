@@ -87,7 +87,7 @@ try {
   const incomplete = await review("incomplete", incompleteBase, git(["rev-parse", "HEAD"]))
   const omittedCaller = "src/example/OrderSummary.java"
   assert.equal(incomplete.result.status, "partial")
-  assert.ok(incomplete.result.coverage.omittedPaths.includes(omittedCaller))
+  assert.ok(incomplete.result.coverage.incompletePaths.map(({ path }) => path).includes(omittedCaller))
   assert.ok(incomplete.report.includes(omittedCaller), "report must name the omitted supporting file")
   assert.equal(incomplete.code, 0)
   assert.equal(incomplete.result.stageErrors.length, 0)
@@ -96,7 +96,7 @@ try {
   const summary = {
     defect: { status: defect.result.status, findings: defect.result.issues.length, report: join(defect.out, "report.md") },
     guarded: { status: guarded.result.status, findings: guarded.result.issues.length, report: join(guarded.out, "report.md") },
-    incomplete: { status: incomplete.result.status, omittedPaths: incomplete.result.coverage.omittedPaths, report: join(incomplete.out, "report.md") },
+    incomplete: { status: incomplete.result.status, omittedPaths: incomplete.result.coverage.incompletePaths.map(({ path }) => path), report: join(incomplete.out, "report.md") },
   }
   await writeFile(join(root, "acceptance.json"), `${JSON.stringify(summary, null, 2)}\n`, { flag: "wx", mode: 0o600 })
   console.log(JSON.stringify(summary, null, 2))

@@ -57,3 +57,9 @@ The runtime regression supplies both uncached input and cache read/write
 counters, plus visible output and reasoning. It checks phase and aggregate
 usage, including sessions with zero uncached input and zero visible output.
 Live model comparisons use these totals and remain separate from this proof.
+
+Segment 6 adds installed-SDK deadline salvage, forced supervisor recovery,
+post-acceptance citation/content-filter failures, and concurrent shared-breaker
+checks. The runtime-tests subprocess uses the same 300-second verification
+allowance as the full suite so deliberate deadline waits can settle. This test
+runner allowance does not change any product phase or request deadline.

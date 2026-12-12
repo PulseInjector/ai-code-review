@@ -8,12 +8,29 @@ function within(root: string, target: string): boolean {
   return path === "" || (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`))
 }
 
-export async function validateReferences(references: readonly CodeReference[], readSource: (reference: CodeReference) => Promise<string>): Promise<void> {
+export class CitationError extends Error {
+  constructor(readonly code: "absent-source" | "wrong-side" | "out-of-range" | "excerpt-mismatch" | "outside-diff", readonly sourceSha: string, readonly path: string) {
+    super(`citation ${code === "excerpt-mismatch" ? "excerpt-mismatch (citation excerpt does not match)" : code === "out-of-range" ? "out-of-range (citation line range is outside source)" : code}: ${sourceSha} ${JSON.stringify(path)}`)
+  }
+}
+
+export function validateChangeAnchor(reference: CodeReference, validation: Pick<PhaseValidation, "snapshot" | "deletedAnchors" | "changedHeadPaths">): void {
+  const sha = reference.side === "head" ? validation.snapshot.headSha : validation.snapshot.mergeBaseSha
+  if (reference.side === "head") {
+    if (!validation.changedHeadPaths.includes(reference.path)) throw new CitationError("outside-diff", sha, reference.path)
+  } else {
+    const anchor = validation.deletedAnchors.find(({ path, sourceSha }) => path === reference.path && sourceSha === sha)
+    if (!anchor || !anchor.intervals.some(({ startLine, endLine }) => reference.startLine <= endLine && reference.endLine >= startLine)) throw new CitationError("outside-diff", sha, reference.path)
+  }
+}
+
+export async function validateReferences(references: readonly CodeReference[], readSource: (reference: CodeReference) => Promise<string>, snapshot?: PhaseValidation["snapshot"]): Promise<void> {
   for (const reference of references) {
+    const sha = (reference.side === "head" ? snapshot?.headSha : snapshot?.mergeBaseSha) ?? "unavailable"
     const lines = splitLines(await readSource(reference))
-    if (reference.endLine > lines.length) throw new Error(`citation line range is outside ${reference.path}`)
+    if (reference.endLine > lines.length) throw new CitationError("out-of-range", sha, reference.path)
     if (lines.slice(reference.startLine - 1, reference.endLine).join("\n").trim() !== reference.excerpt.trim()) {
-      throw new Error(`citation excerpt does not match ${reference.path}:${reference.startLine}-${reference.endLine}`)
+      throw new CitationError("excerpt-mismatch", sha, reference.path)
     }
   }
 }
@@ -21,7 +38,7 @@ export async function validateReferences(references: readonly CodeReference[], r
 function materialReader(validation: PhaseValidation, materialDirectory: string): (reference: CodeReference) => Promise<string> {
   return async (reference) => {
     if (!validation.includedFiles.some((file) => file.side === reference.side && file.path === reference.path)) {
-      throw new Error(`citation is not present in the prepared ${reference.side} snapshot: ${reference.path}`)
+      throw new CitationError(validation.includedFiles.some((file) => file.path === reference.path) ? "wrong-side" : "absent-source", reference.side === "head" ? validation.snapshot.headSha : validation.snapshot.mergeBaseSha, reference.path)
     }
     const root = resolve(materialDirectory)
     const path = resolve(root, reference.side, reference.path)
@@ -39,10 +56,8 @@ export async function validateDiscoveryText(text: string, validation: PhaseValid
 export async function validateDiscoveryValue(raw: unknown, validation: PhaseValidation, materialDirectory: string): Promise<Candidate[]> {
   const candidates = parseDiscoveryOutput(raw).candidates
   for (const candidate of candidates) {
-    if (!validation.changedHeadPaths.includes(candidate.changeLocation.path)) {
-      throw new Error(`candidate change location is not an included changed head file: ${candidate.changeLocation.path}`)
-    }
-    await validateReferences([candidate.changeLocation, ...candidate.citations], materialReader(validation, materialDirectory))
+    validateChangeAnchor(candidate.changeLocation, validation)
+    await validateReferences([candidate.changeLocation, ...candidate.citations], materialReader(validation, materialDirectory), validation.snapshot)
   }
   return candidates
 }
@@ -63,7 +78,7 @@ export async function validateVerificationValue(raw: unknown, candidates: Candid
     const details = [missing.length ? `missing ${missing.join(", ")}` : "", unexpected.length ? `unexpected ${unexpected.join(", ")}` : ""].filter(Boolean).join("; ")
     throw new Error(`verification candidate IDs do not match discovery output (${details})`)
   }
-  await validateReferences(verifications.flatMap((verification) => verification.evidence), materialReader(validation, materialDirectory))
+  await validateReferences(verifications.flatMap((verification) => verification.evidence), materialReader(validation, materialDirectory), validation.snapshot)
   for (const verification of verifications) {
     if (verification.decision !== "keep" || !validation.retainedFindingIds?.length) continue
     if (verification.match === undefined) throw new Error("verified candidate requires a root-cause match decision against retained findings")

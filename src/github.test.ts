@@ -1,3 +1,4 @@
+import { validateChangeAnchor } from "./phase-validation"
 import { hashJson } from "./canonical-json"
 import { initializeState } from "./state"
 import { expect, test } from "bun:test"
@@ -129,8 +130,8 @@ type RepositoryFixture = {
 
 async function repositoryFixture(input: {
   files?: Record<string, string | Buffer>
-  checkpointFiles?: Record<string, string | Buffer>
-  headFiles?: Record<string, string | Buffer>
+  checkpointFiles?: Record<string, string | Buffer | null>
+  headFiles?: Record<string, string | Buffer | null>
   baseSymlink?: { path: string; target: string }
   executables?: string[]
 } = {}): Promise<RepositoryFixture> {
@@ -153,7 +154,8 @@ async function repositoryFixture(input: {
   let checkpointSha = baseSha
   for (const [path, content] of checkpointEntries) {
     await mkdir(dirname(join(repo, path)), { recursive: true })
-    await writeFile(join(repo, path), content)
+    if (content === null) await rm(join(repo, path))
+    else await writeFile(join(repo, path), content)
   }
   if (checkpointEntries.length > 0) {
     git(repo, "add", "-A")
@@ -163,7 +165,8 @@ async function repositoryFixture(input: {
   const headEntries = Object.entries(input.headFiles ?? {})
   for (const [path, content] of headEntries) {
     await mkdir(dirname(join(repo, path)), { recursive: true })
-    await writeFile(join(repo, path), content)
+    if (content === null) await rm(join(repo, path))
+    else await writeFile(join(repo, path), content)
   }
   let headSha = baseSha
   if (headEntries.length > 0) {
@@ -804,18 +807,19 @@ test("the askpass helper carries no token and the remote URL carries no credenti
     try {
       expect(invocations.length).toBeGreaterThan(0)
       for (const invocation of invocations) {
-        expect(Object.keys(invocation.env).sort()).toEqual([
-          "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
-          "PATH", "REVIEW_GIT_ASKPASS_TOKEN",
-        ])
+        expect(Object.keys(invocation.env).sort()).toEqual(invocation.args.includes("fetch") ? [
+          "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH", "REVIEW_GIT_ASKPASS_TOKEN",
+        ] : ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH"])
         expect(invocation.env.GITHUB_TOKEN).toBeUndefined()
-        expect(invocation.env.REVIEW_GIT_ASKPASS_TOKEN).toBe(TOKEN)
+        if (invocation.args.includes("fetch")) expect(invocation.env.REVIEW_GIT_ASKPASS_TOKEN).toBe(TOKEN)
+        else expect(invocation.env.REVIEW_GIT_ASKPASS_TOKEN).toBeUndefined()
         expect(invocation.env.GIT_TERMINAL_PROMPT).toBe("0")
         expect(invocation.env.GIT_CONFIG_NOSYSTEM).toBe("1")
         expect(invocation.env.GIT_CONFIG_GLOBAL).toBe("/dev/null")
         for (const arg of invocation.args) expect(arg).not.toContain(TOKEN)
         const fetchCall = invocation.args.find((arg) => arg === fixture.origin)
         if (fetchCall !== undefined) expect(fetchCall).not.toContain("@")
+        if (!invocation.args.includes("fetch")) continue
         const helper = readFileSync(invocation.env.GIT_ASKPASS!, "utf8")
         expect(helper).toContain('printf \'%s\\n\' "$REVIEW_GIT_ASKPASS_TOKEN"')
         expect(helper).not.toContain(TOKEN)
@@ -912,7 +916,7 @@ test("readFixedSnapshot recomputes the merge base and changed head paths from fi
   }
 })
 
-test("fixed snapshot evidence validates incremental ancestry and reads the exact base rules and configuration", async () => {
+test("fixed snapshot evidence validates ancestry, base rules, and admitted paths under frozen limits", async () => {
   const fixture = await repositoryFixture({
     files: { "src/A.java": "class A {}\n", "REVIEW.md": "Base rules.\n", "review.config.json": "{\"maxChangedFiles\":1,\"maxPatchBytes\":256,\"maxSnapshotBytes\":4096}\n" },
     checkpointFiles: { "checkpoint.txt": "checkpoint\n" },
@@ -925,7 +929,7 @@ test("fixed snapshot evidence validates incremental ancestry and reads the exact
       discoveryFromSha: gitShaSchema.parse(fixture.checkpointSha), configurationPath: "review.config.json", budget: budget(),
     })
     expect(evidence.mergeBaseSha).toBe(gitShaSchema.parse(fixture.baseSha))
-    expect(evidence.changedHeadPaths).toEqual(["review.config.json", "src/A.java"])
+    expect(evidence.changedHeadPaths).toEqual(["review.config.json"])
     expect(evidence.baseRulesDigest).toBe(digestSchema.parse(createHash("sha256").update("Base rules.\n").digest("hex")))
     expect(evidence.configuration?.path).toBe("review.config.json")
     expect(Buffer.from(evidence.configuration!.bytes).toString("utf8")).toContain("maxChangedFiles")
@@ -1097,12 +1101,12 @@ test("fixed citation reads fetch once and charge repeated references only once",
     })
     expect(evidence.sources.map(({ text }) => text.length)).toEqual([large.length, large.length, large.length, large.length])
     expect(invocations.filter(({ args }) => args.includes("fetch"))).toHaveLength(1)
-    expect(invocations.filter(({ args }) => args.includes("cat-file") && args.includes("blob"))).toHaveLength(2)
+    expect(invocations.filter(({ args }) => args.includes("cat-file") && args.includes("--batch"))).toHaveLength(1)
   } finally { await fixture.dispose() }
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
     lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
       freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },
@@ -1217,3 +1221,26 @@ test.each([['maintain', 'write'], ['triage', 'read'], ['admin', 'admin'], ['none
   } })
   expect(await api.readEffectivePermission!({ identity, login: "octocat", budget: budget() })).toEqual({ userId: "71", permission: expected })
 })
+
+test("fixed deletion evidence preserves exact old lines and rename intervals", async () => {
+  const fixture = await repositoryFixture({ files: { "old.txt": "stable one\nremove guard\nstable two\nstable three\nstable four\n" }, headFiles: { "old.txt": null, "renamed.txt": "stable one\nstable two\nstable three\nstable four\n" } })
+  try {
+    const evidence = await reader({ origin: fixture.origin }).readFixedSnapshot({ identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), sources: [{ side: "merge-base", path: "old.txt" }], budget: budget() })
+    expect(evidence.sources[0]?.text).toContain("remove guard")
+    expect(evidence.deletedAnchors.find(({ path }) => path === "old.txt")).toMatchObject({ sourceSha: fixture.baseSha, intervals: [{ startLine: 2, endLine: 2 }] })
+    expect(evidence.changedHeadPaths).toContain("renamed.txt")
+  } finally { await fixture.dispose() }
+})
+
+for (const action of ["delete", "modify"] as const) {
+  test(`publisher validates original deletion anchors across checkpoint rename and ${action}`, async () => {
+    const original = "class A {\n  void guard() {}\n  void stableOne() {}\n  void stableTwo() {}\n  void stableThree() {}\n}\n"
+    const fixture = await repositoryFixture({ files: { "A.java": original }, checkpointFiles: { "A.java": null, "B.java": original }, headFiles: { "B.java": action === "delete" ? null : original.replace("  void guard() {}\n", "") } })
+    try {
+      const evidence = await reader({ origin: fixture.origin }).readFixedSnapshot({ identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), discoveryFromSha: gitShaSchema.parse(fixture.checkpointSha), sources: [{ side: "merge-base", path: "A.java" }], budget: budget() })
+      expect(evidence.deletedAnchors).toContainEqual({ path: "A.java", sourceSha: fixture.baseSha, intervals: action === "delete" ? [{ startLine: 1, endLine: 6 }] : [{ startLine: 2, endLine: 2 }] })
+      expect(evidence.sources[0]?.text).toBe(original)
+      expect(() => validateChangeAnchor({ side: "merge-base", path: "A.java", startLine: 2, endLine: 2, excerpt: "  void guard() {}" }, { ...evidence, snapshot: { baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), mergeBaseSha: evidence.mergeBaseSha } })).not.toThrow()
+    } finally { await fixture.dispose() }
+  })
+}

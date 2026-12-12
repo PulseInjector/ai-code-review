@@ -126,7 +126,7 @@ async function createSession() {
     model: { providerID: "scripted", id: "scripted-model" },
     permissions: readOnlyPermissions(),
   })
-  policy.register({ sessionId: session.id, phase: phaseState })
+  policy.register({ sessionId: session.id, phase: phaseState, route: { providerId: "scripted", endpoint: config.baseURL, id: "scripted-model", parameters: { kind: "sdk-default-v227" } } })
   return session
 }
 

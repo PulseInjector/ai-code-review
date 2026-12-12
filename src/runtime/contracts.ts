@@ -1,3 +1,5 @@
+import { usageSchema, aggregateUsage } from "../usage"
+export { usageSchema } from "../usage"
 import { plannedDiscoverySchema, specialistSchema } from "../orchestration"
 import { isAbsolute } from "node:path"
 import { modelRoutingSchema } from "../model-routing"
@@ -86,6 +88,8 @@ export const readLimitsSchema = z.strictObject({
 export const promptSchema = z.strictObject({ name: z.string().refine((value) => ["discover", "verify", "smoke"].includes(value), "unsupported worker prompt"), text: z.string().min(1).max(256 * 1024) })
 export const phaseValidationSchema = z.strictObject({
   changedHeadPaths: z.array(z.string().min(1)),
+  deletedAnchors: z.array(z.strictObject({ path: z.string().min(1), sourceSha: z.string(), intervals: z.array(z.strictObject({ startLine: z.int().positive(), endLine: z.int().positive() })) })),
+  snapshot: snapshotSchema,
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
   retainedFindingIds: z.array(z.string()).optional(),
   matchInputComplete: z.boolean().optional(),
@@ -107,13 +111,10 @@ export const workerInputSchema = z.discriminatedUnion("purpose", [
   workerInputBaseSchema.extend({ purpose: z.literal("verified-review") }),
   workerInputBaseSchema.extend({ purpose: z.literal("eval-discovery-observation"), prompts: z.tuple([promptSchema.extend({ name: z.literal("discover") })]), recheck: z.never().optional() }),
 ])
-export const usageSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("known"), inputTokens: z.number().nonnegative(), outputTokens: z.number().nonnegative() }),
-  z.strictObject({ kind: z.literal("unknown"), reason: z.string().min(1) }),
-])
 export const readRecordSchema = z.strictObject({
   sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]),
   path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
+  firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(),
   status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
   truncated: z.boolean(), pending: z.boolean(), truncationKind: truncationKindSchema.optional(),
   nextOffset: z.int().positive().optional(),
@@ -134,6 +135,8 @@ export type OutputSubmissionTrace = z.infer<typeof outputSubmissionTraceSchema>
 const phaseCommon = {
   name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: usageSchema, durationMs: z.int().nonnegative().optional(),
   outputSubmissions: outputSubmissionTraceSchema.optional(),
+  steps: z.strictObject({ count: z.int().nonnegative().nullable(), source: z.enum(["assistant-messages", "unavailable"]) }).optional(),
+  salvage: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("none") }), z.strictObject({ kind: z.literal("accepted"), sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, candidateIds: z.array(z.string()), callIds: z.array(z.string()), textDigest: digestSchema })]).optional(),
 }
 export const phaseResultSchema = z.discriminatedUnion("status", [
   z.strictObject({ ...phaseCommon, status: z.literal("complete"), text: z.string().min(1).max(256 * 1024) }),
@@ -161,6 +164,14 @@ const runCommon = {
   // deadline once discovery starts. A fallback result built before the worker reported anything
   // carries null rather than inventing deadlines.
   phaseDeadlines: phaseDeadlinesSchema.nullable(),
+  acceptedOutputs: z.array(z.strictObject({ sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, phase: z.enum(["discover", "verify", "recheck"]), candidateIds: z.array(z.string()), callId: z.string(), text: z.string().max(256 * 1024) })).max(24).optional(),
+  acceptedOutputsCapped: z.boolean().optional(),
+  breakerEventsCapped: z.boolean().optional(),
+  breakerPolicy: z.strictObject({ failureThreshold: z.literal(3), failureWindowMs: z.literal(30_000), cooldownMs: z.literal(30_000) }).optional(),
+  breakerEvents: z.array(z.strictObject({ route: z.strictObject({ provider: z.string(), endpoint: z.string(), model: z.string() }), at: instantSchema,
+    kind: z.enum(["failure", "opened", "denied", "probe", "closed", "probe-released"]), sessionId: z.string(), requestSequence: z.int().positive().nullable(),
+    failureClass: requestFailureClassSchema.nullable(), cooldownUntil: z.int().nonnegative().nullable(),
+  })).max(256).optional(),
 }
 export const runtimeResultSchema = z.discriminatedUnion("status", [
   z.strictObject({ ...runCommon, status: z.literal("complete") }),
@@ -189,16 +200,7 @@ export const defaultReadLimits: ReadLimits = readLimitsSchema.parse({})
 export const emptyReadBudget = (): ReadBudget => ({ consumedBytes: 0, truncated: false, exhausted: false, records: [] })
 export const unknownUsage = (reason: string): Usage => ({ kind: "unknown", reason })
 
-export function sumUsage(sessions: PhaseResult[]): Usage {
-  let inputTokens = 0
-  let outputTokens = 0
-  for (const session of sessions) {
-    if (session.usage.kind === "unknown") return session.usage
-    inputTokens += session.usage.inputTokens
-    outputTokens += session.usage.outputTokens
-  }
-  return { kind: "known", inputTokens, outputTokens }
-}
+export function sumUsage(sessions: PhaseResult[]): Usage { return aggregateUsage(sessions.map(({ usage }) => usage)) }
 
 export function runtimeFailure(
   error: string,
@@ -209,6 +211,6 @@ export function runtimeFailure(
   return {
     status, error, code, sessions: [], usage: unknownUsage("worker usage was not settled"),
     readBudget: emptyReadBudget(), cleanup: { hostClosed: false, forced },
-    checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
+    acceptedOutputs: [], acceptedOutputsCapped: false, breakerPolicy: { failureThreshold: 3, failureWindowMs: 30_000, cooldownMs: 30_000 }, breakerEvents: [], breakerEventsCapped: false, checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
   }
 }

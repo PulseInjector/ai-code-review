@@ -36,3 +36,12 @@ Preconditions:
 - `--out` must be a new directory outside the target repository.
 - The uncommitted edit must not appear in the snapshot, and Git refs and status must remain unchanged by review.
 - The CLI and snapshot verification areas drive the legacy local form. `bun run verify --area github` covers PR review and publish dispatch through injected adapters. A full live workflow run requires an Actions context.
+
+## Segment 6 planning
+
+`bun test src/cli.test.ts` drives local `--plan` against fixed disposable commits
+with no model key and compares repeated output bytes. It proves no history or
+output directory appears, rejects `--out`, and checks invalid route redaction.
+The PR plan dispatch uses the real analyzer with an injected repository reader;
+it proves fixed-repository disposal after both success and analysis failure.
+These deterministic PR tests are not hosted GitHub evidence.

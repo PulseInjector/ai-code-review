@@ -14,7 +14,7 @@ const absent: CommentObservation = { kind: "absent", duplicateIds: [], humanMark
 function previous(count: number): CommentObservation {
   return { kind: "valid", duplicateIds: [], humanMarkerIds: [], feedbackDigest: hashJson([]),
     canonical: { id: commentIdSchema.parse("500"), body: "", authorId: "41898282", authorLogin: "github-actions[bot]", createdAt: execution.startedAt, updatedAt: execution.startedAt },
-    state: commentStateSchema.parse({ schemaVersion: 3, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
+    state: commentStateSchema.parse({ schemaVersion: 4, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
       consecutiveUnconvergedAutoRuns: count, lastReport: null, duplicateCommentIds: [], additionalDuplicateCount: 0,
       lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" },
         failure: { code: "model-auth", stage: "initialization", message: "failed" } } }) }
@@ -57,6 +57,6 @@ test("allowance input and current comment schema fail closed", () => {
   for (const invalid of ["-1", "21", "2.0", "02", "", "NaN", "2\n"]) expect(automaticFollowUpLimitSchema.safeParse(invalid).success).toBe(false)
   const valid = previous(2)
   if (valid.kind !== "valid") throw new Error("valid fixture required")
-  for (const schemaVersion of [1, 2, 4]) expect(commentStateSchema.safeParse({ ...valid.state, schemaVersion }).success).toBe(false)
+  for (const schemaVersion of [1, 2, 3]) expect(commentStateSchema.safeParse({ ...valid.state, schemaVersion }).success).toBe(false)
   expect(commentStateSchema.safeParse({ ...valid.state, consecutiveUnconvergedAutoRuns: -1 }).success).toBe(false)
 })

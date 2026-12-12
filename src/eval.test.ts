@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -147,7 +148,7 @@ test("paired Arm A displays validated candidates without constructing keep decis
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidate = { id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     expect(runs).toBe(3); expect(summary.failed).toBe(0)
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(summary.batchId, location)
@@ -201,7 +202,7 @@ for (const shape of ["reversed-chain", "diamond"] as const) {
   })
 }
 
-test("historical frames remain intact while unsupported evaluation batch versions fail closed", async () => {
+test("historical frame versions fail closed without changing frozen records", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-frozen-wire-"))
   try {
     const snapshot = z.object({ reviewFrames: z.array(z.json()), evalFrames: z.array(z.json()), inputsDigest: z.string() }).parse(JSON.parse(await readFile(new URL("./testdata/history-wire.json", import.meta.url), "utf8")))
@@ -213,16 +214,13 @@ test("historical frames remain intact while unsupported evaluation batch version
       await writeFile(join(directory, name), frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n", { mode: 0o600 })
     }
     const reviews = await readHistory({ location, query: { kind: "runs" } })
-    expect(reviews.issues).toEqual([])
-    const review = reviews.records[0]
-    if (review?.kind !== "run-finished") throw new Error("missing historical review")
-    expect(review.evidence.result.coverage).not.toHaveProperty("unpublishedCandidateIds")
-    expect(hashJson(review.evidence.result)).toBe(review.evidence.resultDigest)
+    expect(reviews.issues.map(({ code }) => code)).toEqual(["unsupported-version"])
+    expect(reviews.records).toEqual([])
     const stored = await readHistory({ location, query: { kind: "batch", batchId } })
-    expect(stored.issues).toEqual([])
-    expect(stored.records.some((event) => event.kind === "batch-started")).toBe(true)
-    await expect(readEvaluation(batchId, location)).rejects.toThrow("schemaVersion")
-    await expect(reportEvaluation({ batchId, location, out: join(scratch, "report") })).rejects.toThrow("schemaVersion")
+    expect(stored.issues.map(({ code }) => code)).toEqual(["unsupported-version"])
+    expect(stored.records).toEqual([])
+    await expect(readEvaluation(batchId, location)).rejects.toThrow()
+    await expect(reportEvaluation({ batchId, location, out: join(scratch, "report") })).rejects.toThrow()
     expect(snapshot.inputsDigest).toBe("1acf20123095be1ef7b2cc9c65e387208998df1663aa6a6d13b497f81cc75102")
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
@@ -290,7 +288,7 @@ test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scra
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidates = ["C-1", "C-2"].map((id) => ({ id, changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }))
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 }, durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: { kind: "known", inputTokens: 20, outputTokens: 5 }, durationMs: 10 }], usage: { kind: "known", inputTokens: 30, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     await rm(join(scratch, "batch"), { recursive: true })
@@ -319,10 +317,10 @@ test("paired Arm A never displays candidates without a complete discovery sessio
         const path = "src/example/OrderService.java", lines = (await readFile(join(worker.materialDirectory, "head", path), "utf8")).trimEnd().split("\n")
         const line = lines.findIndex((value) => value.includes("return null;")) + 1
         const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
-        return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }], usage: { kind: "known", inputTokens: 20, outputTokens: 10 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
+        return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates: [{ id: "C-1", changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "nullable result", citations: [ref] }] }), usage: knownUsage(10, 5) }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "scripted rejection", evidence: [ref] }] }), usage: knownUsage(10, 5) }], usage: knownUsage(20, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines! }
       } })
       if (!run.discovery) throw new Error("missing scripted discovery")
-      run.discovery.runtime.sessions = [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "interrupted discovery", usage: { kind: "known", inputTokens: 10, outputTokens: 5 } }]
+      run.discovery.runtime.sessions = [{ name: "discover", status: "timeout", code: "discovery-timeout", error: "interrupted discovery", usage: knownUsage(10, 5) }]
       return run
     } })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] }), data = await readEvaluation(summary.batchId, location)
@@ -367,4 +365,24 @@ test("Control B freezes and executes three policies with separate physical runs 
     expect(restored.controlB).toHaveLength(2)
     expect(restored.byArm.monolithic.recall.denominator).toBe(3)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
+}, 30_000)
+
+test("verification timeout preserves specialist merge and candidate-cap evidence in evaluation history", async () => {
+  const { specialistTimeoutWorker } = await import("./fixtures/specialist-timeout")
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-failed-merge-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "merge-key" }
+    const out = join(scratch, "batch")
+    const summary = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out, selection: { kind: "case", id: "dev-null:defect" } }, { env, review: (input, options) => runReview(input, { ...options, discovery: { kind: "forced-specialists" }, runWorker: specialistTimeoutWorker }) })
+    await rm(out, { recursive: true })
+    const data = await readEvaluation(summary.batchId, await resolveStoreLocation({ env, forbiddenCheckouts: [] }))
+    expect(data.observations).toHaveLength(3)
+    for (const observation of data.observations) {
+      expect(observation.status).toBe("budget-truncated")
+      expect(observation.candidateCap).toHaveLength(2)
+      expect(observation.candidates).toHaveLength(8)
+      const evidence = z.object({ "discovery-merge.json": z.object({ rawCandidates: z.array(z.unknown()) }) }).parse(observation.evidence)
+      expect(evidence["discovery-merge.json"].rawCandidates).toHaveLength(18)
+    }
+  } finally { await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)

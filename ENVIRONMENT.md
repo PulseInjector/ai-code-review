@@ -15,6 +15,18 @@ can send up to three requests per call. Only transient failures can retry.
 Retries wait 1,000 ms and 2,000 ms respectively, or longer if `Retry-After`
 requires it. Each wire attempt gets a fresh 60-second deadline bounded by its registered batch, stage, and analysis deadline. A send needs at least 15,000 ms before that deadline. Retry admission reserves its backoff plus the same 15,000 ms within the registered deadline. A stalled stream has no separate idle timer between chunks.
 
+One process-local circuit breaker is shared by sessions using the same validated
+provider, endpoint, and model. Three transport, timeout, or server failures in
+30 seconds open that route for 30 seconds. HTTP 429 retains retry pacing without
+counting toward the threshold. At cooldown expiry, one request probes the route;
+only settled success closes it. Open routes reject sends without consuming a
+wire attempt. Other CLI processes start with independent closed breakers.
+
+Validated structured output is saved at acceptance. A phase timeout can retain
+that output for remaining verification or a partial report. The session remains
+timed out, unsettled usage remains unknown, and no complete checkpoint advances.
+Conflicting output, invalid citations, and content-filter failures cannot salvage.
+
 The runtime blocks standalone `sessions.generate` before it contacts the
 provider. Review does not use it, and OpenCode 2.2.7 does not expose a retry
 hook for that call. If the prompt response is lost, the worker checks the
@@ -97,9 +109,7 @@ Unset or empty uses the primary model for every phase. Separate provider, endpoi
 and credential overrides are rejected. Both configured IDs must be enabled in the
 isolated host. `sessions.json` and `usage.json` retain each phase's model and usage.
 
-Settled input usage includes uncached input plus cache reads and writes.
-Settled output usage includes visible output plus reasoning. Model comparison
-uses these totals; missing dated prices still mean tokens-only reporting.
+Usage keeps five nullable categories: `uncachedInput`, `cacheRead`, `cacheWrite`, `visibleOutput`, and `reasoningOutput`. Missing provider fields remain null. Aggregates retain known subtotals and missing-category counts. Model comparison adds all five categories only when every required category is available. Missing dated prices still mean tokens-only reporting.
 
 `.env.local` is ignored by Git. To make a live model request, run:
 
@@ -124,7 +134,7 @@ bun run review -- --repo /path/to/repo --base <revision> --head <revision> --out
 
 `--repo` defaults to the current directory, and `--head` defaults to `HEAD`. `--base` is required. Omitted `--out` allocates a new private path under `<history-root>/runs/<YYYYMMDDTHHMMSSZ>-<shortRunId>`. The managed parent uses `0700`, rejects symlinks, and stays outside Git checkouts. An explicit output path keeps the existing new-directory and parent-directory requirements.
 
-The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, omitted paths and reasons, and the preparation status. The initial limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Excluded files and exhausted limits are recorded; an omitted changed file or size-limited supporting file makes the preparation status `partial`.
+The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The initial limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
 
 PR reviews also record the selected discovery range, review fingerprint, fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
 
@@ -132,7 +142,7 @@ The source checkout is never used as the material directory. `REVIEW.md`, when p
 
 The 600-second budget covers preparation, worker initialization, old-finding rechecks, discovery, candidate verification, cleanup, and reporting. Analysis stops at second 570. Worker cleanup ends by second 590, leaving the final 10 seconds for parent evidence writes. Git commands share the remaining deadline; the parent interrupts the worker before its deadline and kills its process group if needed. Credential files and the worker's temporary HOME are removed when it exits.
 
-The command writes one JSON summary to stdout and a compact summary with the status, finding count, and report path to stderr. Partial, skipped, and failed runs also print a reason. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If all changed files are omitted, it reports `partial` without starting a model. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
+The command writes one JSON summary to stdout and a compact summary with the status, finding count, and report path to stderr. Partial, skipped, and failed runs also print a reason. Exit code `0` means `complete`, `partial`, or `skipped`; findings do not make this advisory tool fail. Exit code `1` means a failed review or invalid command. Inspect `result.status` and coverage before interpreting zero findings. With no changed files it skips model calls. If every changed path is intentionally excluded and no rechecks are due, it reports `skipped` with reason `all-paths-excluded`. Missing or limited material reports `partial` without starting a model when nothing can be admitted. Invalid input or snapshot preparation fails before a run directory is published; errors after preparation retain a failure report and available replay records.
 
 Run artifacts include:
 
@@ -144,11 +154,48 @@ Run artifacts include:
 | `candidates.json`, `verifications.json`, `sessions.json` | Structured decisions, canonical phase JSON, and bounded accepted/rejected tool submissions with errors and explicit diagnostic truncation. |
 | `coverage.json`, `tool-trace.json`, `timing.json`, `usage.json`, `cleanup.json` | Unfinished work, tool reads and pending pages, phase timing, settled or unknown token usage, and host shutdown. |
 
+### Plan without model work
+
+```sh
+bun run review -- --plan --base main
+bun run src/cli.ts review --plan --repository owner/repo --pr 17
+```
+
+Planning resolves fixed SHAs and applies the same path, patch, and context limits
+as review. It emits one deterministic JSON object, with canonical array ordering,
+coverage decisions, matched force/noise rules, budget counts, policy diagnostics,
+and validated secret-free model routes. There is no UUID or timestamp. Missing
+route fields appear as `unconfigured`; model API keys are never required. Invalid
+supplied fields fail without echoing values. `--out` is invalid with `--plan`.
+No run directory or journal is created. PR planning requires read access and
+removes its disposable fixed repository on success or failure. Classification,
+including skip or incomplete material, exits 0. Input and transport errors exit 1.
+PR planning skips fork, closed, and draft PRs before fetching repository material.
+For eligible PRs it previews full fixed-snapshot classification without loading
+incremental checkpoints or due rechecks.
+
+### Read history telemetry
+
+```sh
+bun run history -- telemetry
+bun run history -- telemetry --format text --since 2026-12-01
+```
+
+Telemetry scans all current frame-2 review journals without repair or pruning.
+JSON is the default. `--since` accepts an ISO calendar date (inclusive midnight
+UTC) or a timestamp with an explicit offset. The summary groups terminal states,
+exclusion/incomplete reasons, known token subtotals and missing-category counts,
+unknown usage sessions, observed steps, returned line spans, salvaged sessions,
+and breaker events. It retains evidence cap flags and estimates no prices.
+An absent store exits 0 with an empty summary and creates no files. Invalid dates,
+corrupt/conflicting frames, and unsupported versions exit 1. Incomplete tails
+remain diagnostics and cannot establish completed runs.
+
 ### Trace a failed or partial review
 
 Keep the run directory; do not rerun into the same output path. Start with `result.json` and check `status`, `stageErrors`, and `coverage`. Exit code `0` covers `partial` and `skipped` too, so it does not prove a complete review.
 
-1. Read `manifest.json` and `coverage.json` for fixed commits, included and omitted files, and coverage limits.
+1. Read `manifest.json` and `coverage.json` for fixed commits, included files, `excludedPaths`, `incompletePaths`, and coverage limits.
 2. Read `candidates.json` and `verifications.json` for discovered findings and their verification decisions.
 3. Read `sessions.json` and `tool-trace.json` for model sessions, tool reads, and submitted results.
 4. Read `timing.json`, `usage.json`, and `cleanup.json` for the deadline, settled usage, and worker shutdown.
@@ -299,7 +346,7 @@ Callers pin the reusable workflow to a full commit SHA. The workflow pins the pr
 
 The workflow is the only comment writer for a repository and a pull request. A caller that runs another publisher outside the workflow breaks that guarantee. The publish command refuses local writes.
 
-A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 3 state. Current handoff schemas are review-result v3 and run-manifest v4; unsupported versions are rejected.
+A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 4 state encoded as canonical padded standard base64. Local history uses frame version 2. Current handoff schemas are review-result v4 and run-manifest v4; unsupported versions are rejected.
 
 A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change. [docs/segment-2-design.md](docs/segment-2-design.md) records the publication freshness rules and the full failure analysis.
 

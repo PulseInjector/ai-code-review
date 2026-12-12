@@ -1,14 +1,16 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { ContextManifest } from "./context"
+import type { Candidate } from "./contracts"
 import { runDiscoveryAndVerification, type DiscoveryWorker } from "./discovery"
 import type { RuntimeResult } from "./runtime/contracts"
 
 const sha = "a".repeat(40)
-const candidate = {
+const candidate: Candidate = {
   id: "C-1",
   changeLocation: { side: "head", path: "src/OrderService.java", startLine: 2, endLine: 2, excerpt: "return null;" },
   trigger: "The customer has no orders",
@@ -23,7 +25,7 @@ async function fixture() {
   for (const side of ["head", "merge-base"]) await mkdir(join(materialDirectory, side, "src"), { recursive: true })
   await writeFile(join(materialDirectory, "head/src/OrderService.java"), "class OrderService {\n  return null;\n}\n")
   await writeFile(join(materialDirectory, "merge-base/src/OrderService.java"), "class OrderService {\n  return List.of();\n}\n")
-  const context = {
+  const context: ContextManifest = {
     snapshot: { baseSha: sha, headSha: "b".repeat(40), mergeBaseSha: sha },
     scope: null, fingerprintInput: null,
     status: "complete",
@@ -32,18 +34,18 @@ async function fixture() {
       { side: "head", path: "src/OrderService.java", mode: "100644", oid: sha, bytes: 40, included: true },
       { side: "merge-base", path: "src/OrderService.java", mode: "100644", oid: sha, bytes: 50, included: true },
     ],
-    changes: [{ sourceSha: sha, status: "M", newPath: "src/OrderService.java", included: true, patch: "material/patches/0001.patch" }],
-    coverage: { includedPaths: ["src/OrderService.java"], omittedPaths: [] },
-  } as ContextManifest
+    changes: [{ oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: sha, status: "M", newPath: "src/OrderService.java", included: true, patch: "material/patches/0001.patch" }],
+    policyDiagnostics: [], coverage: { includedPaths: ["src/OrderService.java"], excludedPaths: [], incompletePaths: [] },
+  }
   return { root, materialDirectory, context }
 }
 
 function runtimeResult(discoveryText: string, verificationText: string): RuntimeResult {
-  const phase = (name: string, text: string) => ({ name, status: "complete" as const, text, usage: { kind: "known" as const, inputTokens: 10, outputTokens: 10 } })
+  const phase = (name: string, text: string) => ({ name, status: "complete" as const, text, usage: knownUsage(10, 10) })
   return {
     status: "complete",
     sessions: [phase("discover", discoveryText), phase("verify", verificationText)],
-    usage: { kind: "known", inputTokens: 20, outputTokens: 20 },
+    usage: knownUsage(20, 20),
     readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] },
     cleanup: { hostClosed: true, forced: false },
     checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: null,
@@ -53,7 +55,7 @@ function runtimeResult(discoveryText: string, verificationText: string): Runtime
 function emptyDiscoveryResult(): RuntimeResult {
   const result = runtimeResult('{"candidates":[]}', '{"verifications":[]}')
   result.sessions.splice(1)
-  result.usage = { kind: "known", inputTokens: 10, outputTokens: 10 }
+  result.usage = knownUsage(10, 10)
   return result
 }
 
@@ -183,7 +185,7 @@ test("rejects a verification path that repeats the snapshot side prefix", async 
     }] })
     const output = runtimeResult(JSON.stringify({ candidates: [candidate] }), verification)
     await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(output))))
-      .rejects.toThrow("citation is not present in the prepared head snapshot")
+      .rejects.toThrow("citation absent-source")
   } finally { await rm(state.root, { recursive: true, force: true }) }
 })
 
@@ -209,10 +211,10 @@ test("the parent independently merges specialist peers and retains incomplete-ro
     const prompts = await buildDiscoveryPrompts(state.context, state.materialDirectory, undefined, [], { kind: "forced-specialists" })
     const result = emptyDiscoveryResult()
     result.sessions = [
-      { name: "discover-logic", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
-      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
-      { name: "discover-contract", status: "failed", code: "model-format", error: "invalid role output", usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
-      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "B-1", decision: "reject", reason: "guarded", evidence: [candidate.changeLocation] }] }), usage: { kind: "known", inputTokens: 2, outputTokens: 1 } },
+      { name: "discover-logic", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: knownUsage(2, 1) },
+      { name: "discover-boundary", status: "complete", text: JSON.stringify({ candidates: [candidate] }), usage: knownUsage(2, 1) },
+      { name: "discover-contract", status: "failed", code: "model-format", error: "invalid role output", usage: knownUsage(2, 1) },
+      { name: "verify", status: "complete", text: JSON.stringify({ verifications: [{ candidateId: "B-1", decision: "reject", reason: "guarded", evidence: [candidate.changeLocation] }] }), usage: knownUsage(2, 1) },
     ]
     const output = await runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })
     expect(output.candidates.map(({ id }) => id)).toEqual(["B-1"])
@@ -221,5 +223,57 @@ test("the parent independently merges specialist peers and retains incomplete-ro
     if (verify.status !== "complete") throw new Error("test requires completed verification")
     verify.text = JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "foreign worker merge", evidence: [candidate.changeLocation] }] })
     await expect(runDiscoveryAndVerification({ ...options(state.context, state.materialDirectory, state.root, mockWorker(result)), preparedPrompts: prompts })).rejects.toThrow("IDs do not match")
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test("deletion anchors require exact fixed merge-base text and an overlapping deleted interval", async () => {
+  const state = await fixture()
+  try {
+    state.context.changes[0]!.fullDeletedLines = [{ startLine: 2, endLine: 2 }]
+    const deleted = { ...candidate, changeLocation: { ...candidate.changeLocation, side: "merge-base", excerpt: "return List.of();" }, citations: [{ ...candidate.citations[0]!, side: "merge-base", excerpt: "return List.of();" }] }
+    const output = runtimeResult(JSON.stringify({ candidates: [deleted] }), JSON.stringify({ verifications: [{ candidateId: candidate.id, decision: "keep", reason: "Deleting the guard exposes the caller.", evidence: deleted.citations }] }))
+    const valid = await runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(output)))
+    expect(valid.issues[0]?.candidate.changeLocation.side).toBe("merge-base")
+    state.context.changes[0]!.fullDeletedLines = [{ startLine: 3, endLine: 3 }]
+    await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(output)))).rejects.toThrow("citation outside-diff")
+    state.context.changes[0]!.fullDeletedLines = [{ startLine: 2, endLine: 2 }]
+    const wrong = runtimeResult(JSON.stringify({ candidates: [{ ...deleted, changeLocation: { ...deleted.changeLocation, excerpt: "different" } }] }), '{"verifications":[]}')
+    await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker(wrong)))).rejects.toThrow("excerpt-mismatch")
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test.each(["mutated-text", "none", "conflict"] as const)("parent receipt verification rejects %s without reconstructing salvage", async (scenario) => {
+  const state = await fixture()
+  try {
+    const { hashText } = await import("./canonical-json")
+    const { resolvePhasePrompt } = await import("./runtime/opencode-v227")
+    const { canonicalizeCandidates } = await import("./contracts")
+    const { salvagePhase } = await import("./runtime/review-output")
+    const rejected = JSON.stringify({ verifications: [{ candidateId: "C-1", decision: "reject", reason: "guarded", evidence: candidate.citations }] })
+    const runWorker: DiscoveryWorker = async (input) => {
+      const runtime = runtimeResult(JSON.stringify({ candidates: [candidate] }), rejected)
+      const promptDigest = hashText(resolvePhasePrompt(input.prompts[1]!.text, JSON.stringify({ candidates: [candidate], identities: canonicalizeCandidates([candidate], state.context.snapshot).occurrences })))
+      runtime.submissions = [{ name: "verify", sessionId: "v", submission: { kind: "accepted", sessionId: "v", userMessageId: "u", promptDigest } }]
+      runtime.acceptedOutputs = [{ sessionId: "v", promptDigest, snapshot: state.context.snapshot, phase: "verify", candidateIds: [candidate.id], callId: "call", text: rejected }]
+      runtime.sessions[1] = salvagePhase({ name: "verify", sessionID: "v", status: "timeout", code: "verification-timeout", error: "deadline", usage: { kind: "unknown", reason: "deadline" } }, runtime, { promptDigest, snapshot: state.context.snapshot, phase: "verify", candidateIds: [candidate.id] })
+      if (scenario === "none") runtime.sessions[1]!.salvage = { kind: "none" }
+      else if (scenario === "mutated-text") runtime.acceptedOutputs[0]!.text = rejected.replace('"reject"', '"keep"')
+      else runtime.acceptedOutputs.push({ ...runtime.acceptedOutputs[0]!, callId: "other", text: rejected.replace('"reject"', '"keep"') })
+      return { ...runtime, status: "timeout", code: "verification-timeout", error: "deadline" }
+    }
+    await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, runWorker))).rejects.toMatchObject({ failure: { code: scenario === "none" ? "verification-timeout" : "model-format" }, verifications: [], checkpoint: { kind: "discovered" } })
+  } finally { await rm(state.root, { recursive: true, force: true }) }
+})
+
+test.each(["verification-timeout", "breaker-open", "model-format", "model-refusal"] as const)("multi-batch verification retains keeps only after a recoverable %s", async (code) => {
+  const state = await fixture()
+  try {
+    const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
+    const runtime = runtimeResult(JSON.stringify({ candidates }), JSON.stringify({ verifications: candidates.slice(0, 4).map(({ id }) => ({ candidateId: id, decision: "keep", reason: "independent check", evidence: candidate.citations })) }))
+    runtime.sessions.push({ name: "verify-1", status: "timeout", code, error: "second batch stopped", usage: { kind: "unknown", reason: "deadline" } })
+    await expect(runDiscoveryAndVerification(options(state.context, state.materialDirectory, state.root, mockWorker({ ...runtime, status: "timeout", code, error: "second batch stopped" })))).rejects.toMatchObject({
+      failure: { code }, checkpoint: { kind: code === "model-format" || code === "model-refusal" ? "discovered" : "verified" },
+      verifications: [...candidates.slice(0, 4).map(({ id }) => ({ candidateId: id, decision: "keep" })), { candidateId: "C-5", decision: "unknown" }],
+    })
   } finally { await rm(state.root, { recursive: true, force: true }) }
 })

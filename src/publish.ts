@@ -13,7 +13,7 @@ import { assertCommentCapacity, canRebuildOwnedComment, CommentCapacityError, ca
 import { GitHubError, type CommentObservation, type GitHubPublisher, type ProductComment, type PullRequestCapture } from "./github"
 import { admitHandoff, type AdmittedRun, type Admission, type ExpectedPublication } from "./handoff"
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha, type Sha256 } from "./identity"
-import { actionsExecutionSchema, identitySchema, recoverableFailureCodes, type ActionsExecution, type Failure } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, isRedPartialFailureCode, type ActionsExecution, type Failure } from "./pr-contracts"
 import type { ProgressSink } from "./progress"
 import { parseFeedback } from "./feedback"
 
@@ -65,9 +65,9 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
   return {
     status: result.status, snapshot: result.snapshot, execution: { ...run.execution, runUrl: runUrl(identity, run.execution) }, resultDigest: run.proposal?.resultDigest ?? hashJson(result),
     scope: result.scope,
-    completedAt: run.completedAt, issues, coverage: { included: result.coverage.includedPaths.length, omitted: result.coverage.omittedPaths.length,
+    completedAt: run.completedAt, issues, coverage: { included: result.coverage.includedPaths.length, excluded: result.coverage.excludedPaths.length, incomplete: result.coverage.incompletePaths.length,
       unverified: result.coverage.unverifiedCandidateIds.length, unpublished: result.coverage.unpublishedCandidateIds.length },
-    usage: result.usage.kind === "known" ? result.usage : { kind: "unknown" }, durationMs: result.durationMs, summarized: issues.some((issue) => issue.summarized),
+    usage: result.usage, durationMs: result.durationMs, summarized: issues.some((issue) => issue.summarized),
     followUp: { due: result.followUp.due, conclusive: result.followUp.rechecks.filter(({ code }) => code.kind !== "unknown").map(({ findingId }) => findingId),
       unknown: result.followUp.rechecks.filter(({ code }) => code.kind === "unknown").map(({ findingId }) => findingId), rejections: result.followUp.feedback.rejections },
   }
@@ -77,7 +77,7 @@ function captureMatchesRun(run: AdmittedRun, current: PullRequestCapture): boole
   if (run.captured !== null && (run.captured.baseSha !== current.baseSha || run.captured.headSha !== current.headSha)) return false
   if (run.outcome.kind === "skipped") {
     if (run.captured === null) return false
-    return run.outcome.reason === "no-changes" ? current.eligibility.kind === "review" : current.eligibility.kind === "skip" && current.eligibility.reason === run.outcome.reason
+    return (run.outcome.reason === "no-changes" || run.outcome.reason === "all-paths-excluded") ? current.eligibility.kind === "review" : current.eligibility.kind === "skip" && current.eligibility.reason === run.outcome.reason
   }
   return run.captured === null || current.eligibility.kind === "review"
 }
@@ -152,7 +152,7 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
       openFindingCount: core.findings.filter(({ tracking }) => tracking.state === "open").length,
       sameRun: previous.kind === "valid" && previous.state.lastAttempt.execution.workflowRunId === execution.workflowRunId,
     })
-    const state: CommentState = { schemaVersion: 3, identity: expected.identity, ...core, consecutiveUnconvergedAutoRuns, lastReport, lastAttempt: published,
+    const state: CommentState = { schemaVersion: 4, identity: expected.identity, ...core, consecutiveUnconvergedAutoRuns, lastReport, lastAttempt: published,
       duplicateCommentIds: previous.duplicateIds.slice(0, 20).map((id) => commentIdSchema.parse(id)), additionalDuplicateCount: Math.max(0, previous.duplicateIds.length - 20) }
     const references = new Map(run?.outcome.kind === "reviewed" ? run.outcome.result.issues.map((issue, index) => [index + 1, issue.candidate.changeLocation]) : [])
     const rendered = renderComment(state, references)
@@ -515,7 +515,7 @@ export async function publishReview(command: PublishCommand, deps: PublishDepend
   }
   if (publication.kind === "failed" || publication.kind === "rejected") publication = { ...publication, failure: { ...publication.failure, message: sanitizePublicationText(publication.failure.message).slice(0, 2_000) } }
   let exitCode: 0 | 1 = publication.kind === "rejected" || publication.kind === "failed" || admission?.kind === "missing" ? 1 : 0
-  if (admission?.kind === "valid" && (admission.run.outcome.kind === "failed" || admission.run.outcome.kind === "reviewed" && admission.run.outcome.result.stageErrors.some((error) => recoverableFailureCodes.has(error.code) && error.code !== "read-budget" && error.code !== "request-budget"))) exitCode = 1
+  if (admission?.kind === "valid" && (admission.run.outcome.kind === "failed" || admission.run.outcome.kind === "reviewed" && admission.run.outcome.result.stageErrors.some((error) => isRedPartialFailureCode(error.code)))) exitCode = 1
   if (publication.kind === "retained") exitCode = 0
   const result: PublishCommandOutcome = { publication, runUrl: execution.runUrl, commentId: publication.kind === "published" ? publication.commentId : evidence.observedCommentId, evidenceDirectory, exitCode }
   const json = sanitizeEvidence({ ...evidence, publication, runUrl: execution.runUrl })

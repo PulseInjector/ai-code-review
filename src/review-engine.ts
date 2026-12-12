@@ -1,3 +1,4 @@
+import { emptyUsage } from "./usage"
 import type { DiscoveryPolicy, PlannedDiscovery, DiscoveryMerge } from "./orchestration"
 import { createHash, randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -6,6 +7,7 @@ import { z } from "zod"
 import { prepareContext, type ScopePreparationOptions, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
 import { buildDiscoveryPrompts, DiscoveryFailure, runDiscoveryAndVerification, validateSpecialistDiscovery, type DiscoveryVerificationResult, type DiscoveryWorker } from "./discovery"
 import type { Candidate, ReviewResult, Verification } from "./contracts"
+import { recoverableFailureCodes } from "./pr-contracts"
 import type { Failure, PhaseCheckpoint, PrReviewResult } from "./pr-contracts"
 import { BudgetExhaustedError, createBudget, systemClock, workerPhaseDeadlines, withinDeadline, writeFilesBefore, type ExecutionBudget } from "./budget"
 import type { ProgressEvent, ProgressSink } from "./progress"
@@ -34,6 +36,7 @@ export type ReviewRun = {
     verifications: Verification[]
     checkpoint: PhaseCheckpoint
     rechecks: ValidatedRecheck[]
+    merge?: DiscoveryVerificationResult["merge"]
   }
   runDirectory: string
 }
@@ -159,7 +162,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
             else if (runtime.readBudget.exhausted || runtime.readBudget.records.some(({ pending }) => pending)) terminal = "partial"
           }
         }
-        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? { kind: "known", inputTokens: 0, outputTokens: 0 }, runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory }
+        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? emptyUsage(), runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory }
         const outcome: CandidateObservation = { kind: "candidate-observation", evidence, terminal, failureCode }
         if (!await writeFilesBefore([[join(runDirectory, "observation.json"), `${JSON.stringify(outcome, null, 2)}\n`], [join(runDirectory, "candidates.json"), `${JSON.stringify(candidates, null, 2)}\n`]], phaseDeadlines.finalEpochMs)) throw new BudgetExhaustedError("observation evidence exceeded the final deadline", "cleanup")
         return outcome
@@ -180,7 +183,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       if (cause instanceof DiscoveryFailure) {
         runtime = cause.runtime
         candidates = cause.candidates
-        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint, rechecks: cause.rechecks }
+        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint, rechecks: cause.rechecks, merge: cause.merge }
       }
       error = { stage: cause instanceof DiscoveryFailure ? cause.stage : cause instanceof BudgetExhaustedError ? "preparation" : "discovery", message: cause instanceof Error ? cause.message : String(cause) }
     }
@@ -208,7 +211,10 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   const artifacts = createRunArtifacts({
       context,
       ...(discovery ? { discovery } : {}),
-      runtime, candidates, promptVersions,
+      runtime, candidates, promptVersions, merge: failureData?.merge,
+      verifications: failureData?.verifications,
+      salvagedPartial: failureData !== undefined && recoverableFailureCodes.has(failureData.failure.code) && failureData.checkpoint.kind !== "none" &&
+        (runtime?.sessions.some(({ salvage }) => salvage?.kind === "accepted") || failureData.checkpoint.kind === "verified" && failureData.verifications.some(({ decision }) => decision !== "unknown")),
       runId,
       durationMs: Date.now() - started,
       ...(error ? { error } : {}),
@@ -225,7 +231,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
     result = finalized.value
   }
   const written = await writeRunArtifacts(runDirectory, result, {
-      discovery, runtime, candidates,
+      discovery, runtime, candidates, merge: failureData?.merge,
       ...(failureData?.verifications.length ? { verifications: failureData.verifications } : {}),
       timing: {
         startedAt: new Date(started).toISOString(),

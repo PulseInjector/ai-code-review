@@ -1,8 +1,9 @@
+import { usageSchema } from "./usage"
 import { feedbackEventSchema, generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 export { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, codeAssessmentSchema, closureReasonSchema, trackingStateSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { codeReferenceSchema, relativePathSchema, snapshotSchema, type PublishedIssue } from "./contracts"
+import { compareCandidates, codeReferenceSchema, relativePathSchema, snapshotSchema, type PublishedIssue } from "./contracts"
 import { canonicalJson, hashJson, compareExecutions, compareInstants, runUrl } from "./canonical-json"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, type Sha256 } from "./identity"
 import { actionsExecutionSchema, executionSchema, identitySchema, failureSchema, skipReasonSchema, type Execution, type PullRequestIdentity, type UsableReviewResult } from "./pr-contracts"
@@ -70,11 +71,8 @@ export const reportSummarySchema = z.strictObject({
   status: z.enum(["complete", "partial"]), snapshot: snapshotSchema, execution: actionsExecutionSchema,
   scope: reviewScopeSchema,
   resultDigest: digestSchema, completedAt: instantSchema, issues: z.array(issueSummarySchema).max(5),
-  coverage: z.strictObject({ included: z.int().nonnegative(), omitted: z.int().nonnegative(), unverified: z.int().min(0).max(8), unpublished: z.int().min(0).max(8) }),
-  usage: z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("known"), inputTokens: z.int().nonnegative(), outputTokens: z.int().nonnegative() }),
-    z.strictObject({ kind: z.literal("unknown") }),
-  ]),
+  coverage: z.strictObject({ included: z.int().nonnegative(), excluded: z.int().nonnegative(), incomplete: z.int().nonnegative(), unverified: z.int().min(0).max(8), unpublished: z.int().min(0).max(8) }),
+  usage: usageSchema,
   durationMs: z.int().nonnegative(), summarized: z.boolean(),
   followUp: z.strictObject({ due: z.array(findingIdSchema), conclusive: z.array(findingIdSchema), unknown: z.array(findingIdSchema),
     rejections: z.array(z.strictObject({ commentId: commentIdSchema, reason: z.string().max(500) })) }).optional(),
@@ -118,7 +116,7 @@ export const stateCoreSchema = stateCoreObjectSchema.superRefine(validateStateCo
 export type StateCore = z.infer<typeof stateCoreSchema>
 
 export const commentStateObjectSchema = z.strictObject({
-  schemaVersion: z.literal(3), identity: identitySchema, ...stateFields,
+  schemaVersion: z.literal(4), identity: identitySchema, ...stateFields,
   consecutiveUnconvergedAutoRuns: z.int().min(0).max(Number.MAX_SAFE_INTEGER),
   lastReport: reportSummarySchema.nullable(), lastAttempt: lastAttemptSchema,
   duplicateCommentIds: z.array(commentIdSchema).max(20), additionalDuplicateCount: z.int().nonnegative(),
@@ -168,6 +166,7 @@ function validateStateCore(state: z.infer<typeof stateCoreObjectSchema>, ctx: z.
   let largest = 0
   for (const finding of state.findings) {
     if (finding.generation !== state.generation || !finding.id.startsWith(`${state.generation}-`) || ids.has(finding.id)) invalid("finding IDs must be unique and belong to the current generation")
+    for (const evidence of [finding.evidence, ...(finding.code.kind === "unknown" ? finding.code.lastConclusive ? [finding.code.lastConclusive] : [] : [finding.code.evidence])]) if ("detailsDigest" in evidence && evidence.findingId !== finding.id) invalid("compaction receipts must bind to their finding ID")
     ids.add(finding.id)
     const number = Number(finding.id.slice(state.generation.length + 1))
     if (!Number.isSafeInteger(number)) invalid("finding number exceeds the safe counter limit")
@@ -265,14 +264,8 @@ export function allocateFindingIds(input: {
 }): { allocated: { id: z.infer<typeof findingIdSchema>; issue: PublishedIssue }[]; nextFindingNumber: number } {
   findingNumberSchema.parse(input.nextFindingNumber)
   findingNumberSchema.parse(input.nextFindingNumber + input.findings.length)
-  const sorted = [...input.findings].sort((left, right) => {
-    const byPath = Buffer.compare(Buffer.from(left.candidate.changeLocation.path), Buffer.from(right.candidate.changeLocation.path))
-    return byPath || left.candidate.changeLocation.startLine - right.candidate.changeLocation.startLine ||
-      hashJson(left.candidate).localeCompare(hashJson(right.candidate))
-  })
-  const allocated = sorted.map((issue, index) => ({
-    id: findingIdSchema.parse(`${input.generation}-${input.nextFindingNumber + index}`), issue,
-  }))
+  const sorted = [...input.findings].sort((left, right) => compareCandidates(left.candidate, right.candidate))
+  const allocated = sorted.map((issue, index) => ({ id: findingIdSchema.parse(`${input.generation}-${input.nextFindingNumber + index}`), issue }))
   return { allocated, nextFindingNumber: input.nextFindingNumber + allocated.length }
 }
 
@@ -465,19 +458,19 @@ export function compactClosedFindings(findings: readonly Finding[], attemptStart
   const fraction = /\.(\d+)/u.exec(start)?.[1]
   const cutoff = new Date(Date.parse(start.replace(/\.\d+(?=Z|[+-])/u, "")) - 30 * 24 * 60 * 60 * 1_000)
     .toISOString().replace(".000Z", fraction === undefined ? "Z" : `.${fraction}Z`)
-  const compact = (evidence: z.infer<typeof findingEvidenceSchema>): z.infer<typeof findingEvidenceSchema> => {
+  const compact = (evidence: z.infer<typeof findingEvidenceSchema>, findingId: Finding["id"]): z.infer<typeof findingEvidenceSchema> => {
     if ("detailsDigest" in evidence) return evidence
     const { excerpt: _, ...reference } = evidence.reference
-    return { snapshot: evidence.snapshot, reference, summary: Array.from(evidence.summary).slice(0, 120).join(""), detailsDigest: hashJson(evidence) }
+    return { snapshot: evidence.snapshot, reference, summary: Array.from(evidence.summary).slice(0, 120).join(""), detailsDigest: hashJson(evidence), findingId, reason: "closed-retention" }
   }
   return findings.map((finding) => {
     if (finding.tracking.state !== "closed" || compareInstants(finding.tracking.closedAt, cutoff) > 0) return finding
     const code = finding.code.kind === "unknown"
-      ? { ...finding.code, lastConclusive: finding.code.lastConclusive === null ? null : compact(finding.code.lastConclusive) }
-      : { ...finding.code, evidence: compact(finding.code.evidence) }
+      ? { ...finding.code, lastConclusive: finding.code.lastConclusive === null ? null : compact(finding.code.lastConclusive, finding.id) }
+      : { ...finding.code, evidence: compact(finding.code.evidence, finding.id) }
     const source = finding.tracking.source
-    return findingSchema.parse({ ...finding, evidence: compact(finding.evidence), code,
-      tracking: { ...finding.tracking, source: source.kind === "code-fixed" ? { ...source, evidence: compact(source.evidence) } : source } })
+    return findingSchema.parse({ ...finding, evidence: compact(finding.evidence, finding.id), code,
+      tracking: { ...finding.tracking, source: source.kind === "code-fixed" ? { ...source, evidence: compact(source.evidence, finding.id) } : source } })
   })
 }
 
@@ -503,11 +496,10 @@ export function matchVerifiedFindings(input: { state: StateCore; issues: readonl
       } else findings = findings.map((finding) => finding.id === primary.id ? { ...primary, path: issue.candidate.changeLocation.path } : finding)
       continue
     }
-    const key = JSON.stringify([issue.candidate.changeLocation.path, issue.candidate.changeLocation.startLine, issue.candidate.rootCause.trim().toLowerCase()])
+    const key = JSON.stringify([issue.candidate.changeLocation.side, issue.candidate.changeLocation.path, issue.candidate.changeLocation.startLine, issue.candidate.changeLocation.endLine, issue.candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()])
     if (!seen.has(key)) { newIssues.push(issue); seen.add(key) }
   }
-  newIssues.sort((left, right) => Buffer.compare(Buffer.from(left.candidate.changeLocation.path), Buffer.from(right.candidate.changeLocation.path)) ||
-    left.candidate.changeLocation.startLine - right.candidate.changeLocation.startLine || hashJson(left.candidate).localeCompare(hashJson(right.candidate)))
+  newIssues.sort((left, right) => compareCandidates(left.candidate, right.candidate))
   return { findings, newIssues: newIssues.slice(0, 5), unpublished: newIssues.slice(5).map(({ candidate }) => candidate.id), pendingMatches }
 }
 
@@ -542,9 +534,9 @@ export function buildStateProposal(input: {
   const fields = { identity: input.identity, inputReceipt: input.inputReceipt, prior: input.prior,
     draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: input.result.snapshot,
     scope: input.result.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
-  const complete = input.result.status === "complete" && input.result.coverage.omittedPaths.length === 0 &&
+  const complete = input.result.status === "complete" && input.result.coverage.incompletePaths.length === 0 &&
     input.result.coverage.unverifiedCandidateIds.length === 0 && input.result.coverage.unpublishedCandidateIds.length === 0 &&
-    input.result.coverage.notes.length === 0 && input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0 && matched.unpublished.length === 0
+    input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0 && matched.unpublished.length === 0
   return stateProposalSchema.parse(complete
     ? { ...fields, kind: "promotable", candidateCheckpoint: { snapshot: input.result.snapshot, reviewFingerprint: input.reviewFingerprint } }
     : { ...fields, kind: "blocked" })

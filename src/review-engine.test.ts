@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { expect, test } from "bun:test"
 import { mkdtemp, readdir, realpath, rm } from "node:fs/promises"
@@ -24,7 +25,7 @@ test("Arm A runs only discovery with unchanged Segment 3 reservations and cannot
       expect(workerInputSchema.safeParse(missingPurpose).success).toBe(false)
       expect(options.phaseDeadlines!.discoveryEpochMs).toBe(options.phaseDeadlines!.finalEpochMs - 300_000)
       expect(options.phaseDeadlines!.analysisStopEpochMs).toBe(options.phaseDeadlines!.finalEpochMs - 30_000)
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: '{"candidates":[]}', usage: { kind: "known", inputTokens: 2, outputTokens: 1 } }], usage: { kind: "known", inputTokens: 2, outputTokens: 1 }, readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: options.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: '{"candidates":[]}', usage: knownUsage(2, 1) }], usage: knownUsage(2, 1), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1, submissions: [], requests: { records: [], capped: false }, phaseDeadlines: options.phaseDeadlines! }
     } } })
     expect(result.kind).toBe("candidate-observation"); expect(result.terminal).toBe("complete")
     expect(reviewResultSchema.safeParse(result).success).toBe(false)

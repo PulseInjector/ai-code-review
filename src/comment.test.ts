@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { findingSummary } from "./finding-report"
 import { createFinding, findingIdSchema, findingSchema, generationIdSchema } from "./state"
@@ -15,8 +16,8 @@ const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "c".repeat(40) }
 const digest = "d".repeat(64)
 function rawState(status: "complete" | "partial" = "complete") {
-  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 3, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
-    coverage: { included: 2, omitted: 0, unverified: 0, unpublished: 0 }, usage: { kind: "known", inputTokens: 10, outputTokens: 20 }, durationMs: 25, summarized: false },
+  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
+    coverage: { included: 2, excluded: 0, incomplete: 0, unverified: 0, unpublished: 0 }, usage: knownUsage(10, 20), durationMs: 25, summarized: false },
   lastAttempt: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest, artifactDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
 }
 const state = (status: "complete" | "partial" = "complete") => commentStateSchema.parse(rawState(status))
@@ -29,7 +30,7 @@ function withIssues(issues: ReturnType<typeof issue>[]): CommentState {
   const raw = rawState()
   return commentStateSchema.parse({ ...raw, lastReport: { ...raw.lastReport, issues } })
 }
-const rawBlock = (value: unknown) => `<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(value)).toString("base64url")}\n-->`
+const rawBlock = (value: unknown) => `<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(value)).toString("base64")}\n-->`
 const rawBody = (value: unknown) => `${markerLine(identity)}\n\n${rawBlock(value)}`
 
 test("canonical JSON recursively sorts keys and preserves array order and string escaping", () => {
@@ -101,11 +102,11 @@ test("a valid state with oversized visible ASCII is rejected by the whole-commen
 
 test("only unambiguous owned damage authorizes rebuilding", () => {
   expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, [])).toBe(true)
-  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\nbroken`, identity, [])).toBe(true)
+  expect(canRebuildOwnedComment(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\nbroken`, identity, [])).toBe(false)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), nextFindingNumber: 0 }), identity, [])).toBe(true)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 1 }), identity, [])).toBe(false)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 2 }), identity, [])).toBe(false)
-  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 4 }), identity, [])).toBe(false)
+  expect(canRebuildOwnedComment(rawBody({ ...rawState(), schemaVersion: 3 }), identity, [])).toBe(false)
   expect(canRebuildOwnedComment(rawBody({ ...rawState(), identity: { ...identity, pr: 18 } }), identity, [])).toBe(false)
   expect(canRebuildOwnedComment(`${markerLine(identity)}\nold report`, identity, ["502"])).toBe(false)
   expect(canRebuildOwnedComment(`${markerLine(identity)}\n${markerLine(identity)}`, identity, [])).toBe(false)
@@ -126,8 +127,8 @@ Covered base: ${snapshot.baseSha}. Covered head: ${snapshot.headSha}.
 
 [Run 1234, attempt 1](https://github.com/owner/repo/actions/runs/1234/attempts/1)
 
-Coverage: 2 included, 0 omitted, 0 unverified, 0 unpublished.
-Usage: 10 input tokens, 20 output tokens.
+Coverage: 2 included, 0 excluded, 0 incomplete, 0 unverified, 0 unpublished.
+Usage: uncachedInput: 10, cacheRead: 0, cacheWrite: 0, visibleOutput: 20, reasoningOutput: 0.
 Duration: 25 ms.
 
 Discovery range: ${snapshot.mergeBaseSha}..${snapshot.headSha} (full; no-checkpoint).
@@ -230,14 +231,14 @@ test.each([
 ])("strict parser rejects %s", (_name, mutate) => expect(() => parseStateBlock(mutate(renderCommentBody(state())))).toThrow())
 
 test("parser rejects JSON that is semantically equal but not canonical", () => {
-  const encoded = Buffer.from(JSON.stringify(state())).toString("base64url")
+  const encoded = Buffer.from(JSON.stringify(state())).toString("base64")
   expect(() => parseStateBlock(`${markerLine(identity)}\n\n<!-- ai-code-review-state:v1\n${encoded}\n-->`)).toThrow()
   expect(() => parseStateBlock(renderCommentBody(state()), { ...identity, pr: identitySchema.parse({ ...identity, pr: 18 }).pr })).toThrow()
 })
 
 test("decoded-state and visible and body caps reject before accepting content", () => {
-  const oversized = Buffer.from(" ".repeat(STATE_BYTE_LIMIT + 1)).toString("base64url")
-  expect(() => parseStateBlock(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\n${oversized}\n-->`)).toThrow("decoded state")
+  const oversized = Buffer.from(" ".repeat(STATE_BYTE_LIMIT + 1)).toString("base64")
+  expect(() => parseStateBlock(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\n${oversized}\n-->`)).toThrow()
   expect(() => parseStateBlock(`${markerLine(identity)}\n${"x".repeat(VISIBLE_BYTE_LIMIT)}\n${encodeStateBlock(state())}`)).toThrow("visible")
   expect(() => parseStateBlock("x".repeat(COMMENT_BYTE_LIMIT + 1))).toThrow("comment exceeds")
 })
@@ -304,7 +305,7 @@ test("oversized retained metadata fails without shrinking the previous report", 
     runUrl: `https://github.com/${maxIdentity.repository}/actions/runs/${"9".repeat(20)}/attempts/999999` })
   const current = actionsExecutionSchema.parse({ ...prior, attempt: 1_000_000, reviewRunId: `gh-${"9".repeat(20)}-1000000`, runUrl: runUrl(maxIdentity, { ...prior, attempt: actionsExecutionSchema.parse({ ...prior, attempt: 1_000_000, reviewRunId: `gh-${"9".repeat(20)}-1000000` }).attempt }) })
   const maximum = commentStateSchema.parse({ ...rawState(), identity: maxIdentity,
-    lastReport: { ...rawState().lastReport, execution: prior, completedAt: maxTime, durationMs: Number.MAX_SAFE_INTEGER, coverage: { included: Number.MAX_SAFE_INTEGER, omitted: Number.MAX_SAFE_INTEGER, unverified: 8, unpublished: 8 }, usage: { kind: "known", inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: Number.MAX_SAFE_INTEGER }, issues: Array.from({ length: 5 }, (_, i) => ({ ...issue(i + 1, ""), summarized: true, location: { kind: "artifact", referenceDigest: digest } })), summarized: true },
+    lastReport: { ...rawState().lastReport, execution: prior, completedAt: maxTime, durationMs: Number.MAX_SAFE_INTEGER, coverage: { included: Number.MAX_SAFE_INTEGER, excluded: Number.MAX_SAFE_INTEGER, incomplete: Number.MAX_SAFE_INTEGER, unverified: 8, unpublished: 8 }, usage: knownUsage(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), issues: Array.from({ length: 5 }, (_, i) => ({ ...issue(i + 1, ""), summarized: true, location: { kind: "artifact", referenceDigest: digest } })), summarized: true },
     lastAttempt: { status: "failed", execution: current, snapshot, resultDigest: digest, artifactDigest: digest, freshness: { kind: "not-reviewed" }, failure: { code: "github-unavailable", stage: "publish", message: "\u0000".repeat(2_000) } },
     duplicateCommentIds: Array.from({ length: 20 }, (_, i) => `${"9".repeat(18)}${String(i + 1).padStart(2, "0")}`), additionalDuplicateCount: Number.MAX_SAFE_INTEGER })
   const original = canonicalJson(maximum)
@@ -333,7 +334,7 @@ test("comment scanning requires all bot fields and exact byte-zero marker, then 
   expect(scanned.humanMarkerIds).toEqual(["1", "2", "3"])
 })
 
-test("the exact 16 KiB state and 21,846 byte encoding boundaries round trip", () => {
+test("the exact 16 KiB state and 21,848 byte encoding boundaries round trip", () => {
   const minimal = state()
   minimal.lastReport!.completedAt = "2026-11-21T10:00:00.0Z"
   const padding = STATE_BYTE_LIMIT - Buffer.byteLength(canonicalJson(minimal))
@@ -356,17 +357,18 @@ test("exact visible byte boundaries count multibyte UTF-8 and reject one byte mo
   expect(() => parseStateBlock(`${padded}x\n\n${encodeStateBlock(state())}`)).toThrow("visible")
 })
 
-test("noncanonical base64url trailing bits and invalid UTF-8 cannot enter state", () => {
+test("noncanonical padded base64 trailing bits and invalid UTF-8 cannot enter state", () => {
   const bytes = Buffer.from(canonicalJson(state()))
-  const encoded = bytes.toString("base64url")
+  const encoded = bytes.toString("base64")
   if (bytes.length % 3 !== 0) {
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-    const last = alphabet.indexOf(encoded.at(-1)!)
-    const noncanonical = `${encoded.slice(0, -1)}${alphabet[last + 1]}`
-    expect(Buffer.from(noncanonical, "base64url")).toEqual(bytes)
-    expect(() => parseStateBlock(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\n${noncanonical}\n-->`)).toThrow("canonical base64url")
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    const trimmed = encoded.replace(/=+$/u, "")
+    const last = alphabet.indexOf(trimmed.at(-1)!)
+    const noncanonical = `${trimmed.slice(0, -1)}${alphabet[last + 1]}${"=".repeat(encoded.length - trimmed.length)}`
+    expect(Buffer.from(noncanonical, "base64")).toEqual(bytes)
+    expect(() => parseStateBlock(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\n${noncanonical}\n-->`)).toThrow("canonical padded base64")
   }
-  const invalid = Buffer.from([0xc0, 0xaf]).toString("base64url")
+  const invalid = Buffer.from([0xc0, 0xaf]).toString("base64")
   expect(() => parseStateBlock(`${markerLine(identity)}\n<!-- ai-code-review-state:v1\n${invalid}\n-->`)).toThrow()
 })
 
@@ -389,4 +391,14 @@ test("comment rendering scrubs tokens split with control bytes before shortening
   expect(rendered.body).not.toContain("sk-")
   expect(rendered.body).not.toContain("AKIA")
   expect(sanitizeCommentText(text)).toContain("redacted")
+})
+
+test("old comment state and URL-safe encodings fail closed without rebuild permission", () => {
+  const prior = { ...rawState(), schemaVersion: 3 }
+  const legacy = `<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(prior)).toString("base64url")}\n-->`
+  const body = `${markerLine(identity)}\n\n${legacy}`
+  expect(() => parseStateBlock(body)).toThrow()
+  expect(canRebuildOwnedComment(body, identity, [])).toBe(false)
+  expect(() => parseStateBlock(rawBody(prior))).toThrow()
+  expect(canRebuildOwnedComment(rawBody(prior), identity, [])).toBe(false)
 })

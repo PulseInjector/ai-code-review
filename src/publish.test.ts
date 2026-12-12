@@ -1,3 +1,4 @@
+import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
 import { createReviewFingerprint, buildStateProposal, coreOf } from "./state"
@@ -33,8 +34,8 @@ function execution(id = "1234", attempt = 1, triggeredAt = time): ActionsExecuti
 }
 function reviewed(ex: ActionsExecution = execution(), status: "complete" | "partial" = "complete"): PrOutcome {
   return prOutcomeSchema.parse({ kind: "reviewed", result: { runId: ex.reviewRunId, snapshot, scope: scopeFixture(snapshot, digest), status, issues: [],
-    coverage: { includedPaths: ["src/Example.java"], omittedPaths: [], unverifiedCandidateIds: status === "partial" ? ["C-1"] : [], unpublishedCandidateIds: [], notes: [] },
-    stageErrors: [], usage: { kind: "known", inputTokens: 1, outputTokens: 2 },
+    coverage: { includedPaths: ["src/Example.java"], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: status === "partial" ? ["C-1"] : [], unpublishedCandidateIds: [], notes: [] },
+    stageErrors: [], usage: knownUsage(1, 2),
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 25 } })
 }
 function runFor(ex = execution(), outcome = reviewed(ex)): AdmittedRun {
@@ -271,7 +272,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
     },
     async readWorkflow() { control.workflowCalls += 1; return control.workflow },
     async prepareFixedRepository() { throw new Error("publish must not prepare a review") },
-    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, baseRulesDigest: null, configuration: null, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
+    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, baseRulesDigest: null, configuration: null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
     async readFixedLines() { throw new Error("zero issues need no citation lines") },
     async readArtifactReceipt() { return control.missing ? null : { id: "1", name: `ai-code-review-handoff-${ex.workflowRunId}-${ex.attempt}`, workflowRunId: ex.workflowRunId, bytes: 1, expired: false, digest: null } },
     async readProductComment() {
@@ -1070,4 +1071,24 @@ test("the shared publish budget blocks every write once the clock reaches its de
   expect(result.publication).toMatchObject({ kind: "failed", failure: { code: "github-unavailable" } })
   expect(result.exitCode).toBe(1)
   expect(f.control.writes).toHaveLength(0)
+})
+
+test("all-paths-excluded skip publishes against matching reviewable SHAs and preserves prior state", () => {
+  const ex = { ...execution("1233"), trigger: { kind: "pull-request", action: "synchronize" } as const }
+  const oldRun = runFor(ex, reviewed(ex, "partial"))
+  if (oldRun.outcome.kind !== "reviewed") throw new Error("fixture requires a report")
+  const reference = { side: "head", path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "return null;" } as const
+  oldRun.outcome.result.issues.push({ candidate: { id: "C-old", changeLocation: reference, trigger: "Empty", consequence: "Caller fails", rootCause: "Null return", citations: [reference] }, verification: { candidateId: "C-old", decision: "keep", reason: "Caller iterates", evidence: [reference] } })
+  oldRun.proposal = buildStateProposal({ identity, execution: ex, inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: oldRun.outcome.result })
+  const prior = stateFor(oldRun)
+  expect(prior.findings).toHaveLength(1)
+  expect(prior.consecutiveUnconvergedAutoRuns).toBe(1)
+  const input = pureInput(runFor(execution("1234"), { kind: "skipped", reason: "all-paths-excluded", snapshot }))
+  input.previous = observation(prior)
+  const decision = decidePublish(input)
+  expect(decision.kind).toBe("write")
+  if (decision.kind !== "write") throw new Error("expected skip publication")
+  expect(decision.state.lastReport).toEqual(prior.lastReport)
+  expect(decision.state.findings).toEqual(prior.findings)
+  expect(decision.state.consecutiveUnconvergedAutoRuns).toBe(1)
 })

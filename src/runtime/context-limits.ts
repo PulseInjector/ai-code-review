@@ -65,7 +65,7 @@ export function createContextLimitsPlugin(options: {
         if (budget.exhausted) {
           budget.records.push({ sessionID: event.sessionID, callID: event.id, tool: toolNameSchema.parse(event.tool),
             path: input.path ?? ".", pattern: input.pattern, offset: input.offset, limit,
-            status: "budget-exhausted", returnedBytes: 0, truncated: true, pending: true, truncationKind: "read-budget" })
+            firstLine: null, lastLine: null, status: "budget-exhausted", returnedBytes: 0, truncated: true, pending: true, truncationKind: "read-budget" })
           onChange()
           onExhausted()
           throw new Error("review read budget exhausted")
@@ -84,7 +84,7 @@ export function createContextLimitsPlugin(options: {
           const record: ReadRecord = {
             sessionID: event.sessionID, callID: event.id, tool: toolNameSchema.parse(event.tool),
             path: resolve(materialDirectory, input.path ?? "."), pattern: input.pattern, offset: input.offset,
-            limit: clampReadLimit(input.limit, limits.maxLines), status: event.status, returnedBytes: 0, truncated: false, pending: false,
+            limit: clampReadLimit(input.limit, limits.maxLines), firstLine: null, lastLine: null, status: event.status, returnedBytes: 0, truncated: false, pending: false,
           }
           if (event.status === "error") {
             budget.records.push(record)
@@ -112,10 +112,17 @@ export function createContextLimitsPlugin(options: {
             const firstLine = page.success ? page.data.offset : input.offset ?? 1
             const lineNumbers = [...output.matchAll(/^(\d+): /gmu)].map((match) => Number(match[1]))
             const lastLine = lineNumbers.at(-1)
-            if (record.truncated) record.nextOffset = lastLine === undefined ? firstLine : lastLine + 1
+            record.firstLine = lineNumbers[0] ?? null
+            record.lastLine = lastLine ?? null
+            if (record.truncationKind === "line-limit") record.nextOffset = Number(/^([0-9]+): .*?\.\.\. \(line truncated to /mu.exec(output)?.[1] ?? record.firstLine ?? firstLine)
+            else if (record.truncated) record.nextOffset = lastLine === undefined ? firstLine : lastLine + 1
             for (const previous of budget.records) {
               if (previous.sessionID !== record.sessionID || !previous.pending || previous.tool !== "read" || previous.path !== record.path || previous.nextOffset === undefined) continue
-              if (firstLine > previous.nextOffset || (lastLine !== undefined && lastLine < previous.nextOffset)) continue
+              if (record.firstLine === null || lastLine === undefined || record.firstLine > previous.nextOffset || lastLine < previous.nextOffset) continue
+              if (previous.truncationKind === "line-limit") {
+                if (!record.truncated) previous.pending = false
+                continue
+              }
               if (record.truncated) previous.nextOffset = record.nextOffset
               else previous.pending = false
             }

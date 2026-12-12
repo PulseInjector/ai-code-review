@@ -4,6 +4,8 @@ import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createAutoRunPath, openJournal, pruneReviewHistory, readHistory, resolveStoreLocation, type StoreEvent } from "./local-store"
+import { hashJson, hashText } from "./canonical-json"
+import { unavailableUsage } from "./usage"
 
 const scratch: string[] = []
 async function setup() {
@@ -13,8 +15,8 @@ async function setup() {
   return { directory, location }
 }
 afterEach(async () => { await Promise.all(scratch.splice(0).map((path) => rm(path, { recursive: true, force: true }))) })
-const event = (runId = randomUUID()): Extract<StoreEvent, { kind: "run-started" }> => ({ kind: "run-started", runId, at: "2026-12-07T00:00:00Z", repository: { path: "/synthetic" }, versions: {} })
-async function write(location: Awaited<ReturnType<typeof setup>>["location"], events = [event()]) {
+const event = (runId: string = randomUUID()): Extract<StoreEvent, { kind: "run-started" }> => ({ kind: "run-started", runId, at: "2026-12-07T00:00:00Z", repository: { path: "/synthetic" }, versions: {} })
+async function write(location: Awaited<ReturnType<typeof setup>>["location"], events: StoreEvent[] = [event()]) {
   const writer = await openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
   for (const item of events) await writer.append(item)
   await writer.close()
@@ -65,6 +67,7 @@ test("durable private frames survive fresh reads, redact secrets and seal once",
   expect(bytes).not.toContain("SENTINEL")
   expect(bytes).not.toContain("ghp_")
   const frames = bytes.trim().split("\n").map((line) => JSON.parse(line))
+  expect(frames[0].version).toBe(2)
   expect(frames[0].redacted).toBe(true)
   expect(frames.at(-1).event.kind).toBe("shard-sealed")
   const snapshot = await readHistory({ location, query: { kind: "runs" } })
@@ -201,4 +204,132 @@ test("unsafe permission errors name the path and octal mode with a private-direc
   await expect(openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })).rejects.toThrow(`managed history directories must have private 0700 permissions: ${journals} has mode 0755; set REVIEW_HISTORY_DIRECTORY=<private-0700-path>`)
   expect((await lstat(journals)).mode & 0o777).toBe(0o755)
   expect(await readdir(directory)).toEqual(["store"])
+})
+
+test("frame v2 retains bounded runtime capacity flags and salvage digest without duplicate text", async () => {
+  const { historyRuntimeEvidenceSchema, historySessionsSchema } = await import("./history-wire")
+  const { unavailableUsage } = await import("./usage")
+  const { hashJson } = await import("./canonical-json")
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const digest = "c".repeat(64)
+  const output = { sessionId: "session", promptDigest: digest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: "accepted" }
+  const runtimeEvidence = { readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] }, acceptedOutputs: Array.from({ length: 24 }, (_, index) => ({ ...output, sessionId: index === 0 ? "session" : `session-${index}`, callId: `call-${index}` })), acceptedOutputsCapped: false, breakerPolicy: null, breakerEvents: [], breakerEventsCapped: false }
+  expect(historyRuntimeEvidenceSchema.safeParse(runtimeEvidence).success).toBe(true)
+  expect(historyRuntimeEvidenceSchema.safeParse({ ...runtimeEvidence, acceptedOutputs: [...runtimeEvidence.acceptedOutputs, output] }).success).toBe(false)
+  const { acceptedOutputsCapped, ...missingFlag } = runtimeEvidence
+  expect(historyRuntimeEvidenceSchema.safeParse(missingFlag).success).toBe(false)
+  const { breakerEventsCapped, ...missingBreakerFlag } = runtimeEvidence
+  expect(historyRuntimeEvidenceSchema.safeParse(missingBreakerFlag).success).toBe(false)
+  const salvage = { kind: "accepted" as const, sessionId: "session", promptDigest: digest, snapshot, candidateIds: [], callIds: ["call-0"], textDigest: hashText(output.text) }
+  const sessions = [{ name: "discover", sessionID: "session", status: "timeout", code: "discovery-timeout", error: "deadline", usage: unavailableUsage(), salvage }]
+  expect(historySessionsSchema.safeParse(sessions).success).toBe(true)
+  expect(historySessionsSchema.safeParse([{ ...sessions[0], salvage: { ...salvage, text: "duplicate" } }]).success).toBe(false)
+  const { location } = await setup(), runId = randomUUID()
+  const result = { runId, snapshot, scope: null, status: "partial" as const, skip: null, issues: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: [{ path: "runtime/discovery", reason: "unfinished" as const }], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [], usage: unavailableUsage(), versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 1 }
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: [], deadlineEpochMs: Date.now() + 30_000 })
+  await writer.append({ kind: "run-finished", evidence: { runId, at: "2026-12-11T00:00:00Z", repository: { path: "/synthetic" }, result, resultDigest: hashJson(result), candidates: [], verifications: [], configuration: {}, timing: {}, sessions: historySessionsSchema.parse(sessions), candidateOccurrences: [], runtimeEvidence: historyRuntimeEvidenceSchema.parse(runtimeEvidence), terminalFailure: "budget-truncated" } })
+  await writer.close()
+  const stored = await readHistory({ location, query: { kind: "runs" } })
+  expect(stored.issues).toEqual([])
+  expect(stored.records[0]).toMatchObject({ kind: "run-finished", evidence: { runtimeEvidence, sessions } })
+  const { historyTelemetry } = await import("./local-store")
+  const telemetry = await historyTelemetry({ location, since: "2026-12-11" })
+  expect(telemetry).toMatchObject({ runs: 1, terminalStates: { partial: 1 }, incompleteReasons: { unfinished: 1 }, salvagedSessions: 1,
+    steps: { known: 0, unavailableSessions: 1 }, usage: { kind: "known", uncachedInput: null, missing: { uncachedInput: 1 } } })
+  expect((await historyTelemetry({ location, since: "2026-12-12" })).runs).toBe(0)
+})
+
+test("telemetry scans every review shard, filters inclusively, and never repairs an incomplete tail", async () => {
+  const { historyTelemetry } = await import("./local-store")
+  const { directory, location } = await setup()
+  for (let index = 0; index < 22; index++) await write(location, [{ ...event(), at: index === 0 ? "2026-12-01T00:00:00Z" : "2026-12-12T00:00:00Z" }])
+  const path = join(location.root, "journals/review", (await readdir(join(location.root, "journals/review")))[0]!)
+  await appendFile(path, '{"unfinished":')
+  const before = await readFile(path, "utf8")
+  const summary = await historyTelemetry({ location, since: "2026-12-12" })
+  expect(summary).toMatchObject({ runs: 0, unfinishedRuns: 21, scannedShards: 22, issues: [{ code: "incomplete-tail" }] })
+  expect(await readFile(path, "utf8")).toBe(before)
+  expect(await readdir(directory)).toEqual(["store"])
+})
+
+function salvagedEvent(): Extract<StoreEvent, { kind: "run-finished" }> {
+  const runId = randomUUID(), digest = hashText("prompt")
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const output = { sessionId: "s", promptDigest: digest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: "accepted PRIVATE-OUTPUT" }
+  const result = { runId, snapshot, scope: null, status: "partial" as const, skip: null, issues: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: [], unverifiedCandidateIds: [], unpublishedCandidateIds: [], notes: [] }, stageErrors: [], usage: unavailableUsage(), versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 1 }
+  return { kind: "run-finished", evidence: { runId, at: "2026-12-11T00:00:00Z", repository: { path: "/synthetic" }, result, resultDigest: hashJson(result), candidates: [], verifications: [], configuration: {}, timing: {}, candidateOccurrences: [], terminalFailure: "budget-truncated",
+    sessions: [{ name: "discover", sessionID: "s", status: "timeout", code: "discovery-timeout", error: "deadline", usage: unavailableUsage(), salvage: { kind: "accepted", sessionId: "s", promptDigest: digest, snapshot, candidateIds: [], callIds: ["call"], textDigest: hashText(output.text) } }],
+    runtimeEvidence: { readBudget: { consumedBytes: 0, truncated: false, exhausted: false, records: [] }, acceptedOutputs: [output], acceptedOutputsCapped: false, breakerPolicy: null, breakerEvents: [], breakerEventsCapped: false } } }
+}
+
+test("history rejects unbound salvage and checks original digests before redaction", async () => {
+  const { location } = await setup()
+  const writer = await openJournal({ location, scope: { kind: "review" }, secrets: ["PRIVATE-OUTPUT"], deadlineEpochMs: Date.now() + 30_000 })
+  for (const change of ["callIds", "digest", "sessionID", "status", "capped", "snapshot", "duplicate-call", "phase", "partial-calls"] as const) {
+    const item = salvagedEvent(), session = item.evidence.sessions[0]!, salvage = session.salvage
+    if (salvage?.kind !== "accepted" || !item.evidence.runtimeEvidence) throw new Error("invalid test fixture")
+    if (change === "callIds") salvage.callIds = ["foreign"]
+    if (change === "digest") salvage.textDigest = hashText("other")
+    if (change === "sessionID") delete session.sessionID
+    if (change === "status") item.evidence.sessions = [{ name: session.name, sessionID: session.sessionID, usage: session.usage, salvage, status: "complete", text: "{}" }]
+    if (change === "capped") item.evidence.runtimeEvidence.acceptedOutputsCapped = true
+    if (change === "snapshot") salvage.snapshot = { ...salvage.snapshot, headSha: "e".repeat(40) }
+    if (change === "duplicate-call") salvage.callIds = ["call", "call"]
+    if (change === "phase") item.evidence.runtimeEvidence.acceptedOutputs[0]!.phase = "verify"
+    if (change === "partial-calls") item.evidence.runtimeEvidence.acceptedOutputs.push({ ...item.evidence.runtimeEvidence.acceptedOutputs[0]!, callId: "extra" })
+    await expect(writer.append(item)).rejects.toThrow()
+  }
+  const valid = salvagedEvent()
+  await writer.append(valid); await writer.close()
+  const stored = await readHistory({ location, query: { kind: "runs" } })
+  expect(stored.issues).toEqual([])
+  expect(stored.redactions).toHaveLength(1)
+  expect(stored.records[0]).toMatchObject({ kind: "run-finished", evidence: { sessions: valid.evidence.sessions, runtimeEvidence: { acceptedOutputs: [{ text: "accepted [redacted]" }] } } })
+})
+
+test("history readers reject forged unredacted salvage receipts even with a valid frame digest", async () => {
+  const { location } = await setup()
+  await write(location, [salvagedEvent()])
+  const directory = join(location.root, "journals/review"), path = join(directory, (await readdir(directory))[0]!)
+  const lines = (await readFile(path, "utf8")).trim().split("\n")
+  const frame = JSON.parse(lines[0]!)
+  frame.event.evidence.sessions[0].salvage.textDigest = hashText("forged")
+  frame.originalDigest = hashJson(frame.event)
+  const { digest: _digest, ...base } = frame
+  await writeFile(path, JSON.stringify({ ...base, digest: hashJson(base) }) + "\n", { mode: 0o600 })
+  expect((await readHistory({ location, query: { kind: "runs" } })).issues).toMatchObject([{ code: "damaged-frame", line: 1 }])
+})
+
+test.each([true, false])("bounded history scanning rejects an oversized %s-terminated line", async (terminated) => {
+  const { location } = await setup()
+  await write(location)
+  const directory = join(location.root, "journals/review"), path = join(directory, (await readdir(directory))[0]!)
+  const first = (await readFile(path, "utf8")).split("\n")[0]!
+  await writeFile(path, first + "\n" + "x".repeat(4 * 1024 * 1024 + 1) + (terminated ? "\n" : ""), { mode: 0o600 })
+  expect((await readHistory({ location, query: { kind: "runs" } })).issues).toMatchObject([{ code: "damaged-frame", line: 2 }])
+  const { historyTelemetry } = await import("./local-store")
+  expect(await historyTelemetry({ location, since: "2026-12-12" })).toMatchObject({ runs: 0, issues: [{ code: "damaged-frame", line: 2 }], scannedShards: 1 })
+})
+
+test("history shard admission rejects a FIFO before opening it", async () => {
+  const { location } = await setup()
+  await write(location)
+  const directory = join(location.root, "journals/review"), path = join(directory, (await readdir(directory))[0]!)
+  await rm(path)
+  expect(Bun.spawnSync(["mkfifo", "-m", "600", path]).exitCode).toBe(0)
+  await expect(readHistory({ location, query: { kind: "runs" } })).rejects.toThrow("private regular files")
+})
+
+test("streaming telemetry retains cross-shard completion and conflict integrity across --since", async () => {
+  const { historyTelemetry } = await import("./local-store")
+  const { location } = await setup(), finished = salvagedEvent(), oldStart = event(finished.evidence.runId)
+  const recent = { ...event(), at: "2026-12-12T00:00:00Z" }
+  const earlyFailure: StoreEvent = { kind: "run-failed-before-snapshot", evidence: { runId: recent.runId, at: "2026-12-13T00:00:00Z", repository: recent.repository, code: "failed", message: "failed" } }
+  finished.evidence.at = "2026-12-12T00:00:00Z"
+  await write(location, [oldStart, recent])
+  await write(location, [finished, earlyFailure])
+  await write(location, [finished])
+  expect(await historyTelemetry({ location, since: "2026-12-12" })).toMatchObject({ runs: 1, unfinishedRuns: 0, terminalStates: { partial: 1, "failed-before-snapshot": 1 }, salvagedSessions: 1, issues: [], scannedShards: 3 })
+  await write(location, [{ ...oldStart, versions: { conflicting: true } }])
+  expect((await historyTelemetry({ location, since: "2026-12-12" })).issues).toMatchObject([{ code: "conflict" }])
 })

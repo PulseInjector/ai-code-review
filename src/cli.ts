@@ -1,3 +1,5 @@
+import { canonicalizeCandidates } from "./contracts"
+import { historySessionsSchema } from "./history-wire"
 import type { ReviewInput } from "./context"
 import type { ReviewResult } from "./contracts"
 import { relativePathSchema } from "./contracts"
@@ -19,6 +21,9 @@ import { hashJson } from "./canonical-json"
 
 export type Command =
   | { kind: "review-local"; input: Omit<ReviewInput, "out"> & { out?: string } }
+  | { kind: "plan-local"; input: Omit<ReviewInput, "out"> }
+  | { kind: "plan-pr"; repository: string; pr: number; config: string }
+  | { kind: "history-telemetry"; format: "json" | "text"; since?: string }
   | { kind: "review-pr"; repository: string; pr: number; config: string; out: string }
   | { kind: "publish"; repository: string; pr: number; packageDirectory: string; reviewJobResult: JobResult }
   | { kind: "history"; query: HistoryQuery; format: "json" | "text" }
@@ -28,7 +33,7 @@ export type Command =
 export function parseReviewInput(argv: readonly string[], cwd = process.cwd()): Omit<ReviewInput, "out"> & { out?: string } {
   const args = argv[0] === "--" ? argv.slice(1) : argv
   if (args.includes("--help") || args.includes("-h")) {
-    throw new Error("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]")
+    throw new Error("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>] [--plan]")
   }
   const values = new Map<string, string>()
   for (let index = 0; index < args.length; index += 2) {
@@ -45,8 +50,11 @@ export function parseReviewInput(argv: readonly string[], cwd = process.cwd()): 
   return { repo: values.get("--repo") ?? cwd, base, head: values.get("--head") ?? "HEAD", ...(out !== undefined ? { out } : {}) }
 }
 
-const LOCAL_HELP = "usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]"
+const LOCAL_HELP = "usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>] [--plan]"
 const HELP = [LOCAL_HELP,
+  "       bun run src/cli.ts --plan --base <revision> [--repo <path>] [--head <revision>]",
+  "       bun run src/cli.ts review --plan --repository <owner/name> --pr <number> [--config <path>]",
+  "       bun run history -- telemetry [--format json|text] [--since <date>]",
   "       bun run src/cli.ts review --repository <owner/name> --pr <number> [--config <path>] --out <new-directory>",
   "       bun run src/cli.ts publish --repository <owner/name> --pr <number> --package <directory> --review-job-result <result>",
   "       bun run history -- [--limit <number> | --run <uuid> | --batches [--suite dev|acceptance]] [--format json|text]",
@@ -101,6 +109,17 @@ function parsePullRequest(value: string): number {
 export function parseCommand(argv: readonly string[], cwd = process.cwd()): Command {
   const args = normalizedArgs(argv)
   if (args.length === 0) throw new Error(HELP)
+  if (args.includes("--plan")) {
+    if (args.filter((arg) => arg === "--plan").length !== 1 || args.includes("--out")) throw new Error("--plan must occur once and cannot be combined with --out")
+    if (args[0] === "review") {
+      const values = parseFlagValues(args.slice(1).filter((arg) => arg !== "--plan"), ["--repository", "--pr", "--config"])
+      const config = relativePathSchema.parse(values.get("--config") ?? "review.config.json")
+      return { kind: "plan-pr", repository: parseRepository(required(values, "--repository")), pr: parsePullRequest(required(values, "--pr")), config }
+    }
+    const planned = parseCommand(args.filter((arg) => arg !== "--plan"), cwd)
+    if (planned.kind === "review-local") return { kind: "plan-local", input: planned.input }
+    throw new Error("--plan is supported only for local and PR review")
+  }
   if (args[0]!.startsWith("--")) return { kind: "review-local", input: parseReviewInput(args, cwd) }
   const [subcommand, ...flags] = args
   if (subcommand === "eval") return { kind: "eval", args: flags }
@@ -108,6 +127,11 @@ export function parseCommand(argv: readonly string[], cwd = process.cwd()): Comm
     const number = (text: string, label: string) => {
       if (!/^(?:0|[1-9]\d*)$/u.test(text) || !Number.isSafeInteger(Number(text))) throw new Error(`invalid ${label}`)
       return Number(text)
+    }
+    if (flags[0] === "telemetry") {
+      const values = parseFlagValues(flags.slice(1), ["--format", "--since"])
+      return { kind: "history-telemetry", format: z.enum(["json", "text"]).parse(values.get("--format") ?? "json"),
+        ...(values.has("--since") ? { since: values.get("--since")! } : {}) }
     }
     if (flags[0] === "prune") {
       const apply = flags.includes("--apply")
@@ -165,7 +189,7 @@ export function localReviewSummary(result: ReviewResult, runDirectory: string, e
   const lines = [
     `Review ${result.status}: ${result.issues.length} verified issue(s).`,
     `Report: ${join(runDirectory, "report.md")}`,
-    `Coverage: ${result.coverage.includedPaths.length} included, ${result.coverage.omittedPaths.length} omitted, ${result.coverage.unverifiedCandidateIds.length} unverified.`,
+    `Coverage: ${result.coverage.includedPaths.length} included, ${result.coverage.excludedPaths.length} excluded, ${result.coverage.incompletePaths.length} incomplete, ${result.coverage.unverifiedCandidateIds.length} unverified.`,
   ]
   if (result.status !== "complete") {
     const reason = result.stageErrors.map(({ code, message }) => `${code}: ${message}`).join("; ") ||
@@ -195,6 +219,7 @@ export type CommandDependencies = {
   stdout?: (line: string) => void
   stderr?: (line: string) => void
   prDependencies?: (command: PrCommand, budget: ExecutionBudget) => Promise<PrReviewDependencies>
+  planDependencies?: { github: ReturnType<typeof createGitHubReader>; budget: ExecutionBudget }
   publishDependencies?: (command: Extract<Command, { kind: "publish" }>, budget: ExecutionBudget) => Promise<PublishDependencies>
 }
 
@@ -233,6 +258,22 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
   try {
     const command = parseCommand(argv, deps.cwd ?? process.cwd())
     switch (command.kind) {
+      case "plan-local": {
+        const { planLocal } = await import("./planning")
+        stdout(JSON.stringify(await planLocal(command.input, env))); return 0
+      }
+      case "plan-pr": {
+        const { planPullRequest } = await import("./planning")
+        const dependencies = deps.planDependencies ?? { github: createGitHubReader(env), budget: createBudget(systemClock, 600_000) }
+        stdout(JSON.stringify(await planPullRequest(command, dependencies, env))); return 0
+      }
+      case "history-telemetry": {
+        const { historyTelemetry, resolveStoreLocation } = await import("./local-store")
+        const location = await resolveStoreLocation({ env, forbiddenCheckouts: [import.meta.dir] })
+        const summary = await historyTelemetry({ location, since: command.since })
+        stdout(command.format === "json" ? JSON.stringify(summary) : `Runs: ${summary.runs}; unfinished: ${summary.unfinishedRuns}\n${JSON.stringify(summary, null, 2)}`)
+        return summary.issues.some(({ code }) => code !== "incomplete-tail") ? 1 : 0
+      }
       case "eval": {
         const { executeEvalCommand } = await import("./eval")
         const { exitCode, ...summary } = await executeEvalCommand(command.args, env)
@@ -253,9 +294,15 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))
-            const [configuration, timing, sessions] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
+            const [configuration, timing, sessionValues] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
+            const sessions = historySessionsSchema.parse(sessionValues)
+            const rawCandidates = (run.discovery?.merge ?? run.failure?.merge)?.rawCandidates ?? run.discovery?.candidates ?? run.failure?.candidates ?? []
+            const identified = canonicalizeCandidates(rawCandidates, run.context.snapshot)
+            const candidateOccurrences = identified.occurrences.map((occurrence, index) => ({ ...occurrence, candidate: identified.candidates[index]! }))
+            const runtime = run.discovery?.runtime ?? run.failure?.runtime
+            const runtimeEvidence = runtime ? { readBudget: runtime.readBudget, acceptedOutputs: runtime.acceptedOutputs ?? [], acceptedOutputsCapped: runtime.acceptedOutputsCapped ?? false, breakerPolicy: runtime.breakerPolicy ?? null, breakerEvents: runtime.breakerEvents ?? [], breakerEventsCapped: runtime.breakerEventsCapped ?? false } : null
             const appended = await journal.append({ kind: "run-finished", evidence: { runId, at: new Date().toISOString(), repository, result: run.artifacts.result, resultDigest: hashJson(run.artifacts.result),
-              candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions,
+              candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions, candidateOccurrences, runtimeEvidence,
               terminalFailure: ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "") ? "budget-truncated" : run.artifacts.result.status === "failed" ? "run-failed" : "none" } })
             await journal.close()
             history = { kind: "committed", runId, recordDigest: appended.digest }

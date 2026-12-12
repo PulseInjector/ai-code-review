@@ -1,3 +1,4 @@
+import { usageTotals } from "./usage"
 import { discoveryPolicySchema } from "./orchestration"
 import { modelRoutingSchema, priceTableSchema, lookupModelPrice } from "./model-routing"
 import { z } from "zod"
@@ -95,7 +96,8 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
     walls.push(observation.wallMs); works.push(observation.sessionWorkMs)
     for (const stage of observation.stages) stages.set(stage.stage, [...stages.get(stage.stage) ?? [], stage.ms])
     physical.set(observation.physicalRunId, observation)
-    if (observation.usage.kind === "known") spread.push(observation.usage.inputTokens + observation.usage.outputTokens)
+    const totals = usageTotals(observation.usage)
+    if (totals) spread.push(totals.inputTokens + totals.outputTokens)
     for (const recheck of observation.rechecks) {
       if (recheck.actual === "persists") { persistsTotal++; if (recheck.predicted === "persists") persistsCorrect++ }
       else { addressedTotal++; if (recheck.predicted === "addressed") addressedCorrect++ }
@@ -155,29 +157,32 @@ export function computeMetrics(batch: FrozenBatch, observations: readonly Observ
   let logicalInput = 0, logicalOutput = 0, logicalUnknown = 0
   for (const slot of schedule) {
     const observation = byId.get(slot.observationId)
-    if (!observation || observation.usage.kind === "unknown") logicalUnknown++
-    else { logicalInput += observation.usage.inputTokens; logicalOutput += observation.usage.outputTokens }
+    const totals = observation ? usageTotals(observation.usage) : null
+    if (!totals) logicalUnknown++
+    else { logicalInput += totals.inputTokens; logicalOutput += totals.outputTokens }
   }
   const priceDates = new Set<string>(), byModel: Record<string, { input: number; output: number }> = {}
   for (const observation of physical.values()) {
     const usage = arm === undefined ? observation.physicalUsage : observation.usage
-    if (usage.kind === "unknown") { unknownRuns++; continue }
-    input += usage.inputTokens; output += usage.outputTokens
+    const totals = usageTotals(usage)
+    if (!totals) { unknownRuns++; continue }
+    input += totals.inputTokens; output += totals.outputTokens
     const routing = batch.provenance.routing
     const singleModel = routing.discovery.id === routing.verification.id
     const parsed = z.object({ sessions: z.array(z.object({ name: z.string(), modelId: z.string(), usage: historyUsageSchema })) }).safeParse(observation.evidence)
     const sessions = parsed.success ? parsed.data.sessions.filter((session) => arm !== "paired-a" || session.name === "discover") : []
     const attributed = singleModel ? [{ modelId: routing.discovery.id, usage }] : sessions
-    if (!singleModel && (sessions.some((session) => session.usage.kind === "unknown") ||
-      sessions.reduce((sum, session) => sum + (session.usage.kind === "known" ? session.usage.inputTokens : 0), 0) !== usage.inputTokens ||
-      sessions.reduce((sum, session) => sum + (session.usage.kind === "known" ? session.usage.outputTokens : 0), 0) !== usage.outputTokens)) { unknownRuns++; continue }
+    if (!singleModel && (sessions.some((session) => usageTotals(session.usage) === null) ||
+      sessions.reduce((sum, session) => sum + (usageTotals(session.usage)?.inputTokens ?? 0), 0) !== totals.inputTokens ||
+      sessions.reduce((sum, session) => sum + (usageTotals(session.usage)?.outputTokens ?? 0), 0) !== totals.outputTokens)) { unknownRuns++; continue }
     for (const session of attributed) {
-      if (session.usage.kind !== "known") continue
+      const sessionTotals = usageTotals(session.usage)
+      if (!sessionTotals) continue
       const key = `${routing.discovery.providerId}/${session.modelId}`
-      byModel[key] = { input: (byModel[key]?.input ?? 0) + session.usage.inputTokens, output: (byModel[key]?.output ?? 0) + session.usage.outputTokens }
+      byModel[key] = { input: (byModel[key]?.input ?? 0) + sessionTotals.inputTokens, output: (byModel[key]?.output ?? 0) + sessionTotals.outputTokens }
       const price = lookupModelPrice(batch.prices, { providerId: routing.discovery.providerId, modelId: session.modelId }, batch.at.slice(0, 10))
       if (!price) missingPrice = true
-      else { amount += (session.usage.inputTokens * price.inputPerMillion + session.usage.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
+      else { amount += (sessionTotals.inputTokens * price.inputPerMillion + sessionTotals.outputTokens * price.outputPerMillion) / 1_000_000; priceDates.add(price.effectiveDate) }
     }
   }
   const cost: Cost = unknownRuns || logicalUnknown || counts.unfinished ? { kind: "unavailable", reason: "unknown-usage" } : missingPrice || !physical.size ? { kind: "unavailable", reason: "missing-price" } : { kind: "known", currency: "USD", amount, priceDates: [...priceDates].sort() }

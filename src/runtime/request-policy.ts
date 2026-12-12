@@ -2,6 +2,12 @@ import { Plugin } from "@opencode/plugin"
 import type { Failure } from "../pr-contracts"
 import { REQUEST_LEDGER_CAP, type PhaseKind, type RequestLedger, type RequestRecord } from "./contracts"
 import { requestLimits } from "../budget-policy"
+import { modelRouteTargetSchema, type ModelRouteTarget } from "../model-routing"
+import type { RuntimeResult } from "./contracts"
+
+export const breakerPolicy = Object.freeze({ failureThreshold: 3 as const, failureWindowMs: 30_000 as const, cooldownMs: 30_000 as const })
+type BreakerEvent = NonNullable<RuntimeResult["breakerEvents"]>[number]
+type Breaker = { failures: number[]; state: "closed" | "open" | "half-open"; until: number; probe: RequestRecord | null }
 
 export const MODEL_ADMISSION_MS = 15_000
 const DEADLINE_HEADER = "x-ai-review-request-deadline"
@@ -67,7 +73,10 @@ type CallSlot = { lastAttempt: number; retrying: boolean; logicalCall?: number; 
 
 export type RequestPolicy = {
   plugin: Plugin.Plugin
-  register(input: { sessionId: string; phase: PhaseState }): void
+  register(input: { sessionId: string; phase: PhaseState; route: ModelRouteTarget }): void
+  cancelSession(sessionId: string): void
+  settleSession(sessionId: string): void
+  evidence(): Pick<RuntimeResult, "breakerPolicy" | "breakerEvents" | "breakerEventsCapped">
   // The terminal failure code a stopped or retry-exhausted session should carry, or null when the
   // policy made no decision for this session.
   stopCode(sessionId: string): Failure["code"] | null
@@ -95,6 +104,51 @@ export function createRequestPolicyPlugin(options: {
   const activeRetryKind = new Map<string, "primary" | "compaction">()
   const stops = new Map<string, { code: Failure["code"]; error?: SessionRequestError; message?: string }>()
   const phases = new Map<string, PhaseState>()
+  const routes = new Map<string, ModelRouteTarget>()
+  const breakers = new Map<string, Breaker>()
+  const counted = new WeakSet<RequestRecord>()
+  const bodiesComplete = new WeakSet<RequestRecord>()
+  const events: BreakerEvent[] = []
+  let eventsCapped = false
+  const routeFor = (sessionId: string) => {
+    const route = routes.get(sessionId)
+    if (!route) throw new RequestPolicyStop("model-config", "model request requires a registered route")
+    const key = JSON.stringify([route.providerId, route.endpoint, route.id])
+    let breaker = breakers.get(key)
+    if (!breaker) { breaker = { failures: [], state: "closed", until: 0, probe: null }; breakers.set(key, breaker) }
+    return { route, breaker }
+  }
+  const recordEvent = (sessionId: string, kind: BreakerEvent["kind"], record: RequestRecord | null = null, failureClass: BreakerEvent["failureClass"] = null) => {
+    const { route, breaker } = routeFor(sessionId)
+    if (events.length < 256) events.push({ route: { provider: route.providerId, endpoint: route.endpoint, model: route.id }, at: new Date(now()).toISOString(), kind, sessionId,
+      requestSequence: record?.sequence ?? null, failureClass, cooldownUntil: breaker.state === "closed" ? null : breaker.until })
+    else eventsCapped = true
+    onChange()
+  }
+  const releaseProbe = (record: RequestRecord, success: boolean) => {
+    const { breaker } = routeFor(record.sessionId)
+    if (breaker.probe !== record) return
+    breaker.probe = null
+    breaker.state = success ? "closed" : "open"
+    breaker.until = success ? 0 : now() + breakerPolicy.cooldownMs
+    if (success) breaker.failures = []
+    recordEvent(record.sessionId, success ? "closed" : "probe-released", record)
+  }
+  const observeFailure = (record: RequestRecord, error: SessionRequestError) => {
+    if (counted.has(record)) return
+    counted.add(record)
+    const failureClass = classifyRequestError(error)
+    record.failureClass = failureClass
+    const { breaker } = routeFor(record.sessionId)
+    if (!["transport", "timeout", "server-error"].includes(failureClass)) { releaseProbe(record, false); return }
+    breaker.failures = breaker.failures.filter((at) => now() - at <= breakerPolicy.failureWindowMs)
+    breaker.failures.push(now())
+    recordEvent(record.sessionId, "failure", record, failureClass)
+    if (breaker.probe === record || breaker.state === "closed" && breaker.failures.length >= breakerPolicy.failureThreshold) {
+      breaker.state = "open"; breaker.until = now() + breakerPolicy.cooldownMs; breaker.probe = null
+      recordEvent(record.sessionId, "opened", record, failureClass)
+    }
+  }
   const phaseFor = (sessionId: string): PhaseState => {
     const state = phases.get(sessionId)
     if (state === undefined) {
@@ -122,6 +176,9 @@ export function createRequestPolicyPlugin(options: {
   }
   const modelHook = (event: { sessionID: string; kind: RequestRecord["kind"] }): void => {
     phaseFor(event.sessionID)
+    const previousKind = activeRetryKind.get(event.sessionID)
+    const previous = previousKind === undefined ? undefined : slotFor(event.sessionID, previousKind).record
+    if (previous && bodiesComplete.has(previous) && !previous.failureClass) releaseProbe(previous, true)
     const slot = slotFor(event.sessionID, event.kind)
     // The SDK prepares each primary attempt anew. Keep the slot when the retry hook authorized it.
     if (!slot.retrying) {
@@ -154,6 +211,11 @@ export function createRequestPolicyPlugin(options: {
       ledger.capped = true
       stopRequest(event, "request-budget", "the request ledger reached its entry cap")
     }
+    const { breaker } = routeFor(event.sessionID)
+    if (breaker.state === "half-open" || breaker.state === "open" && now() < breaker.until) {
+      recordEvent(event.sessionID, "denied")
+      stopRequest(event, "breaker-open", "the model route circuit breaker is open")
+    }
     const record: RequestRecord = {
       sequence: ++sequence,
       phase: state.phase,
@@ -168,6 +230,10 @@ export function createRequestPolicyPlugin(options: {
       outcome: "started",
     }
     ledger.records.push(record)
+    if (breaker.state === "open") {
+      breaker.state = "half-open"; breaker.probe = record
+      recordEvent(event.sessionID, "probe", record)
+    }
     slot.lastAttempt = attempt
     slot.retrying = false
     slot.record = record
@@ -178,6 +244,7 @@ export function createRequestPolicyPlugin(options: {
     if (typeof event.request === "object" && event.request !== null) openRecords.set(event.request, record)
     if (event.request instanceof Request) {
       event.request.headers.set(DEADLINE_HEADER, String(attemptDeadline))
+      event.request.signal.addEventListener("abort", () => releaseProbe(record, false), { once: true })
     }
     onChange()
   }
@@ -191,6 +258,21 @@ export function createRequestPolicyPlugin(options: {
           record.finishedAt = wallTime()
           record.status = event.response.status
           record.outcome = "response"
+        }
+        // HTTP failures are classified by the SDK retry hook; status 429 can be
+        // quota, and a 500 can carry an explicit terminal provider class.
+        if (event.response.ok && event.response.body) {
+          const reader = event.response.body.getReader()
+          event.response = new Response(new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              try {
+                const next = await reader.read()
+                if (next.done) { bodiesComplete.add(record); controller.close() }
+                else controller.enqueue(next.value)
+              } catch (error) { controller.error(error) }
+            },
+            async cancel(reason) { releaseProbe(record, false); await reader.cancel(reason) },
+          }), { status: event.response.status, statusText: event.response.statusText, headers: event.response.headers })
         }
       }
     }
@@ -216,6 +298,7 @@ export function createRequestPolicyPlugin(options: {
     const record = slot?.record
     const streamTransportError = record?.status === 200 && (event.error.type === "provider.transport" || event.error.type === "provider.timeout")
     if (record !== undefined) {
+      observeFailure(record, event.error)
       record.failureClass = classifyRequestError(event.error)
       if (record.outcome === "started" || streamTransportError) {
         record.finishedAt = wallTime()
@@ -252,10 +335,20 @@ export function createRequestPolicyPlugin(options: {
   }
 
   return {
-    register({ sessionId, phase }) {
+    register({ sessionId, phase, route }) {
       if (phases.has(sessionId)) throw new Error("a session registration is immutable")
+      routes.set(sessionId, modelRouteTargetSchema.parse(route))
       phases.set(sessionId, { ...phase })
     },
+    cancelSession(sessionId) {
+      const { breaker } = routeFor(sessionId)
+      if (breaker.probe?.sessionId === sessionId) releaseProbe(breaker.probe, false)
+    },
+    settleSession(sessionId) {
+      const { breaker } = routeFor(sessionId)
+      if (breaker.probe?.sessionId === sessionId && bodiesComplete.has(breaker.probe) && !breaker.probe.failureClass) releaseProbe(breaker.probe, true)
+    },
+    evidence: () => ({ breakerPolicy, breakerEvents: [...events], breakerEventsCapped: eventsCapped }),
     plugin: Plugin.define({
       id: "review.request-policy",
       async setup(ctx) {

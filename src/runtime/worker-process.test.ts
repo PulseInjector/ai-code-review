@@ -1,3 +1,4 @@
+import { knownUsage } from "../fixtures/usage"
 import { resolveModelRouting } from "../model-routing"
 import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
@@ -38,7 +39,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
     const options = {
       runDirectory: root, materialDirectory: material, apiKey: "proxy-test-key", timeoutMs: 8_000, cleanupGraceMs: 500,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://review-model.invalid/v1", REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover through the configured proxy." }],
     }
     const proxyUrl = `http://127.0.0.1:${proxy.port}`
@@ -67,7 +68,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
   }
 }, 15_000)
 
-for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap"] as const) {
+for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "late-invalid", "content-filter"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))
     const material = join(root, "material")
@@ -88,6 +89,11 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         const bad = { ...reference, ...(scenario === "excerpt" ? { excerpt: "invented" } : { path: "head/change.txt" }) }
         return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [bad] }] }))
       }
+      if (scenario === "late-invalid" && index === 2) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [{ ...reference, excerpt: "invalid after acceptance" }] }] }))
+      if (scenario === "content-filter" && index === 2) {
+        const response = modelResponse("Filtered")
+        return new Response((await response.text()).replace('"finish_reason":"stop"', '"finish_reason":"content_filter"'), { headers: response.headers })
+      }
       if (scenario === "truncated" && index === 2) {
         const response = modelResponse("Incomplete acknowledgement")
         return new Response((await response.text()).replace('"finish_reason":"stop"', '"finish_reason":"length"'), { headers: response.headers })
@@ -103,11 +109,11 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
       const result = await runIsolatedWorker({
         runDirectory: root, materialDirectory: material, apiKey: "submission-test-key",
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-        phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
         prompts: [{ name: "discover", text: "Discover the change through the result tool." }],
       })
       const phase = result.sessions[0]
-      if (["conflict", "wrong-phase", "prose-only", "truncated", "step-cap"].includes(scenario)) {
+      if (["conflict", "wrong-phase", "prose-only", "truncated", "step-cap", "late-invalid", "content-filter"].includes(scenario)) {
         expect(result.status).toBe("failed")
         expect(phase?.status).toBe("failed")
         expect(phase).not.toHaveProperty("text")
@@ -116,7 +122,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         if (phase?.status !== "complete") throw new Error("expected complete discovery")
         expect(JSON.parse(phase.text)).toEqual(valid)
         expect(phase.outputSubmissions?.records.map((record) => record.status)).toEqual(scenario === "duplicate" ? ["accepted", "accepted"] : scenario === "required-choice" ? ["accepted"] : ["rejected", "accepted"])
-        expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "not present in the prepared" : "accepted")
+        expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
         expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests.at(-1)!)).tool_choice).toBe("none")
       }
       expect(result.requests.records).toHaveLength(requests.length)
@@ -164,7 +170,7 @@ test("validated empty discovery skips all verify sessions and requests, using sc
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "structured-test-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
       prompts: [{ name: "discover", text: "Discover structured result" }, { name: "verify", text: "Verify structured result" }],
     })
     expect(result).toMatchObject({ status: "complete", cleanup: { hostClosed: true, forced: false }, sessions: [
@@ -208,7 +214,7 @@ test("nonempty discovery still verifies every candidate in ordinary four-item ba
     const result = await runIsolatedWorker({
       runDirectory: root, materialDirectory: material, apiKey: "nonempty-batch-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-      phaseValidation: { changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })
     expect(result.status).toBe("complete")
@@ -233,7 +239,7 @@ for (const scenario of ["failed", "malformed"] as const) {
       await mkdir(material)
       const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "invalid-discovery-key",
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
-        phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
       })
       expect(result.status).toBe("failed")
@@ -314,7 +320,7 @@ test.each(["specialists", "verify-session", "verify-submission"] as const)("sett
   const material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
   const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: started + 150_000, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
   const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
-    sessions: (settledBy === "specialists" ? SPECIALISTS.map(({ id }) => specialistSessionName(id)) : settledBy === "verify-session" ? ["verify-0"] : []).map((name) => ({ name, status: "complete", text: "{}", usage: { kind: "known", inputTokens: 1, outputTokens: 1 } })),
+    sessions: (settledBy === "specialists" ? SPECIALISTS.map(({ id }) => specialistSessionName(id)) : settledBy === "verify-session" ? ["verify-0"] : []).map((name) => ({ name, status: "complete", text: "{}", usage: knownUsage(1, 1) })),
     submissions: settledBy === "verify-submission" ? [{ name: "verify", sessionId: "verify-session", submission: { kind: "not-submitted" } }] : [],
   }
   let pending: ReturnType<typeof runIsolatedWorker> | undefined
@@ -358,7 +364,7 @@ for (const conflictingFinal of [false, true]) {
     const script = join(root, "worker.ts")
     const started = Date.now()
     const phaseDeadlines = { prepareInitEpochMs: started + 900, discoveryEpochMs: null, analysisStopEpochMs: started + 1_000, workerKillEpochMs: started + 1_300, finalEpochMs: started + 3_000 }
-    const usage = { kind: "known", inputTokens: 11, outputTokens: 7 } as const
+    const usage = knownUsage(11, 7)
     const progress = {
       ...runtimeFailure("runtime is in progress", "interrupted", false, "run-interrupted"),
       checkpointSequence: 4, usage, phaseDeadlines,
@@ -415,7 +421,7 @@ await import(${JSON.stringify(workerPath)})
       runDirectory: root, materialDirectory: material, apiKey: "late-model-key",
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
-      phaseValidation: { changedHeadPaths: [], includedFiles: [] },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [], includedFiles: [] },
     }, { workerPath: script, clock: deadlineClock })
     expect(requests).toEqual(["discover"])
     expect(result).toMatchObject({ status: "timeout", code: "discovery-timeout", sessions: [{ name: "discover", status: "timeout" }] })
@@ -481,7 +487,7 @@ await import(${JSON.stringify(workerPath)})
         runDirectory: root, materialDirectory: material, apiKey: "late-validation-key", phaseDeadlines,
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
-        phaseValidation: { changedHeadPaths: [location.path], includedFiles: [location, evidence].map(({ side, path }) => ({ side, path })) },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [location.path], includedFiles: [location, evidence].map(({ side, path }) => ({ side, path })) },
       }, { workerPath: script, clock: deadlineClock })
       for (let attempt = 0; attempt < 350 && !await Bun.file(ready).exists(); attempt++) await Bun.sleep(20)
       expect(await Bun.file(ready).exists()).toBe(true)
@@ -551,7 +557,7 @@ test("a rejected model citation keeps its bounded raw phase output for replay", 
         prepareInitEpochMs: started + 5_000, discoveryEpochMs: null, analysisStopEpochMs: started + 20_000,
         workerKillEpochMs: started + 25_000, finalEpochMs: started + 26_000,
       },
-      phaseValidation: { changedHeadPaths: [changed.path], includedFiles: [changed, baseline].map(({ side, path }) => ({ side, path })) },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [changed.path], includedFiles: [changed, baseline].map(({ side, path }) => ({ side, path })) },
       prompts: [{ name: "discover", text: "Discover this change." }, { name: "verify", text: "Verify this candidate." }],
     }, { workerPath, clock: deadlineClock })
     expect(result).toMatchObject({ status: "failed", code: "citation-invalid", sessions: [
@@ -682,7 +688,7 @@ test("the installed SDK corrects a foreign root-cause match in the same verifica
   try {
     const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, timeoutMs: 60_000,
       apiKey: "local-match-key", routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "match" } }),
-      phaseValidation: { changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
+      phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [location.path], includedFiles: [{ side: "head", path: location.path }], retainedFindingIds: [existing], matchInputComplete: true },
       prompts: [{ name: "discover", text: "Find defects." }, { name: "verify", text: "Independent matching phase. Verify the candidate and match the retained root." }],
     })
     expect(result.status).toBe("complete")
@@ -692,3 +698,154 @@ test("the installed SDK corrects a foreign root-cause match in the same verifica
     expect(JSON.parse(verification.text).verifications[0].match.findingId).toBe(existing)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 20_000)
+
+for (const stalled of ["discover", "verify"] as const) {
+  test(`accepted ${stalled} output survives a deadline without completing its session`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "accepted-deadline-")), material = join(root, "material")
+    await mkdir(join(material, "head"), { recursive: true })
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } satisfies CodeReference
+    const candidate = { id: "C-1", changeLocation: reference, trigger: "trigger", consequence: "effect", rootCause: "cause", citations: [reference] }
+    const calls = { discover: 0, verify: 0 }
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const raw = await request.text(), phase = raw.includes("Verification phase") ? "verify" : "discover"
+      calls[phase]++
+      if (calls[phase] === 1) return resultToolResponse(phase === "discover" ? "review_submit_discovery" : "review_submit_verification",
+        JSON.stringify(phase === "discover" ? { candidates: [candidate] } : { verifications: [{ candidateId: "C-1", decision: "reject", reason: "guarded", evidence: [reference] }] }))
+      if (phase === stalled) return new Response(new ReadableStream<Uint8Array>({ start() {} }), { headers: { "content-type": "text/event-stream" } })
+      return modelResponse("Done")
+    } })
+    try {
+      const started = Date.now()
+      const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "deadline-test-key", timeoutMs: 10_000, cleanupGraceMs: 1_000,
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
+        phaseDeadlines: { prepareInitEpochMs: started + 3_000, discoveryEpochMs: started + 4_000, analysisStopEpochMs: started + 7_000, workerKillEpochMs: started + 9_000, finalEpochMs: started + 10_000,
+          requestLimits: { requestMs: 10_000, batchMs: 10_000, sendAdmissionMs: 100, batchAdmissionMs: 100 } },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: "head", path: reference.path }] },
+        prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
+      })
+      expect(result.status).toBe("timeout")
+      const phase = result.sessions.find(({ name }) => name === stalled)
+      expect(phase).toMatchObject({ status: "timeout", code: stalled === "discover" ? "discovery-timeout" : "verification-timeout", salvage: { kind: "accepted", callIds: [expect.any(String)] }, usage: { kind: "unknown" } })
+      expect(result.acceptedOutputs?.map(({ phase }) => phase)).toEqual(["discover", "verify"])
+      expect(calls).toEqual({ discover: 2, verify: 2 })
+      const progress = workerProgressSchema.parse(JSON.parse(await readFile(join(root, "runtime/result.json.progress.json"), "utf8")))
+      expect(progress.record.acceptedOutputs).toHaveLength(2)
+    } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+  }, 15_000)
+}
+
+test("the supervisor recovers only accepted output from an atomic progress file after a forced kill", async () => {
+  const { hashText } = await import("../canonical-json")
+  const root = await mkdtemp(join(tmpdir(), "supervisor-salvage-")), material = join(root, "material"), script = join(root, "worker.ts")
+  await mkdir(material)
+  const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const prompt = "Discovery phase", promptDigest = hashText(prompt)
+  const phaseDeadlines = { prepareInitEpochMs: started + 2_000, discoveryEpochMs: started + 2_500, analysisStopEpochMs: started + 3_000, workerKillEpochMs: started + 3_500, finalEpochMs: started + 4_000 }
+  const progress = { ...runtimeFailure("in progress"), phaseDeadlines, submissions: [{ name: "discover", sessionId: "session", submission: { kind: "accepted" as const, sessionId: "session", userMessageId: "u", promptDigest } }],
+    acceptedOutputs: [{ sessionId: "session", promptDigest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
+  await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nsetInterval(() => {}, 1000);\n`)
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "supervisor-salvage-key", timeoutMs: 4_000, cleanupGraceMs: 500,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }), phaseDeadlines,
+      phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+    }, { clock: deadlineClock, workerPath: script })
+    expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, sessions: [{ status: "timeout", salvage: { kind: "accepted", callIds: ["call"] }, usage: { kind: "unknown" } }] })
+    expect(result.requests.records).toHaveLength(0)
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 8_000)
+
+for (const scenario of ["valid", "corrupt-progress", "oversized-progress", "corrupt-output", "oversized-output", "content-filter", "auth", "quota", "invalid-request", "revoked", "settled-session", "settled-response"] as const) {
+  test(`forced-kill recovery fails closed and preserves settled evidence: ${scenario}`, async () => {
+    const { hashText } = await import("../canonical-json")
+    const root = await mkdtemp(join(tmpdir(), "supervisor-final-evidence-")), material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
+    const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+    let now = started
+    const timers = new Map<() => void, number>()
+    const clock = { now: () => now, schedule(ms: number, callback: () => void) { timers.set(callback, now + ms); return () => { timers.delete(callback) } } }
+    const advance = (offset: number) => {
+      now = started + offset
+      for (const [callback, deadline] of [...timers].sort((a, b) => a[1] - b[1])) if (deadline <= now && timers.delete(callback)) callback()
+    }
+    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
+    const prompt = "Discovery phase", promptDigest = hashText(prompt), usage = { ...knownUsage(11, 7), cacheRead: 2, cacheWrite: 3, reasoningOutput: 5 }
+    const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
+      submissions: [{ name: "discover", sessionId: "s", submission: { kind: "submitting", sessionId: "s", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }],
+      acceptedOutputs: [{ sessionId: "s", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
+    if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) progress.requests.records.push({ sequence: 1, sessionId: "s", phase: "discovery", kind: "primary", attempt: 1, startedAt: "2026-12-12T00:00:00Z", finishedAt: "2026-12-12T00:00:01Z", status: 400, outcome: "unknown", failureClass: scenario === "content-filter" ? "content-filter" : scenario === "quota" ? "quota" : scenario === "auth" ? "auth" : "invalid-request" })
+    if (scenario === "settled-session") progress.sessions.push({ name: "discover", sessionID: "s", status: "complete", text: '{"candidates":[]}', usage })
+    if (scenario === "settled-response") progress.usage = { kind: "unknown", reason: "active request", settled: usage }
+    let pending: ReturnType<typeof runIsolatedWorker> | undefined
+    try {
+      await mkdir(material)
+      await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nwriteFileSync(${JSON.stringify(ready)}, "ready");\nsetInterval(() => {}, 1000);\n`)
+      pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "forced-evidence-key", phaseDeadlines,
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }),
+        phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+      }, { clock, workerPath: script })
+      for (let index = 0; index < 80 && !await Bun.file(ready).exists(); index++) await Bun.sleep(10)
+      expect(await Bun.file(ready).exists()).toBe(true)
+      advance(250)
+      for (let index = 0; index < 80 && ![...timers.values()].includes(now + 250); index++) await Bun.sleep(10)
+      expect([...timers.values()]).toContain(now + 250)
+      const outputPath = join(root, "runtime/result.json")
+      if (scenario.startsWith("corrupt") || scenario.startsWith("oversized")) await writeFile(outputPath + (scenario.endsWith("progress") ? ".progress.json" : ""), scenario.startsWith("oversized") ? "x".repeat(4 * 1024 * 1024 + 1) : "{corrupt")
+      if (scenario === "revoked") await writeFile(outputPath + ".progress.json", JSON.stringify(runningRecord({ ...progress, checkpointSequence: 2, acceptedOutputs: [] })))
+      advance(570_000); advance(590_000)
+      const result = await pending
+      expect(result.cleanup.forced).toBe(true)
+      if (scenario === "valid" || scenario === "settled-response") expect(result.sessions[0]?.salvage?.kind).toBe("accepted")
+      else expect(result.sessions.some(({ salvage }) => salvage?.kind === "accepted")).toBe(false)
+      if (scenario.startsWith("corrupt") || scenario.startsWith("oversized")) expect(result).toMatchObject({ status: "failed", code: "model-format", acceptedOutputs: [] })
+      if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) expect(result).toMatchObject({ status: "failed", code: scenario === "content-filter" ? "model-refusal" : scenario === "invalid-request" ? "model-format" : "model-auth", sessions: [{ status: "failed" }] })
+      expect(result.usage.kind).toBe("unknown")
+      if (result.usage.kind !== "unknown") throw new Error("forced usage must remain unknown")
+      if (scenario === "settled-session" || scenario === "settled-response") expect(result.usage.settled).toMatchObject({ uncachedInput: 11, cacheRead: 2, cacheWrite: 3, visibleOutput: 7, reasoningOutput: 5 })
+      else expect(result.usage.settled).toBeUndefined()
+    } finally { advance(590_000); await pending?.catch(() => undefined); await rm(root, { recursive: true, force: true }) }
+  })
+}
+
+test("forced-kill scopes invalid-request to the failing specialist without blocking peer salvage", async () => {
+  const { hashText } = await import("../canonical-json")
+  const root = await mkdtemp(join(tmpdir(), "supervisor-specialist-isolation-")), material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
+  const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  let now = started
+  const timers = new Map<() => void, number>()
+  const clock = { now: () => now, schedule(ms: number, callback: () => void) { timers.set(callback, now + ms); return () => { timers.delete(callback) } } }
+  const advance = (offset: number) => {
+    now = started + offset
+    for (const [callback, deadline] of [...timers].sort((a, b) => a[1] - b[1])) if (deadline <= now && timers.delete(callback)) callback()
+  }
+  const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
+  const prompt = "Discovery phase", promptDigest = hashText(prompt)
+  const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
+    submissions: [
+      { name: "discover-boundary", sessionId: "s-bad", submission: { kind: "submitting", sessionId: "s-bad", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } },
+      { name: "discover-logic", sessionId: "s-good", submission: { kind: "submitting", sessionId: "s-good", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } },
+    ],
+    acceptedOutputs: [
+      { sessionId: "s-bad", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "c1", text: '{"candidates":[]}' },
+      { sessionId: "s-good", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "c2", text: '{"candidates":[]}' },
+    ],
+    requests: { capped: false, records: [{ sequence: 1, sessionId: "s-bad", phase: "discovery", kind: "primary", attempt: 1, startedAt: "2026-12-12T00:00:00Z", finishedAt: "2026-12-12T00:00:01Z", status: 400, outcome: "unknown", failureClass: "invalid-request" }] } }
+  let pending: ReturnType<typeof runIsolatedWorker> | undefined
+  try {
+    await mkdir(material)
+    await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nwriteFileSync(${JSON.stringify(ready)}, "ready");\nsetInterval(() => {}, 1000);\n`)
+    pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "specialist-isolation-key", phaseDeadlines,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }),
+      phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+    }, { clock, workerPath: script })
+    for (let index = 0; index < 80 && !await Bun.file(ready).exists(); index++) await Bun.sleep(10)
+    expect(await Bun.file(ready).exists()).toBe(true)
+    advance(250)
+    for (let index = 0; index < 80 && ![...timers.values()].includes(now + 250); index++) await Bun.sleep(10)
+    advance(570_000); advance(590_000)
+    const result = await pending
+    expect(result.status).toBe("timeout")
+    expect(result.acceptedOutputs?.map(({ sessionId }) => sessionId)).toEqual(["s-good"])
+    expect(result.sessions.find(({ name }) => name === "discover-boundary")).toMatchObject({ status: "failed", code: "model-format" })
+    expect(result.sessions.find(({ name }) => name === "discover-logic")).toMatchObject({ status: "timeout", salvage: { kind: "accepted", callIds: ["c2"] } })
+  } finally { advance(590_000); await pending?.catch(() => undefined); await rm(root, { recursive: true, force: true }) }
+})

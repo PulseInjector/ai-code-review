@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
-import { candidateSchema, snapshotSchema, type Candidate, type Snapshot } from "./contracts"
+import { compareCandidates, canonicalCandidateContent, canonicalizeCandidates, candidateSchema, snapshotSchema, type Candidate, type Snapshot } from "./contracts"
 import type { ContextManifest } from "./context"
 
 export const SPECIALISTS = [
@@ -34,7 +34,7 @@ export type CandidateDisposition =
   | { kind: "admitted"; candidateId: string; origins: CandidateOrigin[] }
   | { kind: "exact-duplicate"; origin: CandidateOrigin; retainedId: string }
   | { kind: "candidate-cap"; candidate: Candidate; origins: CandidateOrigin[] }
-export type DiscoveryMerge = { candidates: Candidate[]; dispositions: CandidateDisposition[]; incompleteRoles: Extract<SpecialistObservation, { kind: "incomplete" }>[] }
+export type DiscoveryMerge = { rawCandidates: Candidate[]; identities: ReturnType<typeof canonicalizeCandidates>["occurrences"]; candidates: Candidate[]; dispositions: CandidateDisposition[]; incompleteRoles: Extract<SpecialistObservation, { kind: "incomplete" }>[] }
 export const specialistSessionName = (role: Specialist) => `discover-${role}`
 export const specialistSessionNameSchema = z.string().regex(new RegExp(`^discover-(${specialistSchema.options.join("|")})$`, "u"))
 
@@ -63,9 +63,9 @@ export function mergeDiscovery({ snapshot, planned, observations }: { snapshot: 
   if (checked.length !== planned.roles.length || planned.roles.some((role) => checked.filter((entry) => entry.role === role).length !== 1)) throw new Error("expected exactly one observation per planned specialist")
   const queues = SPECIALISTS.map((spec) => {
     const observation = checked.find(({ role }) => role === spec.id)!
-    return observation.kind === "complete" ? observation.candidates.map((candidate, index) => ({
+    return observation.kind === "complete" ? [...observation.candidates].sort(compareCandidates).map((candidate, index) => ({
       candidate: { ...candidate, id: `${spec.prefix}-${index + 1}` },
-      origin: { role: spec.id, localId: candidate.id, contentDigest: hashJson([snapshot, spec.id, candidate.id, candidate]) },
+      origin: { role: spec.id, localId: candidate.id, contentDigest: hashJson([snapshot, canonicalCandidateContent(candidate)]) },
     })) : []
   })
   const candidates: Candidate[] = [], dispositions: CandidateDisposition[] = []
@@ -75,7 +75,7 @@ export function mergeDiscovery({ snapshot, planned, observations }: { snapshot: 
       const item = queue[index]
       if (!item) continue
       const { candidate, origin } = item, location = candidate.changeLocation
-      const key = JSON.stringify([location.path, location.startLine, location.endLine, candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()])
+      const key = JSON.stringify([location.side, location.path, location.startLine, location.endLine, candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()])
       const previous = seen.get(key)
       if (previous) { previous.origins.push(origin); dispositions.push({ kind: "exact-duplicate", origin, retainedId: previous.id }); continue }
       const origins: CandidateOrigin[] = [origin]
@@ -84,5 +84,6 @@ export function mergeDiscovery({ snapshot, planned, observations }: { snapshot: 
       else { candidates.push(candidate); dispositions.push({ kind: "admitted", candidateId: candidate.id, origins }) }
     }
   }
-  return { candidates, dispositions, incompleteRoles: checked.filter((entry): entry is Extract<SpecialistObservation, { kind: "incomplete" }> => entry.kind === "incomplete") }
+  const rawCandidates = queues.flat().map(({ candidate }) => candidate)
+  return { rawCandidates, identities: canonicalizeCandidates(rawCandidates, snapshot).occurrences, candidates, dispositions, incompleteRoles: checked.filter((entry): entry is Extract<SpecialistObservation, { kind: "incomplete" }> => entry.kind === "incomplete") }
 }

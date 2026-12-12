@@ -1,6 +1,9 @@
+import { resolveModelRouting } from "../model-routing"
 import { describe, expect, test } from "bun:test"
 import { classifyRequestError, createRequestPolicyPlugin, isRetriableRequestError, modelTransportFetch, MODEL_ADMISSION_MS, type PhaseState } from "./request-policy"
 import { emptyRequestLedger, requestFailureClassSchema, REQUEST_LEDGER_CAP, requestLedgerSchema, type RequestLedger, type RequestRecord } from "./contracts"
+
+const route = resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "https://provider.test/v1", REVIEW_MODEL_ID: "model" } }).discovery
 
 type Hooks = Record<string, (event: never) => void>
 const wallTimes: string[] = []
@@ -17,7 +20,7 @@ async function policyHarness(options: { phase: PhaseState; now: () => number }) 
       },
     },
   } as never)
-  for (const sessionId of ["session", "a", "b", "old", "session-0", "session-1", "session-2"]) policy.register({ sessionId, phase: options.phase })
+  for (const sessionId of ["session", "a", "b", "old", "session-0", "session-1", "session-2"]) policy.register({ sessionId, route, phase: options.phase })
   return { policy, ledger, hooks }
 }
 
@@ -58,7 +61,7 @@ describe("request admission", () => {
     hooks["http.request"]!(requestEvent("primary", "old") as never)
     now = 31_000
     phase.deadlineEpochMs = 90_000
-    policy.register({ sessionId: "new", phase })
+    policy.register({ sessionId: "new", phase, route })
     hooks["model.request"]!(requestEvent("primary", "new") as never)
     hooks["http.request"]!(requestEvent("primary", "new") as never)
     hooks["model.request"]!(requestEvent("primary", "old") as never)
@@ -325,13 +328,13 @@ test("explicit session admission rejects unknown and repeated registrations befo
   expect(() => hooks["model.request"]!(requestEvent("primary", "unregistered") as never)).toThrow("registered session")
   expect(policy.stopCode("unregistered")).toBe("model-config")
   expect(ledger.records).toHaveLength(0)
-  expect(() => policy.register({ sessionId: "a", phase: discoveryPhase(999_000) })).toThrow("immutable")
+  expect(() => policy.register({ sessionId: "a", route, phase: discoveryPhase(999_000) })).toThrow("immutable")
 })
 
 test("interleaved sessions keep retries, phases and late responses in their own slots", async () => {
   let now = 0
   const { hooks, policy, ledger } = await policyHarness({ phase: discoveryPhase(30_000), now: () => now })
-  policy.register({ sessionId: "verify", phase: { phase: "verification", deadlineEpochMs: 90_000 } })
+  policy.register({ sessionId: "verify", route, phase: { phase: "verification", deadlineEpochMs: 90_000 } })
   const first = requestEvent("primary", "a"), second = requestEvent("primary", "verify")
   hooks["model.request"]!(first as never); hooks["http.request"]!(first as never)
   hooks["retry"]!(retryEvent({ type: "provider.transport" }, "a") as never)
@@ -346,4 +349,122 @@ test("interleaved sessions keep retries, phases and late responses in their own 
   expect(() => hooks["http.request"]!(first as never)).toThrow("phase deadline")
   hooks["model.request"]!(second as never); hooks["http.request"]!(second as never)
   expect(ledger.records.at(-1)).toMatchObject({ sessionId: "verify", attempt: 1, phase: "verification" })
+})
+
+describe("shared route breaker", () => {
+  test("three distinct failures open one route and only one cooldown probe can send", async () => {
+    let now = 1_000
+    const { hooks, ledger, policy } = await policyHarness({ phase: discoveryPhase(180_000), now: () => now })
+    for (const sessionId of ["a", "b", "session"]) {
+      hooks["model.request"]!(requestEvent("primary", sessionId) as never)
+      hooks["http.request"]!(requestEvent("primary", sessionId) as never)
+      hooks.retry!(retryEvent({ type: "provider.transport" }, sessionId) as never)
+      hooks.retry!(retryEvent({ type: "provider.transport" }, sessionId) as never)
+    }
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "failure")).toHaveLength(3)
+    const denied = requestEvent("primary", "old")
+    hooks["model.request"]!(denied as never)
+    expect(() => hooks["http.request"]!(denied as never)).toThrow("circuit breaker")
+    expect(ledger.records).toHaveLength(3)
+    policy.register({ sessionId: "other", phase: discoveryPhase(180_000), route: { ...route, id: "other-model" } })
+    hooks["http.request"]!(requestEvent("primary", "other") as never)
+    for (const [sessionId, alternate] of [["other-provider", { ...route, providerId: "separate" }], ["other-endpoint", { ...route, endpoint: "https://elsewhere.test/v1" }]] as const) {
+      policy.register({ sessionId, phase: discoveryPhase(180_000), route: alternate })
+      hooks["http.request"]!(requestEvent("primary", sessionId) as never)
+    }
+    policy.register({ sessionId: "expired", phase: discoveryPhase(30_000), route })
+    now += 30_000
+    expect(() => hooks["http.request"]!(requestEvent("primary", "expired") as never)).toThrow("phase deadline")
+    expect(policy.evidence().breakerEvents?.some(({ sessionId, kind }) => sessionId === "expired" && kind === "probe")).toBe(false)
+    const probe = requestEvent("primary", "old")
+    hooks["http.request"]!(probe as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    const response = { sessionID: "old", request: probe.request, response: new Response("done") }
+    hooks["http.response"]!(response as never)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    await response.response.text()
+    policy.settleSession("old")
+    hooks["http.request"]!(requestEvent("primary", "session-0") as never)
+    expect(policy.evidence().breakerEvents?.map(({ kind }) => kind)).toContain("closed")
+  })
+
+  test("429 and terminal provider classes never trip the route", async () => {
+    const { hooks, policy } = await policyHarness({ phase: discoveryPhase(180_000), now: () => 1_000 })
+    for (const sessionId of ["a", "b", "session"]) {
+      const request = requestEvent("primary", sessionId)
+      hooks["model.request"]!(request as never); hooks["http.request"]!(request as never)
+      hooks["http.response"]!({ ...request, response: new Response("quota", { status: 429 }) } as never)
+      hooks.retry!(retryEvent({ type: "provider.rate-limit", status: 429, retryAfterMs: 4_000 }, sessionId) as never)
+    }
+    expect(policy.evidence().breakerEvents).toEqual([])
+    hooks["http.request"]!(requestEvent("primary", "old") as never)
+  })
+
+  test("cancelled and non-tripping probes release ownership with bounded cooldown", async () => {
+    let now = 1_000
+    const { hooks, policy } = await policyHarness({ phase: discoveryPhase(180_000), now: () => now })
+    for (const sessionId of ["a", "b", "session"]) {
+      hooks["http.request"]!(requestEvent("primary", sessionId) as never)
+      hooks.retry!(retryEvent({ type: "provider.timeout" }, sessionId) as never)
+    }
+    now += 30_000
+    hooks["http.request"]!(requestEvent("primary", "old") as never)
+    policy.cancelSession("old")
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    now += 30_000
+    hooks["http.request"]!(requestEvent("primary", "session-0") as never)
+    hooks.retry!(retryEvent({ type: "provider.quota", status: 429 }, "session-0") as never)
+    policy.cancelSession("old")
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "probe-released")).toHaveLength(2)
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "failure")).toHaveLength(3)
+  })
+
+  test("expired failures do not accumulate", async () => {
+    let now = 0
+    const { hooks, policy } = await policyHarness({ phase: discoveryPhase(180_000), now: () => now })
+    for (const sessionId of ["a", "b", "session"]) {
+      hooks["http.request"]!(requestEvent("primary", sessionId) as never)
+      hooks.retry!(retryEvent({ type: "provider.transport" }, sessionId) as never)
+      now += 31_000
+    }
+    expect(policy.evidence().breakerEvents?.some(({ kind }) => kind === "opened")).toBe(false)
+  })
+})
+
+describe("shared route breaker", () => {
+  for (const failProbe of [false, true]) test(failProbe ? "a qualifying probe failure reopens for a fresh cooldown" : "a late qualifying failure preserves the active half-open probe", async () => {
+    let now = 0
+    const { policy, hooks } = await policyHarness({ phase: discoveryPhase(180_000), now: () => now })
+    // Leave one admitted wire outstanding while three peers trip the route.
+    const late = requestEvent("primary", "old")
+    hooks["model.request"]!(late as never); hooks["http.request"]!(late as never)
+    for (const id of ["a", "b", "session"]) {
+      const request = requestEvent("primary", id)
+      hooks["model.request"]!(request as never); hooks["http.request"]!(request as never)
+      hooks.retry!(retryEvent({ type: "provider.transport" }, id) as never)
+    }
+    now = 30_000
+    const probe = requestEvent("primary", "session-0")
+    hooks["model.request"]!(probe as never); hooks["http.request"]!(probe as never)
+    const before = policy.evidence().breakerEvents?.filter(({ kind }) => kind === "opened").length
+    hooks.retry!(retryEvent({ type: "provider.transport" }, "old") as never)
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "opened")).toHaveLength(before!)
+    now = 60_000
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-1") as never)).toThrow("circuit breaker")
+    if (failProbe) {
+      hooks.retry!(retryEvent({ type: "provider.transport" }, "session-0") as never)
+      expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "opened", sessionId: "session-0", cooldownUntil: 90_000 })
+      now = 89_999
+      expect(() => hooks["http.request"]!(requestEvent("primary", "session-2") as never)).toThrow("circuit breaker")
+      now = 90_000
+      expect(() => hooks["http.request"]!(requestEvent("primary", "session-2") as never)).not.toThrow()
+    } else {
+      const event = { ...probe, response: new Response("complete") }
+      hooks["http.response"]!(event as never)
+      await event.response.text()
+      policy.settleSession("session-0")
+      expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "closed", sessionId: "session-0" })
+      expect(() => hooks["http.request"]!(requestEvent("primary", "session-2") as never)).not.toThrow()
+    }
+  })
 })

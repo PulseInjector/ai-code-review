@@ -1,5 +1,7 @@
 -------------------- MODULE ConcurrentSessions --------------------
 EXTENDS Naturals, FiniteSets, Sequences, TLC
+\* Segment 6: shared route/probe races are explored in CircuitBreaker.tla.
+\* This model preserves independent registration, wire accounting and retries.
 CONSTANTS AdmissionSeconds, RequestSeconds, LedgerCap
 ASSUME AdmissionSeconds = 15 /\ RequestSeconds = 60 /\ LedgerCap = 4
 Sessions == {1, 2}

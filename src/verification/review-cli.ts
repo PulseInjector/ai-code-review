@@ -1,3 +1,4 @@
+import { emptyUsage } from "../usage"
 import assert from "node:assert/strict"
 import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -69,11 +70,11 @@ export async function verifyReviewCli({ area, drive, scratch, evidence }: {
     assert.equal(run.exitCode, 0, "review CLI failed; inspect its command logs")
     const { runDirectory, result } = summarySchema.parse(JSON.parse(run.stdout))
     assert.equal(runDirectory, out)
-    const expected = area === "cli" ? "skipped" : "partial"
+    const expected = "skipped"
     assert.equal(result.status, expected)
     assert.deepEqual(result.snapshot, { baseSha: base, headSha: head, mergeBaseSha: base })
     assert.deepEqual(result.issues, [])
-    assert.deepEqual(result.usage, { kind: "known", inputTokens: 0, outputTokens: 0 })
+    assert.deepEqual(result.usage, emptyUsage())
     assert.deepEqual(JSON.parse(await readFile(join(out, "result.json"), "utf8")), result)
     const report = await readFile(join(out, "report.md"), "utf8")
     assert.ok(report.includes(`Status: **${expected}**`))
@@ -85,10 +86,12 @@ export async function verifyReviewCli({ area, drive, scratch, evidence }: {
     assert.equal(await readFile(join(repo, note), "utf8"), "uncommitted text\n")
     assert.deepEqual(await readdir(join(out, "material", "patches")), [])
     const manifest = manifestSchema.parse(JSON.parse(await readFile(join(out, "manifest.json"), "utf8")))
-    const omitted = area === "snapshot" ? [excluded] : []
-    assert.deepEqual(result.coverage.omittedPaths, omitted)
+    const omitted: string[] = []
+    assert.deepEqual(result.coverage.incompletePaths.map(({ path }) => path), omitted)
+    assert.deepEqual(result.coverage.excludedPaths.map(({ path }) => path), area === "snapshot" ? [excluded] : [])
+    assert.equal(result.skip?.reason, area === "snapshot" ? "all-paths-excluded" : "no-changes")
     assert.deepEqual(manifest.changes, area === "snapshot" ? [{ newPath: excluded, included: false, reason: "excluded-path" }] : [])
-    assert.equal(manifest.status, area === "snapshot" ? "partial" : "complete")
+    assert.equal(manifest.status, "complete")
     assert.deepEqual(await readdir(join(out, "material", "head")), [note])
     assert.deepEqual(await gitState("after"), before)
     assert.equal(requests, 0)

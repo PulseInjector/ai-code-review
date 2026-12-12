@@ -30,11 +30,20 @@ and marks the independent acceptance suite `acceptance-observed` after 36/36
 reviews passed. [docs/segment-4-design.md](docs/segment-4-design.md) owns the
 checkpoint changelog and result links.
 
-Segment 5 implementation and release acceptance are complete on
-`feat/segment-5`, pending integration review. C1–C3 deterministic checks, C4
-documentation, the complete offline suite, local live checks, and the pinned
-`v1.0.0` hosted lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md)
-and [release verification record](docs/segment-5-release-results.md).
+Segment 5 merged into `main` in pull request #22 (`581db91`). The release tag
+`v1.0.0` points to `5799e2a`, which that merge includes. Deterministic verification, local live checks, and the pinned hosted
+lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md) and
+[release verification record](docs/segment-5-release-results.md).
+
+Segment 6 C1 and C2 implementation and all acceptance executions are complete on
+`feat/segment-6`. Deterministic checks, separate local live checks, and the pinned
+hosted lifecycle passed on 2026-12-12. The branch and evidence await integration
+review; Segment 6 is not merged into `main`. See the
+[acceptance record](docs/segment-6-acceptance-results.md). Segment 6 owns the
+product and history schema cutover. The Segment 7 design remains drafted and
+its implementation awaits review of Segment 6 acceptance.
+See [the Segment 6 design](docs/segment-6-design.md) and
+[the Segment 7 design](docs/segment-7-design.md).
 
 ## Goal and scope
 
@@ -100,11 +109,12 @@ because they mix versions.
 
 ## Segment overview
 
-The product is unreleased. Implement the target contracts directly and update
-internal callers and fixtures together. Do not add converters, parallel paths,
-or fields solely for earlier development data. Retain schema versions and
-strict validation, and fail closed on an unsupported version. If a later change
-affects released data, derive migration needs from users' retention needs.
+The released baseline is `v1.0.0`. Each following segment implements its target
+contracts directly and updates internal callers and fixtures together. Each
+changed persisted format has one current schema and one coordinated version
+bump. Unsupported versions fail closed. Do not add converters, parallel decoders,
+or compatibility shims for earlier development data. Git history and frozen
+reports preserve historical reproducibility.
 
 Build the segments in order. Each states its goal, steps, and acceptance. Later
 segments reuse the earlier entry points.
@@ -116,6 +126,8 @@ segments reuse the earlier entry points.
 | 3. Incremental review and fix follow-up | Stable finding IDs, incremental checkpoints, due open rechecks, separate code and tracking state, capacity limits, and recovery (completes the PR-comment state machine). |
 | 4. Local JSONL history, orchestration, and eval-driven tuning | Local append-only JSONL run history, fixed-case evals, paired verification control, concurrent specialist discovery with change tiering, prompt tuning, tiered-model comparison, and loop guardrails. |
 | 5. Core hardening, onboarding polish, and release | Core runtime reliability fixes (bounded read pagination and three-level request deadlines), PR onboarding and interaction fixes, lightweight CLI defaults, core-capability documentation, and two-step SHA-pinned release verification. |
+| 6. Review correctness, coverage, runtime reliability, and telemetry | Deterministic findings, explicit exclusion and incompleteness, batched Git I/O, truthful usage, deadline salvage, shared circuit breaker, zero-model planning, and local telemetry. |
+| 7. Evaluation core, follow-up experiments, and external benchmarks | One normalized scoring core, four quality axes, sealed veto-first comparison, blind rechecks, and isolated SWR-Bench and AACR-Bench v2 adapters. |
 
 ## Segment 1: one real review locally (completed)
 
@@ -199,108 +211,122 @@ The checkpoint changelog, contracts, and verification matrix are in
 [C7](docs/segment-4-c7-results.md), and
 [C8](docs/segment-4-c8-results.md).
 
-## Segment 5: core hardening, onboarding polish, and release
+## Segment 5: core hardening, onboarding polish, and release (completed)
 
-[docs/segment-5-design.md](docs/segment-5-design.md) owns the detailed contracts,
-invariants, and checkpoint evidence for Segment 5. This section owns scope,
-checkpoint order, and acceptance criteria.
+The scope covered runtime pagination and request deadlines, PR onboarding and
+failure visibility, lightweight local CLI defaults, and the first pinned release.
+Checkpoints ran in order: C1 runtime reliability, C2 PR interactions and workflow
+pins, C3 local CLI ergonomics, and C4 documentation and release verification.
+
+The acceptance boundary combined the complete offline suite, formal request
+policy checks, local live-model smoke, and a hosted PR lifecycle against the
+pinned release. The segment merged into `main` in PR #22 (`581db91`), with tag
+`v1.0.0`. Detailed contracts and evidence remain in
+[the Segment 5 design](docs/segment-5-design.md) and
+[release results](docs/segment-5-release-results.md).
+
+## Segment 6: review correctness, coverage, runtime reliability, and telemetry
+
+[The Segment 6 design](docs/segment-6-design.md) owns the contracts, module
+boundaries, invariants, and executable checkpoint evidence. C1 and C2 are
+implemented on `feat/segment-6`. All S6-A1 through S6-A6 acceptance executions
+passed, including deterministic gates, separate local live checks, and the
+SHA-pinned hosted review, fix, and unchanged manual lifecycle. The
+[acceptance record](docs/segment-6-acceptance-results.md) fixes the product,
+workflow, and caller commits. Integration and evidence review remain pending;
+Segment 7 implementation awaits that review.
 
 ### Goal
 
-Ship the first clean, reproducible open-source release (`v1.0.0`) of this
-zero-backend, CI-native AI code review product. Close the remaining Segment 4
-core runtime reliability and PR onboarding defects, reduce local CLI and Action
-setup friction, showcase the system's verified core capabilities and
-architecture clearly in `README.md` and `docs/`, and prove the final two-step
-SHA-pinned release across deterministic checks, local live-model smoke, and a
-real GitHub Actions PR lifecycle.
-
-This plan removes all fictional external-user trial, roleplay, and online
-trial-window statistics requirements; release verification uses standard
-open-source deterministic checks, local live smoke runs, and one hosted PR
-verification loop.
+Make findings, coverage, and runtime evidence consistent across local review,
+PR publication, and history. Expose deterministic planning without model work
+and read-only telemetry over current history.
 
 ### Steps
 
-1. **C1 — Core runtime reliability hardening.** Separate self-describing `read`
-   pagination from runtime read-budget clipping and line truncation in
-   `src/runtime/context-limits.ts` so bounded slice reads do not downgrade
-   complete runs to `partial` or block incremental checkpoints. Decouple
-   per-attempt 60-second request deadlines from the immutable session/phase
-   deadline in `src/runtime/request-policy.ts`, add structured SDK-derived
-   `failureClass` on `RequestRecord`, and update the TLA+ formal model
-   (`RequestPolicy.tla`, `ConcurrentSessions.tla`), sensitivity mutations
-   (`scripts/check-request-policy-model.ts`), and the `verify-request-policy`
-   skill.
-2. **C2 — PR onboarding, workflow, and interaction fixes.** Fix preflight
-   failure visibility in `src/action-entry.ts` by stopping pre-writes of
-   `admission=pause` or `admission=ignore` and emitting sanitized `::error::` and
-   Step Summary output so `publish` surfaces failures on the canonical PR comment
-   without altering the two-job trust boundary. Make `REVIEW_MODEL_PROVIDER_ID`
-   and `model-provider-id` optional with default `openai-compatible`. Widen
-   `examples/caller.yml`'s `issue_comment` coarse gate to
-   `startsWith(github.event.comment.body, '/ai-review')` backed by
-   `src/feedback.ts`. Render single-line copyable disposition commands beside
-   open findings in `src/finding-report.ts`, and add mechanical 40-character SHA
-   pin verification across `action.yml`, `.github/workflows/*.yml`, and
-   `examples/caller.yml` in `scripts/workflows.test.ts`.
-3. **C3 — Lightweight local CLI ergonomics.** Keep `--base` explicit while
-   defaulting `--repo` to the current working directory, `--head` to `HEAD`,
-   and `--out` to a fresh private directory under `<storeRoot>/runs/` outside
-   Git checkouts (preserving full 4-flag backward compatibility). Surface
-   actionable, secret-free model-configuration diagnostics and a concise `stderr`
-   run summary while keeping `stdout` strictly single-line JSON.
-4. **C4 — Core-capability documentation, A-then-B release pinning, and release
-   verification.** Rewrite `README.md` leading with verified core capabilities
-   (CI-native OpenCode orchestration, shared read-only snapshot and per-file diff
-   directory, independent verification and fixed-snapshot citation validation,
-   incremental re-review and convergence guardrail, and the verified 36/36
-   acceptance results) alongside concise architecture rationale, storage
-   boundaries, and known limits. Add `docs/README.md` as the documentation index
-   and append compact debugging-map and trust-boundary tables to
-   [docs/architecture-explanation.md](docs/architecture-explanation.md). Align
-   [ENVIRONMENT.md](ENVIRONMENT.md) and `.env.example`. Ship the two-step
-   A-then-B SHA-pinned release (`v1.0.0`), run full offline verification, local
-   live-model smoke, and one hosted GitHub Actions PR lifecycle (auto-review on
-   PR open/ready, preflight failure/recovery, fix + `/ai-review` recheck,
-   finding disposition, and manual `workflow_dispatch`), and record the release
-   SHAs, tag, and live PR example link.
+1. C1 delivers asynchronous batch Git reads, pure coverage and identity rules, and deletion anchors. It also executes the single schema cutover (`CommentState` version 4, local history frame version 2 with five-category usage and returned line spans, result transport version 4, and the mechanical five-category sum in `src/eval-metrics.ts`).
+2. C2 adds deadline salvage and the shared process-local circuit breaker with updated formal models. It also exposes zero-model `--plan` and read-only `history telemetry`, then completes deterministic and separate live segment acceptance.
 
 ### Non-goals
 
-- No external-user recruitment, roleplay, or online trial-window saved-hours
-  statistics.
-- No reopening of Segment 4's `acceptance-observed` suite or C-layer eval
-  metrics and cache-aware pricing rework (documented concisely under known
-  limits).
-- No `--preview` CLI dry-run flag, mid-stream SSE idle timeout, standalone
-  binaries or Docker images, backend server, fork PRs, or `src/` directory
-  restructuring.
+- No evaluation redesign, evaluation schema bump, or new promotion rule.
+- No change to the shared 512 KiB read budget, bounded pagination semantics,
+  three-level request clocks, or lightweight CLI defaults.
+- No SARIF 2.1.0 export or SHA-bound CI display metadata.
+- No legacy schema decoder, converter, or compatibility shim.
 
 ### Acceptance
 
-| Input or action | Expected result | Evidence |
+| Row | Input or action | Expected result and evidence |
 | --- | --- | --- |
-| Bounded `read` pagination vs. hard read-budget/line truncation, plus a stalled attempt-1 retry within remaining phase budget. | Normal paginated slice reads stay `complete` without `pending` pages, hard truncation still downgrades to `partial`, and attempt-2 retry gets a fresh 60s request deadline bounded by phase deadline. | Unit tests, scripted-provider runtime tests, `bun run scripts/check-request-policy-model.ts`, and `bun run verify --area runtime`. |
-| PR preflight configuration failure, whitespace-tolerant `/ai-review` comment, optional `model-provider-id`, open-finding disposition copy block, and pinned workflows. | Preflight errors surface in Actions annotations and the canonical PR comment, `/ai-review` with trailing whitespace triggers active review, omitting `model-provider-id` defaults cleanly, open findings include valid single-line commands, and all `uses:` entries pass 40-char SHA verification. | `src/action-entry.test.ts`, `src/finding-report` / `src/comment.test.ts`, `scripts/workflows.test.ts`, and `bun run verify --area github`. |
-| Local CLI invocation with `--base` only (default `--repo`, `--head`, `--out`), legacy 4-flag invocation, and missing model configuration. | Minimal and legacy forms both succeed, auto-created `--out` sits privately outside Git checkouts, missing config prints secret-free guidance naming only variable names, `stdout` emits one JSON line, and `stderr` prints a compact summary. | `src/cli.test.ts`, `src/local-store.test.ts`, and `bun run verify --area cli --area snapshot`. |
-| Complete offline release verification and local live-model smoke after final C4 code/doc changes. | Toolchain doctor, typecheck + boundary checks, full unit/integration verification, TLC request-policy checks, live model smoke, and 3-case local live review acceptance all exit `0`. | `bun run verify doctor`, `bun run verify`, `bun run scripts/check-request-policy-model.ts`, `bun run smoke:model`, and `bun run smoke:review`. |
-| Two-step A-then-B pinned `v1.0.0` hosted GitHub Actions PR lifecycle on a real PR. | PR open/ready posts canonical findings, a preflight failure is visible and recoverable, a push + `/ai-review` recheck converges open findings, a disposition command applies, `workflow_dispatch` reruns without duplicate comments, and `README.md` records the `v1.0.0` SHAs and live PR link. | Release commit SHAs A and B, tag `v1.0.0`, workflow run URLs, canonical PR comment ID, and updated `README.md`. |
+| S6-A1 | Duplicate candidates, deletion-only defects, noise rules, and missing material. | Stable identity and raw multiplicity survive. Fixed-snapshot citations validate. Force-review rules override noise. Excluded, incomplete, skipped, and complete states remain distinct. Contract tests and fixed live examples prove the behavior. |
+| S6-A2 | Many blobs, oversized objects, fragmented pipes, and older Git framing. | Async batch reads enforce size and deadline limits with bounded cleanup. Snapshot and GitHub journeys pass. A hosted run records its Git version and cleanup result. |
+| S6-A3 | Missing usage fields, clipped pages, accepted output at timeout, and concurrent transient failures. | Five-category usage stays truthful. Line spans describe returned output. Salvage remains partial. The breaker shares route state and does not trip on 429. Runtime tests and formal models prove these invariants. Live smoke remains separate evidence. |
+| S6-A4 | Comment version 4, frame version 2, and old-format inputs. | Canonical standard base64 and current storage contracts round-trip. Old versions fail closed. Product transport changes once with embedded contracts. The full test suite, including mechanically updated eval consumers, passes. |
+| S6-A5 | Local and PR `--plan`, then `history telemetry`. | Planning needs no model key or output directory. It appends no history. Telemetry reads version 2 records without mutation. CLI tests and a local live-record inspection prove the result. |
+| S6-A6 | Final segment verification. | Doctor, typecheck, full tests, verification journeys, and request-policy model checks pass. Local live smoke and a hosted review lifecycle have separate evidence records. |
 
-### Entry constraints from Segment 4
+### Entry constraints
 
-- Current workflow and caller pins remain at the C7 hosted-acceptance baseline
-  (`12597ef` and `9397ac5`), which predates C8's token-accounting fix
-  `c447411`. C4's two-step A-then-B release pin must advance past C8 and all
-  Segment 5 changes.
-- Segment 4's independent acceptance set is marked `acceptance-observed` and
-  cannot serve as unseen evidence for post-Segment 4 prompt or routing tuning.
-- `evals/prices.json` has no dated prices and settled input merges cache
-  tokens; cost remains `unavailable` in eval metrics until cache-aware pricing
-  or gateway billing rates exist.
+- The baseline is `main` at `581db91`, PR #22, tag `v1.0.0`.
+- Comment state changes from version 3 to 4. Local history frames change from
+  version 1 to 2. The design records affected product transport versions.
+- The single cutover includes the final coverage, usage, line-span, salvage,
+  and breaker fields. No later checkpoint adds a second schema version.
+- `src/eval-metrics.ts` receives only the mechanical five-category usage sum
+  needed to keep its current tests and callers valid. Segment 7 owns replacement.
+- The force-review allowlist includes migrations, SQL, workflows, infrastructure,
+  ownership, dependency manifests, and `.gitattributes`. Attribute authority
+  comes only from the base commit.
 
-The full technical handoff is in
-[the Segment 4 design](docs/segment-4-design.md#12-handoff-to-segment-5-frozen-baseline-and-known-limits).
+## Segment 7: evaluation core, follow-up experiments, and external benchmarks
+
+[The Segment 7 design](docs/segment-7-design.md) owns metric definitions,
+comparison stages, schemas, adapters, and the 34-case red-team matrix. Status is
+draft, pending design review. Implementation follows Segment 6 acceptance.
+
+### Goal
+
+Produce auditable quality and efficiency decisions from one pure normalized
+core. Measure defect capture, displayed-card validity, clean-PR quietness, and
+blind incremental follow-up without mixing human and locator evidence.
+
+### Steps
+
+1. C1 separates product and evaluation provenance, replaces the scoring and comparison engine with the normalized pure core and all 34 red-team proof cases, and executes the single internal evaluation schema cutover. It also populates real blind follow-up recheck observations.
+2. C2 adds isolated SWR-Bench and AACR-Bench v2 snapshot adapters with `externalSnapshotSchema` version 1 and deterministic locator matching. It also runs preregistered pilots and completes deterministic and separate live segment acceptance.
+
+### Non-goals
+
+- No mixed promotion verdict across `human-adjudicated` and `automated-locator-proxy` evidence.
+- No direct comparison of locator scores with external LLM-judge leaderboards.
+- No confirmed generalization claim from the existing four-family acceptance suite.
+- No new product-history schema, runtime policy redesign, SARIF export, or CI display metadata.
+- No automatic default change merely because an experiment finishes.
+
+### Acceptance
+
+| Row | Input or action | Expected result and evidence |
+| --- | --- | --- |
+| S7-A1 | Current eval inputs through either adapter, plus old schema versions. | One validated normalized core scores current records. All old formats fail closed. Schema and boundary tests pass. |
+| S7-A2 | The 34-case red-team matrix and sealed comparisons. | The Claim Ledger conserves cards. Four axes retain typed applicability. Veto-first comparison uses exact thresholds and repeat-invariant roots. All matrix cases pass before live claims. |
+| S7-A3 | Persisting and addressed follow-up snapshots. | Real blind rechecks populate observations. Unknown outcomes remain denominator misses. Scripted proof and independently adjudicated live sessions remain separate. |
+| S7-A4 | Pinned SWR-Bench and AACR-Bench v2 imports. | Leakage fields and untrusted Git metadata cannot enter model material. One-to-one locator matching is deterministic. Missing slots remain counted. Fixture tests and separate live pilots report proxy metrics. |
+| S7-A5 | Small dev suites, new blind acceptance, incomplete metering, and efficiency treatments. | Small or observed suites remain provisional. Confirmed promotion requires at least 20 independent blind families and the registered inference checks. Missing prices block cost claims only. Deterministic gates and explicitly scoped live evidence prove the distinction. |
+| S7-A6 | Final segment verification and report replay. | Doctor, typecheck, full tests, and verification journeys pass. Canonical replay is identical. Live smoke, internal follow-up batches, and both external pilots retain failed slots and state their evidence class. |
+
+### Entry constraints
+
+- Segment 6 supplies comment state version 4 and local history frame version 2,
+  with five-category usage and separate excluded and incomplete paths.
+- The starting eval catalog has four dev and four acceptance families.
+  Segment 4 acceptance truth remains observed. A new schema number does not
+  restore unseen status.
+- Config, batch, observation, metric report, comparison report, prices, catalog,
+  truth, and external snapshot contracts change only as listed in the design.
+  No parallel decoder or converter is permitted.
+- Statistical-scope correctness does not require a product improvement.
+  Without a qualifying new blind suite, live conclusions stop at provisional.
 
 ## Maintaining this plan
 
