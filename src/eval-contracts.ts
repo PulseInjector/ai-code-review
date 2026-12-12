@@ -42,7 +42,8 @@ export const variantsSchema = z.strictObject({
 export const evaluationRegistrySchema = z.strictObject({
   schemaVersion: z.literal(1),
   evaluatorDigest: digestSchema,
-  variants: variantsSchema
+  variants: variantsSchema,
+  configs: z.array(digestSchema).min(1)
 })
 export const comparisonRulesSchema = z.strictObject({
   primaryEndpoint: z.enum(["capture", "groundedValidity", "cleanQuietRate", "recheckBalancedAccuracy"]),
@@ -57,6 +58,7 @@ export const comparisonRulesSchema = z.strictObject({
   }),
   maxUndecidableShare: margin,
   minimumCoverage: margin,
+  minimumMappingCoverage: margin,
   requiredCapabilities: z.array(z.enum(["discovery", "clean", "recheck"])),
   maxMedianRatio: rationalSchema.refine((v) => BigInt(v.numerator) > 0n),
   maxP90Ratio: rationalSchema.refine((v) => BigInt(v.numerator) > 0n),
@@ -78,6 +80,8 @@ export const comparisonRulesSchema = z.strictObject({
 })
 export const followUpTaskSchema = z.strictObject({
   taskId: digestSchema,
+  baseSha: z.string(),
+  headSha: z.string(),
   actual: z.enum(["persists", "addressed"]),
   adjudicationDigest: digestSchema,
   prior: findingSchema
@@ -97,7 +101,7 @@ export const evalConfigSchema = z
     schemaVersion: z.literal(3),
     discovery: discoveryPolicySchema,
     experiment: z.enum(["standard", "control-a-paired", "control-a-full-flow", "control-b"]),
-    repeats: z.int().min(3).max(20),
+    repeats: z.int().min(1).max(20),
     rules: comparisonRulesSchema
   })
   .refine(
@@ -107,6 +111,7 @@ export const evalConfigSchema = z
 export const pricesSchema = priceTableSchema
 export const rootSchema = z.strictObject({
   rootId: z.string().min(1),
+  locationState: z.enum(["resolved", "location-unresolved"]),
   severity: severitySchema,
   businessRule: z.string(),
   trigger: z.string(),
@@ -114,18 +119,14 @@ export const rootSchema = z.strictObject({
   consequence: z.string(),
   paths: z.array(z.string())
 })
-export const slotSchema = z.strictObject({
-  observationId: digestSchema,
-  caseId: z.string(),
-  familyId: z.string(),
-  repeat: z.int().positive(),
-  arm: armSchema,
+export const frozenCaseSchema = z.strictObject({
+  caseId: z.string(), familyId: z.string(), leakageGroup: z.string().min(1),
   caseKind: z.enum(["defect", "clean", "unlabeled"]),
-  tasks: z.array(z.enum(["discovery", "recheck"])),
-  followUps: z.array(followUpTaskSchema),
-  roots: z.array(rootSchema),
-  baseSha: z.string(),
-  headSha: z.string()
+  baseSha: z.string(), headSha: z.string(), roots: z.array(rootSchema), followUps: z.array(followUpTaskSchema)
+})
+export const slotSchema = z.strictObject({
+  observationId: digestSchema, caseId: z.string(), repeat: z.int().positive(), arm: armSchema,
+  tasks: z.array(z.enum(["discovery", "recheck"]))
 })
 export const frozenBatchSchema = z
   .strictObject({
@@ -141,6 +142,7 @@ export const frozenBatchSchema = z
     config: evalConfigSchema,
     configDigest: digestSchema,
     prices: pricesSchema,
+    cases: z.array(frozenCaseSchema).min(1),
     schedule: z.array(slotSchema).min(1),
     provenance: z.strictObject({
       gitRevision: z.string(),
@@ -150,6 +152,7 @@ export const frozenBatchSchema = z
       routing: modelRoutingSchema,
       registryDigest: digestSchema,
       registeredVariants: variantsSchema,
+      registeredConfigs: z.array(digestSchema).min(1),
       exposureReceipt: digestSchema.nullable(),
       budgetPolicy: z.literal("segment-3-budget-v1"),
       acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"])
@@ -159,6 +162,8 @@ export const frozenBatchSchema = z
     (batch) =>
       new Set(batch.schedule.map((s) => JSON.stringify([s.caseId, s.arm, s.repeat]))).size === batch.schedule.length &&
       new Set(batch.schedule.map(({ observationId }) => observationId)).size === batch.schedule.length &&
+      new Set(batch.cases.map(c => c.caseId)).size === batch.cases.length &&
+      batch.schedule.every(s => batch.cases.some(c => c.caseId === s.caseId)) &&
       batch.configDigest === hashJson(batch.config),
     "invalid frozen schedule or config digest"
   )
@@ -245,7 +250,11 @@ export const occurrenceSchema = z.strictObject({
     "publication-cap",
     "displayed"
   ]),
-  disposition: dispositionSchema
+  disposition: dispositionSchema,
+  tolerantDisposition: dispositionSchema.nullable()
+})
+export const recheckReceiptSchema = z.strictObject({
+  taskId: digestSchema, physicalRunId: z.uuidv4(), usage: historyUsageSchema, wallMs:z.number().nonnegative(), status:z.enum(["complete","partial","failed","skipped"]), evidence:z.json()
 })
 export const attemptSchema = z.strictObject({
   observationId: digestSchema,
@@ -253,8 +262,9 @@ export const attemptSchema = z.strictObject({
   repeat: z.int().positive(),
   supportedTasks: z.array(z.enum(["discovery", "recheck"])),
   execution: z.enum(["complete", "partial", "budget-truncated", "failed", "skipped", "missing"]),
+  recheckReceipts: z.array(recheckReceiptSchema),
   materialLoss: z.array(
-    z.strictObject({ rootId: z.string(), reason: z.enum(["material-incomplete", "intentional-exclusion"]) })
+    z.strictObject({ rootId: z.string(), reason: z.enum(["material-incomplete", "intentional-exclusion", "location-unresolved"]) })
   ),
   occurrences: z.array(occurrenceSchema),
   rechecks: z.array(
@@ -272,6 +282,7 @@ export const attemptSchema = z.strictObject({
       physicalUsage: historyUsageSchema,
       logicalUsage: historyUsageSchema,
       sessions: z.array(z.strictObject({ name: z.string(), modelId: z.string(), usage: historyUsageSchema })),
+      timingProvenance: z.enum(["measured", "projected"]),
       wallMs: z.int().nonnegative(),
       sessionWorkMs: z.int().nonnegative()
     })
@@ -282,6 +293,7 @@ export const normalizedCaseSchema = z
     source: z.string(),
     caseId: z.string(),
     familyId: z.string(),
+    leakageGroup: z.string().min(1),
     snapshot: z.strictObject({ baseSha: z.string(), headSha: z.string() }),
     caseKind: z.enum(["defect", "clean", "unlabeled"]),
     evidenceClass: evidenceClassSchema,
@@ -348,6 +360,10 @@ const cardLedgerSchema = z.strictObject({
   duplicateKnown: z.boolean()
 })
 export const qualityReportSchema = z.strictObject({
+  proxy: z.strictObject({
+    locatorRecall: metricSchema, locatorValidityStrict: metricSchema, locatorValidityTolerant: metricSchema,
+    defectPrUnmatchedRate: metricSchema, cleanPrFpRate: metricSchema, mappingCoverage: metricSchema
+  }).nullable(),
   completionRate: metricSchema,
   attemptDenominator: z.int().nonnegative(),
   capture: metricSchema,
@@ -432,3 +448,22 @@ export const metricReportSchema = z.strictObject({
   priceDates: z.array(z.iso.date()),
   timing: z.array(z.strictObject({ observationId: digestSchema, wallMs: z.int().nonnegative().nullable() }))
 })
+
+export const evaluationMetricsExportSchema = metricReportSchema.extend({
+  byArm: z.record(z.string(), metricReportSchema).refine(v => Object.keys(v).every(k => armSchema.safeParse(k).success), "invalid arm key"),
+  controlB: z.array(comparisonReportSchema.extend({ arm: armSchema }))
+})
+export function frozenSlot(batch: FrozenBatch, slot: FrozenBatch["schedule"][number]) {
+  const definition = batch.cases.find(c => c.caseId === slot.caseId)
+  if (!definition) throw new Error("missing frozen case definition")
+  return { ...definition, ...slot }
+}
+export function projectedBatchFrameBytes(batch: FrozenBatch) {
+  // Reserve more than the fixed frame-2 envelope, including redaction metadata.
+  return Buffer.byteLength(JSON.stringify({ kind: "batch-started", batch })) + 4096
+}
+export function validateBatchFrameSize(batch: FrozenBatch) {
+  const bytes = projectedBatchFrameBytes(batch)
+  if (bytes > 4 * 1024 * 1024) throw new Error(`projected batch-started frame ${bytes} bytes exceeds 4194304 bytes`)
+  return bytes
+}

@@ -90,7 +90,11 @@
         "denominator": "5"
       }
     },
-    "exactSignFlipLimit": 1048576
+    "exactSignFlipLimit": 1048576,
+    "minimumMappingCoverage": {
+      "numerator": "1",
+      "denominator": "1"
+    }
   },
   "discovery": {
     "kind": "monolithic"

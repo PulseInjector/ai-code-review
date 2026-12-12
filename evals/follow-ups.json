@@ -18,7 +18,7 @@
       "targets": [
         {
           "caseId": "dev-null:defect",
-          "headSha": "b3ebd7d914820b9a5e4e0bdd7eb377f4bc17e8d9",
+          "headSha": "2798207ff56b6d6ad9b0a3f028a8bc5457ea7f82",
           "actual": "persists"
         },
         {
@@ -45,7 +45,7 @@
       "targets": [
         {
           "caseId": "dev-branch:defect",
-          "headSha": "f5e9d68e5c4a45d5b637a081d3116f3967a6b88c",
+          "headSha": "93d4eec9c623dda551b68ee335c4e0374d4afc08",
           "actual": "persists"
         },
         {
@@ -72,7 +72,7 @@
       "targets": [
         {
           "caseId": "dev-compat:defect",
-          "headSha": "182890171c29308501d4c3a1c6d441a6433a741c",
+          "headSha": "594251be6087abeecdc0781b3425ee6f7fe854df",
           "actual": "persists"
         },
         {
@@ -99,7 +99,7 @@
       "targets": [
         {
           "caseId": "dev-computed:defect",
-          "headSha": "78c7c1b4e9eb7a30fd1c437bec108f3ffba762a4",
+          "headSha": "dbd21fa2afa81118e3370244844a6739a63b9699",
           "actual": "persists"
         },
         {
@@ -126,7 +126,7 @@
       "targets": [
         {
           "caseId": "acc-null:defect",
-          "headSha": "576931fa44c0f438a1f61e28fec694bd2b893a16",
+          "headSha": "f205f4de559e9eee8fb0ec8f581a77efec83c0f9",
           "actual": "persists"
         },
         {
@@ -153,7 +153,7 @@
       "targets": [
         {
           "caseId": "acc-branch:defect",
-          "headSha": "f48ed2fec520a59d8e67da0e435250e86a76a70b",
+          "headSha": "5c4ca2b63ee5565d2308187ad9949cda4c2b00e5",
           "actual": "persists"
         },
         {
@@ -180,7 +180,7 @@
       "targets": [
         {
           "caseId": "acc-compat:defect",
-          "headSha": "249ee8ace833ed2cdd2f0ca823eaf1ee0837b277",
+          "headSha": "b7a22795c6539c2c05810c63d0c5954c7c2ae099",
           "actual": "persists"
         },
         {
@@ -207,7 +207,7 @@
       "targets": [
         {
           "caseId": "acc-computed:defect",
-          "headSha": "808a7ee31bce1220740f3526dcc94c8eaabe8822",
+          "headSha": "0f10e1e005ca0d6d221beebadbb3cd987492f388",
           "actual": "persists"
         },
         {

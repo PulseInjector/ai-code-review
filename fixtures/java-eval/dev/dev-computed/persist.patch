@@ -1,0 +1,7 @@
+--- a/src/example/ProrationCalculator.java
++++ b/src/example/ProrationCalculator.java
+@@ -5,3 +5,4 @@
+     return (usedDays / totalDays) * monthlyCents;
+   }
+ }
++// Formatting note: source ends here.

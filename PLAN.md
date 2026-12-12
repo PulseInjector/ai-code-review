@@ -283,8 +283,12 @@ and read-only telemetry over current history.
 
 [The Segment 7 design](docs/segment-7-design.md) owns metric definitions,
 comparison stages, schemas, adapters, and the 34-case red-team matrix. C1 is
-implemented on `feat/segment-7`, with checkpoint verification recorded in the
-design. C2 and its separate live acceptance remain pending.
+implemented on `feat/segment-7`; the corrective pass finalizes isolated blind
+rechecks, atomic comparison exposure, external-ready contracts, normalized
+case storage, canonical exports, and the statistical and comparator proofs.
+Checkpoint verification is recorded in the design. C1 corrective verification passed 840 tests and all six requested CLI, Java,
+SDK, runtime, and orchestration checks. C2 and its separate live acceptance
+remain pending.
 
 ### Goal
 

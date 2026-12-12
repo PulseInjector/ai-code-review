@@ -1,3 +1,4 @@
+import { claimAcceptance, reserveAcceptance } from "./eval-acceptance"
 import { type DiscoveryPolicy } from "./orchestration"
 import { lookupModelPrice } from "./model-routing"
 import { randomUUID } from "node:crypto"
@@ -17,6 +18,9 @@ import { executeReview } from "./review-engine"
 import { compareMetrics, computeMetrics, mdePreflight, renderMetricSummary } from "./eval-metrics"
 import {
   evalConfigSchema,
+  evaluationMetricsExportSchema,
+  frozenSlot,
+  validateBatchFrameSize,
   frozenBatchSchema,
   judgementSchema,
   observationBodySchema,
@@ -66,6 +70,7 @@ type EvaluationInput = {
   suite: "dev" | "acceptance"
   configPath: string
   out: string
+  reservationId?: string
   selection?: { kind: "family" | "case"; id: string }
 }
 async function availableOutput(out: string) {
@@ -96,11 +101,21 @@ function selectFamilies(catalog: Awaited<ReturnType<typeof readCaseCatalog>>, in
   if (!families.length) throw new Error("evaluation selection matched no cases")
   return families
 }
+const experimentArms = (experiment: z.infer<typeof evalConfigSchema>["experiment"]): Arm[] =>
+  experiment === "control-b"
+    ? ["monolithic", "forced-specialists", "tiered-specialists"]
+    : experiment === "standard"
+      ? ["standard"]
+      : experiment === "control-a-paired"
+        ? ["paired-a", "paired-b"]
+        : ["full-a", "full-b"]
+
 export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.ProcessEnv = process.env) {
   const location = await locationFor(env)
   const out = await availableOutput(input.out)
   const config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
-  const families = selectFamilies(await readCaseCatalog(), input)
+  const catalog = await readCaseCatalog(),
+    families = selectFamilies(catalog, input)
   let connection: ReturnType<typeof loadModelConfiguration>
   try {
     connection = loadModelConfiguration(env)
@@ -109,21 +124,98 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   }
   const prices = pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8")))
   const registry = await readRegistry(),
-    prompts = await hashPromptTemplates()
+    prompts = await hashPromptTemplates(),
+    programDigest = await hashProductSources()
   const variants = {
-    code: await hashProductSources(),
+    code: programDigest,
     "discovery-prompt": prompts.discoverPrompt,
     "verification-prompt": prompts.verifyPrompt,
     routing: hashJson(connection.routing),
     "discovery-policy": hashJson(config.discovery),
     "verification-policy": hashJson("verified")
   }
-  const unregistered = factors.filter((f) => !registry.variants[f].includes(variants[f]))
+  const armVariants = config.experiment === "control-b" ? [variants, {...variants,"discovery-policy":hashJson({kind:"forced-specialists"})}, {...variants,"discovery-policy":hashJson({kind:"tiered-specialists",classifierVersion:"scope-v1"})}] : config.experiment.startsWith("control-a") ? [variants,{...variants,"verification-policy":hashJson("discovery-only")}] : [variants]
+  const unregistered: string[] = [...new Set(armVariants.flatMap(v => factors.filter(f => !registry.variants[f].includes(v[f]))))]
+  if (!registry.configs.includes(hashJson(config))) unregistered.push("config")
   const today = new Date().toISOString().slice(0, 10)
   const routes = [connection.routing.discovery, connection.routing.verification]
   const covered = routes.map((route) =>
     lookupModelPrice(prices, { providerId: route.providerId, modelId: route.id, endpoint: route.endpoint }, today)
   )
+  const arms = experimentArms(config.experiment),
+    batchId = randomUUID()
+  const priorTasks = new Map<string, Awaited<ReturnType<typeof readFollowUpTasks>>>()
+  for (const family of families)
+    for (const entry of family.cases)
+      if (!config.experiment.startsWith("control-a") && (input.selection?.kind !== "case" || entry.caseId === input.selection.id))
+        priorTasks.set(
+          entry.caseId,
+          await readFollowUpTasks({
+            familyId: family.familyId,
+            caseId: entry.caseId,
+            headSha: entry.headSha,
+            baseSha: family.commits.base,
+            defectSha: family.commits.defect,
+            persistSha: family.commits.persist
+          })
+        )
+  const projectedCases = families.flatMap((family) =>
+    family.cases
+      .filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id)
+      .map((entry) => ({
+        caseId: entry.caseId,
+        familyId: family.familyId,
+        leakageGroup: family.leakageGroup,
+        caseKind: "unlabeled" as const,
+        baseSha: entry.baseSha,
+        headSha: entry.headSha,
+        roots: [],
+        followUps: priorTasks.get(entry.caseId) ?? []
+      }))
+  )
+  const projectedSchedule = projectedCases.flatMap((entry) =>
+    Array.from({ length: config.repeats }, (_, index) =>
+      arms.map((arm) => ({
+        observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }),
+        caseId: entry.caseId,
+        repeat: index + 1,
+        arm,
+        tasks: ["discovery" as const, ...(entry.followUps.length > 0 ? (["recheck"] as const) : [])]
+      }))
+    ).flat()
+  )
+  const projectedBatchFrameBytes = validateBatchFrameSize(
+    frozenBatchSchema.parse({
+      schemaVersion: 4,
+      evidenceClass: "human-adjudicated",
+      adapterVersion: "internal-v2",
+      matcherVersion: "human-dag-v2",
+      batchId,
+      at: new Date().toISOString(),
+      suite: input.suite,
+      viewsDirectory: out,
+      truthDigest: catalog.truthDigests[input.suite],
+      config,
+      configDigest: hashJson(config),
+      prices,
+      cases: projectedCases,
+      schedule: projectedSchedule,
+      provenance: {
+        gitRevision: "0".repeat(40),
+        dirtyWorktree: false,
+        programDigest,
+        promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt },
+        routing: connection.routing,
+        registryDigest: hashJson(registry),
+        registeredVariants: registry.variants,
+        registeredConfigs: registry.configs,
+        exposureReceipt: input.suite === "acceptance" ? "0".repeat(64) : null,
+        budgetPolicy: "segment-3-budget-v1",
+        acceptance: input.suite === "acceptance" ? "first-observation" : "not-applicable"
+      }
+    })
+  )
+  const independentFamilies = new Set(families.map((f) => f.leakageGroup)).size
   return {
     status: "ready",
     suite: input.suite,
@@ -138,20 +230,21 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
     modelConfigured: true,
     registryDigest: hashJson(registry),
     attribution: { registered: unregistered.length === 0, unregistered },
+    projectedBatchFrameBytes,
     statisticalScope: {
       maximumTier:
-        families.length < 20 || input.suite !== "acceptance"
+        independentFamilies < 20 || input.suite !== "acceptance"
           ? "provisional"
           : "requires-first-observation-and-inference",
-      independentFamilies: families.length,
-      mde: mdePreflight(config.rules, families.length)
+      independentFamilies,
+      mde: mdePreflight(config.rules, independentFamilies)
     },
     priceCoverage: covered.every((price) => price !== null)
       ? { kind: "covered", effectiveDate: covered[0]!.effectiveDate }
       : { kind: "unavailable", reason: "missing-price", accounting: "tokens-only" }
   }
 }
-export async function pendingEvaluation(input: { batchId: string; location?: StoreLocation }) {
+export async function pendingEvaluation(input: { batchId: string; location?: StoreLocation; blind?: boolean }) {
   const data = await readEvaluation(input.batchId, input.location)
   const tips = resolveJudgements(data.judgements)
   const claims = data.batch.schedule.flatMap((slot) => {
@@ -168,7 +261,7 @@ export async function pendingEvaluation(input: { batchId: string; location?: Sto
           candidateId: candidate.id,
           caseId: slot.caseId,
           repeat: slot.repeat,
-          arm: slot.arm,
+          ...(input.blind ? {} : { arm: slot.arm }),
           displayed: observation.displayedIds.includes(candidate.id),
           status: currentTips.length === 0 ? "unadjudicated" : "conflicting",
           currentTips: currentTips.map(({ judgementId }) => judgementId).sort(),
@@ -243,9 +336,10 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
   const flags = sub === "run" ? args : args.slice(1)
   const allowed =
     sub === "run" || sub === "preflight"
-      ? ["--suite", "--config", "--out", "--family", "--case"]
+      ? ["--suite", "--config", "--out", "--family", "--case", "--reservation"]
+      : sub === "reserve" ? ["--suite","--config","--slots"]
       : sub === "pending"
-        ? ["--batch"]
+        ? ["--batch", "--blind"]
         : sub === "adjudicate"
           ? ["--batch", "--input"]
           : sub === "report"
@@ -259,6 +353,7 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
     )
   const values = new Map<string, string>()
   for (let index = 0; index < flags.length; index += 2) {
+    if (flags[index] === "--blind" && sub === "pending" && !values.has("--blind")) { values.set("--blind","true"); index--; continue }
     const key = flags[index],
       value = flags[index + 1]
     if (!key || !allowed.includes(key) || !value || value.startsWith("--") || values.has(key))
@@ -271,8 +366,12 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
     return value
   }
   const location = await locationFor(env)
+  if (sub === "reserve") {
+    if (required("--suite") !== "acceptance") throw new Error("reserve requires acceptance suite")
+    return {...await reserveEvaluation({configPath:required("--config"),slots:values.has("--slots") ? Number(required("--slots")) : 2},env),exitCode:0}
+  }
   if (sub === "pending")
-    return { ...(await pendingEvaluation({ batchId: required("--batch"), location })), exitCode: 0 }
+    return { ...(await pendingEvaluation({ batchId: required("--batch"), location, blind:values.has("--blind") })), exitCode: 0 }
   if (sub === "adjudicate")
     return {
       ...(await adjudicateEvaluation({
@@ -304,6 +403,7 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
     suite: z.enum(["dev", "acceptance"]).parse(required("--suite")),
     configPath: required("--config"),
     out: required("--out"),
+    ...(values.has("--reservation") ? {reservationId:required("--reservation")} : {}),
     ...(values.has("--family")
       ? { selection: { kind: "family", id: required("--family") } }
       : values.has("--case")
@@ -326,7 +426,7 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
       throw new Error("judgement references an unknown observation or candidate")
     if (
       judgement.decision === "tp" &&
-      judgement.knownInFrozenTruth !== slot!.roots.some(({ rootId }) => rootId === judgement.rootId)
+      judgement.knownInFrozenTruth !== frozenSlot(input.batch, slot!).roots.some(({ rootId }) => rootId === judgement.rootId)
     )
       throw new Error("judgement frozen-root classification mismatch")
   }
@@ -344,9 +444,9 @@ function evaluationViews(data: Awaited<ReturnType<typeof readEvaluation>>) {
     metrics,
     files: {
       "batch.json": data.batch,
-      "cases.jsonl": data.observations.map(canonicalJson).join("\n") + "\n",
-      "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + "\n",
-      "metrics.json": { ...metrics, byArm, controlB: compareControlB(data.batch, data.observations, data.judgements) },
+      "cases.jsonl": data.observations.map(canonicalJson).join("\n") + (data.observations.length ? "\n" : ""),
+      "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + (data.judgements.length ? "\n" : ""),
+      "metrics.json": evaluationMetricsExportSchema.parse({ ...metrics, byArm, controlB: compareControlB(data.batch, data.observations, data.judgements) }),
       "summary.md":
         renderMetricSummary(metrics) +
         Object.entries(byArm)
@@ -469,6 +569,7 @@ export async function runEvaluation(
   deps: {
     env?: NodeJS.ProcessEnv
     review?: typeof runReview
+    recheck?: (request: Extract<import("./review-engine").EngineRequest, { purpose: "eval-recheck-observation" }>) => Promise<import("./review-engine").VerifiedOutcome>
     progress?: (event: {
       batchId: string
       caseId: string
@@ -486,7 +587,18 @@ export async function runEvaluation(
   const families = selectFamilies(catalog, input)
   const batchId = randomUUID(),
     at = new Date().toISOString()
+  // Finish every local validation and fixture reconstruction before reserving exposure.
+  await preflightEvaluation(input,env)
+  const connection = loadModelConfiguration(env), registry = await readRegistry()
+  const prices = pricesSchema.parse(JSON.parse(await readFile(join(root,"evals/prices.json"),"utf8")))
   await exportViews(input.out, {}, true)
+  const repositories = new Map<string,string>()
+  for (const family of families) {
+    const directory = join(resolve(input.out),`fixture-${family.familyId}`)
+    const commits = await createJavaEvalRepository({directory,family})
+    if (hashJson(commits) !== hashJson(family.commits)) throw new Error("fixed fixture SHA mismatch")
+    repositories.set(family.familyId,directory)
+  }
   const journal = await openJournal({
     location,
     scope: { kind: "eval", batchId },
@@ -499,21 +611,14 @@ export async function runEvaluation(
       input.suite === "acceptance" ? await readHistory({ location, query: { kind: "acceptance" } }) : undefined
     if (observed?.issues.some(({ code }) => code !== "incomplete-tail"))
       throw new Error("cannot establish acceptance observation history")
-    if (input.suite === "acceptance")
-      await journal.append({ kind: "acceptance-observed", batchId, at, truthDigest: catalog.truthDigests.acceptance })
+    const exposure = input.suite === "acceptance" ? await claimAcceptance({location,truthDigest:catalog.truthDigests.acceptance,configDigest:hashJson(config),registryDigest:hashJson(registry),previouslyObserved:acceptanceExposure(observed!.records,catalog.truthDigests.acceptance,catalog.observedTruthDigests) === "previously-observed",...(input.reservationId ? {reservationId:input.reservationId} : {})}) : {acceptance:"not-applicable" as const,exposureReceipt:null}
+    if (input.suite === "acceptance") await journal.append({kind:"acceptance-observed",batchId,at,truthDigest:catalog.truthDigests.acceptance})
     const truths = await Promise.all(
       catalog.families.filter((family) => family.suite === input.suite).map(readFamilyTruth)
     )
     if (hashJson(truths) !== catalog.truthDigests[input.suite])
       throw new Error("truth changed since the catalog was frozen")
-    const arms =
-      config.experiment === "control-b"
-        ? ["monolithic", "forced-specialists", "tiered-specialists"]
-        : config.experiment === "standard"
-          ? ["standard"]
-          : config.experiment === "control-a-paired"
-            ? ["paired-a", "paired-b"]
-            : ["full-a", "full-b"]
+    const arms = experimentArms(config.experiment)
     const priorTasks = new Map<string, Awaited<ReturnType<typeof readFollowUpTasks>>>()
     for (const family of families)
       for (const entry of family.cases)
@@ -524,10 +629,11 @@ export async function runEvaluation(
             caseId: entry.caseId,
             headSha: entry.headSha,
             baseSha: family.commits.base,
-            defectSha: family.commits.defect
+            defectSha: family.commits.defect,
+            persistSha: family.commits.persist
           })
         )
-    const schedule = families.flatMap((family) =>
+    const expandedSchedule = families.flatMap((family) =>
       family.cases
         .filter((entry) => input.selection?.kind !== "case" || entry.caseId === input.selection.id)
         .flatMap((entry) => {
@@ -539,6 +645,7 @@ export async function runEvaluation(
               observationId: hashJson({ batchId, caseId: entry.caseId, repeat: index + 1, arm }),
               caseId: entry.caseId,
               familyId: family.familyId,
+              leakageGroup: family.leakageGroup,
               repeat: index + 1,
               arm,
               caseKind: truths
@@ -546,20 +653,20 @@ export async function runEvaluation(
                 .cases.find((c) => c.caseId === entry.caseId)!.caseKind,
               tasks: [
                 "discovery",
-                ...(!["full-a", "paired-a"].includes(arm) && (priorTasks.get(entry.caseId)?.length ?? 0) > 0
+                ...(!config.experiment.startsWith("control-a") && (priorTasks.get(entry.caseId)?.length ?? 0) > 0
                   ? ["recheck"]
                   : [])
               ],
-              followUps: ["full-a", "paired-a"].includes(arm) ? [] : (priorTasks.get(entry.caseId) ?? []),
-              roots,
+              followUps: config.experiment.startsWith("control-a") ? [] : (priorTasks.get(entry.caseId) ?? []),
+              roots: roots.map(r => ({...r,locationState:"resolved"})),
               baseSha: entry.baseSha,
               headSha: entry.headSha
             }))
           ).flat()
         })
     )
-    const connection = loadModelConfiguration(env)
-    const registry = await readRegistry()
+    const definitions = new Map(expandedSchedule.map(({observationId:_id,repeat:_repeat,arm:_arm,tasks:_tasks,...definition}) => [definition.caseId,definition]))
+    const schedule = expandedSchedule.map(({observationId,caseId,repeat,arm,tasks}) => ({observationId,caseId,repeat,arm,tasks}))
     const batch = frozenBatchSchema.parse({
       schemaVersion: 4,
       evidenceClass: "human-adjudicated",
@@ -572,7 +679,8 @@ export async function runEvaluation(
       truthDigest: catalog.truthDigests[input.suite],
       config,
       configDigest: hashJson(config),
-      prices: pricesSchema.parse(JSON.parse(await readFile(join(root, "evals/prices.json"), "utf8"))),
+      prices,
+      cases: [...definitions.values()],
       schedule,
       provenance: {
         gitRevision: git("rev-parse", "HEAD"),
@@ -585,28 +693,18 @@ export async function runEvaluation(
         routing: connection.routing,
         registryDigest: hashJson(registry),
         registeredVariants: registry.variants,
-        exposureReceipt:
-          input.suite === "acceptance"
-            ? hashJson({ truthDigest: catalog.truthDigests.acceptance, legacy: catalog.observedTruthDigests })
-            : null,
+        registeredConfigs: registry.configs,
+        exposureReceipt: exposure.exposureReceipt,
         budgetPolicy: "segment-3-budget-v1",
-        acceptance:
-          input.suite === "dev"
-            ? "not-applicable"
-            : acceptanceExposure(observed!.records, catalog.truthDigests.acceptance, catalog.observedTruthDigests)
+        acceptance: exposure.acceptance
       }
     })
+    const batchFrameBytes = validateBatchFrameSize(batch)
     await journal.append({ kind: "batch-started", batch: json(batch) })
     await exportViews(input.out, { "batch.json": batch }, false)
-    const repositories = new Map<string, string>()
-    for (const family of families) {
-      const directory = join(resolve(input.out), `fixture-${family.familyId}`)
-      const commits = await createJavaEvalRepository({ directory, family })
-      if (hashJson(commits) !== hashJson(family.commits)) throw new Error("fixed fixture SHA mismatch")
-      repositories.set(family.familyId, directory)
-    }
     const paired = new Map<string, z.infer<typeof observationBodySchema>>()
-    for (const slot of batch.schedule) {
+    for (const scheduled of batch.schedule) {
+      const slot = frozenSlot(batch,scheduled)
       deps.progress?.({
         batchId,
         caseId: slot.caseId,
@@ -630,10 +728,6 @@ export async function runEvaluation(
             ? { kind: "tiered-specialists", classifierVersion: "scope-v1" }
             : config.discovery
       const pairKey = `${slot.caseId}:${slot.repeat}`
-      const physicalSlot =
-        config.experiment === "control-a-paired"
-          ? batch.schedule.find((s) => s.caseId === slot.caseId && s.repeat === slot.repeat && s.arm === "paired-b")!
-          : slot
       let body: z.infer<typeof observationBodySchema>
       try {
         const cached = paired.get(pairKey)
@@ -673,7 +767,7 @@ export async function runEvaluation(
               evidence.runtime?.sessions.map((session) => ({ stage: session.name, ms: session.durationMs ?? 0 })) ?? [],
             usage: evidence.usage,
             physicalUsage: evidence.usage,
-            evidence: json(evidence),
+            evidence: json({...evidence,sessions:evidence.runtime?.sessions ?? [],"versions.json":{program:evidence.versions.program,discoverPrompt:evidence.versions.discovery,verifyPrompt:evidence.versions.verification}}),
             rechecks: []
           }
         } else {
@@ -684,7 +778,7 @@ export async function runEvaluation(
               head: slot.headSha,
               out: join(resolve(input.out), slot.observationId)
             },
-            { runId, model: () => connection, discovery, findings: physicalSlot.followUps.map((t) => t.prior) }
+            { runId, model: () => connection, discovery, findings: [] }
           )
           const candidates = run.discovery?.candidates ?? run.failure?.candidates ?? [],
             verifications = run.discovery?.verifications ?? run.failure?.verifications ?? []
@@ -736,7 +830,7 @@ export async function runEvaluation(
               submissions: runtime?.submissions ?? [],
               requests: runtime?.requests ?? null
             }),
-            rechecks: observationRechecks(physicalSlot, run.discovery?.rechecks ?? run.failure?.rechecks ?? [])
+            rechecks: []
           }
           if (config.experiment === "control-a-paired") paired.set(pairKey, body)
         }
@@ -818,10 +912,26 @@ export async function runEvaluation(
           usage: { kind: "unknown", reason: "execution failed before settled evidence" },
           physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" },
           evidence: { failure: error instanceof Error ? error.message : "execution failed" },
-          rechecks: observationRechecks(physicalSlot, [])
+          rechecks: observationRechecks(slot, [])
         }
         if (config.experiment === "control-a-paired") paired.set(pairKey, body)
       }
+      body.rechecks = []
+      const recheckRuns = []
+      for (const task of slot.tasks.includes("recheck") ? slot.followUps : []) {
+        const recheckRunId = randomUUID(), recheckStarted = Date.now()
+        try {
+          const outcome = await (deps.recheck ?? executeReview)({purpose:"eval-recheck-observation",prior:task.prior,input:{repo:repositories.get(slot.familyId)!,base:task.baseSha,head:task.headSha,out:join(resolve(input.out),`${slot.observationId}-recheck-${task.taskId}`)},options:{runId:recheckRunId,model:()=>connection}})
+          const run = outcome.run
+          const results = run.discovery?.rechecks ?? run.failure?.rechecks ?? []
+          body.rechecks.push(...observationRechecks({followUps:[task]},results))
+          recheckRuns.push({taskId:task.taskId,physicalRunId:recheckRunId,usage:run.artifacts.result.usage,wallMs:Date.now()-recheckStarted,status:run.artifacts.result.status,evidence:json({results,"versions.json":run.artifacts.result.versions,configuration:JSON.parse(await readFile(join(run.runDirectory,"configuration.json"),"utf8")),sessions:run.discovery?.runtime.sessions ?? run.failure?.runtime?.sessions ?? []})})
+        } catch(error) {
+          body.rechecks.push(...observationRechecks({followUps:[task]},[]))
+          recheckRuns.push({taskId:task.taskId,physicalRunId:recheckRunId,usage:{kind:"unknown",reason:"recheck execution failed"},wallMs:Date.now()-recheckStarted,status:"failed",evidence:{failure:error instanceof Error ? error.message : "recheck failed"}})
+        }
+      }
+      if (recheckRuns.length) body.evidence = json({...z.record(z.string(),z.json()).parse(body.evidence),recheckRuns})
       if (slot.arm === "paired-a") body = { ...body, rechecks: [] }
       body = observationBodySchema.parse(clean(body, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
       body.candidateDigest = hashJson(body.candidates)
@@ -846,24 +956,13 @@ export async function runEvaluation(
         : "complete"
     await journal.append({ kind: "batch-finished", batchId, at: new Date().toISOString(), status })
     await journal.close()
-    const metrics = metricsFor(batch, observations, [])
-    const byArm = Object.fromEntries(
-      [...new Set(batch.schedule.map(({ arm }) => arm))].map((arm) => [arm, metricsFor(batch, observations, [], arm)])
-    )
-    await exportViews(
-      input.out,
-      {
-        "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n",
-        "judgements.jsonl": "",
-        "metrics.json": { ...metrics, byArm, controlB: compareControlB(batch, observations, []) },
-        "summary.md": renderMetricSummary(metrics)
-      },
-      false
-    )
+    const {metrics,files} = evaluationViews({batch,observations,judgements:[]})
+    await exportViews(input.out,files,false)
     return {
       batchId,
       status,
       scheduled: batch.schedule.length,
+      batchFrameBytes,
       completed: observations.length,
       failed,
       unfinished: 0,
@@ -875,5 +974,15 @@ export async function runEvaluation(
   } catch (error) {
     await journal.close().catch(() => {})
     throw error
+  } finally {
+    for (const directory of repositories.values()) await rm(directory,{recursive:true,force:true})
   }
+}
+
+export async function reserveEvaluation(input:{configPath:string;slots?:number},env:NodeJS.ProcessEnv=process.env) {
+  const config=evalConfigSchema.parse(JSON.parse(await readFile(input.configPath,"utf8"))),catalog=await readCaseCatalog(),registry=await readRegistry(),location=await locationFor(env)
+  if (!registry.configs.includes(hashJson(config))) throw new Error("unregistered reservation config")
+  const history=await readHistory({location,query:{kind:"acceptance"}})
+  if (history.issues.some(i=>i.code!=="incomplete-tail")) throw new Error("cannot establish acceptance observation history")
+  return reserveAcceptance({location,truthDigest:catalog.truthDigests.acceptance,configDigest:hashJson(config),registryDigest:hashJson(registry),slots:input.slots ?? 2,previouslyObserved:acceptanceExposure(history.records,catalog.truthDigests.acceptance,catalog.observedTruthDigests)==="previously-observed"})
 }

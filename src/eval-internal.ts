@@ -4,6 +4,8 @@ import { tokenCategories } from "./usage"
 import { sealEvaluation } from "./eval-metrics"
 import {
   frozenBatchSchema,
+  frozenSlot,
+  recheckReceiptSchema,
   observationSchema,
   judgementSchema,
   normalizedCaseSchema,
@@ -46,6 +48,12 @@ export function resolveJudgements(judgements: readonly Judgement[]) {
   return tips
 }
 
+function validateVersionEvidence(evidence: unknown, batch: FrozenBatch) {
+  if (!evidence || typeof evidence !== "object" || !("versions.json" in evidence)) return
+  const versions = z.object({ "versions.json": z.object({ program: z.string(), discoverPrompt: z.string(), verifyPrompt: z.string() }) }).parse(evidence)["versions.json"]
+  if (versions.program !== batch.provenance.programDigest || versions.discoverPrompt !== batch.provenance.promptDigests.discovery || versions.verifyPrompt !== batch.provenance.promptDigests.verification)
+    throw new Error("observation program or prompt provenance drift")
+}
 export function sealInternalEvaluation(
   input: { batch: FrozenBatch; observations: readonly Observation[]; judgements: readonly Judgement[] },
   arm: Arm | null = null
@@ -57,6 +65,7 @@ export function sealInternalEvaluation(
   for (const o of observations) {
     if (o.batchId !== batch.batchId || !batch.schedule.some((s) => s.observationId === o.observationId))
       throw new Error("observation outside frozen schedule")
+    validateVersionEvidence(o.evidence,batch)
     const prior = byId.get(o.observationId)
     if (prior && prior.digest !== o.digest) throw new Error("conflicting observation")
     byId.set(o.observationId, o)
@@ -71,12 +80,13 @@ export function sealInternalEvaluation(
       ![...o.candidates, ...o.candidateCap].some((c) => c.id === j.candidateId)
     )
       throw new Error("judgement references an unknown observation or candidate")
-    if (j.decision === "tp" && j.knownInFrozenTruth !== slot!.roots.some((r) => r.rootId === j.rootId))
+    if (j.decision === "tp" && j.knownInFrozenTruth !== frozenSlot(batch, slot!).roots.some((r) => r.rootId === j.rootId))
       throw new Error("judgement frozen-root classification mismatch")
   }
   const tips = resolveJudgements(judgments),
     cases = new Map<string, NormalizedEvaluationCase>()
-  for (const slot of batch.schedule) {
+  for (const scheduled of batch.schedule) {
+    const slot = frozenSlot(batch, scheduled)
     const o = byId.get(slot.observationId),
       previous = cases.get(slot.caseId)
     const material = z
@@ -92,7 +102,7 @@ export function sealInternalEvaluation(
         sessions: z.array(z.object({ name: z.string(), modelId: z.string(), usage: observationSchema.shape.usage }))
       })
       .safeParse(o?.evidence)
-    const rechecks = slot.followUps.map((task) => {
+    const rechecks = (slot.tasks.includes("recheck") ? slot.followUps : []).map((task) => {
       const result = o?.rechecks.find((r) => r.taskId === task.taskId)
       return {
         taskId: task.taskId,
@@ -107,12 +117,17 @@ export function sealInternalEvaluation(
         o.rechecks.some((r) => !slot.followUps.some((t) => t.taskId === r.taskId)))
     )
       throw new Error("recheck outside frozen schedule")
+    const recheckReceipts = o?.evidence && typeof o.evidence === "object" && "recheckRuns" in o.evidence
+      ? z.object({recheckRuns:z.array(recheckReceiptSchema)}).parse(o.evidence).recheckRuns : []
+    for (const receipt of recheckReceipts) validateVersionEvidence(receipt.evidence,batch)
+    if (new Set(recheckReceipts.map(r=>r.taskId)).size !== recheckReceipts.length || recheckReceipts.some(r=>!slot.tasks.includes("recheck") || !slot.followUps.some(t=>t.taskId===r.taskId))) throw new Error("recheck receipt outside frozen schedule")
     const attempt = {
       observationId: slot.observationId,
       arm: slot.arm,
       repeat: slot.repeat,
       supportedTasks: slot.tasks,
       execution: o?.status ?? "missing",
+      recheckReceipts,
       materialLoss: material.success
         ? slot.roots.flatMap<Attempt["materialLoss"][number]>((r) => {
             if (r.paths.some((p) => material.data["coverage.json"].incompletePaths.some((m) => m.path === p)))
@@ -152,7 +167,8 @@ export function sealInternalEvaluation(
               contentDigest: hashJson(content),
               displayed: o.displayedIds.includes(c.id),
               stage,
-              disposition
+              disposition,
+              tolerantDisposition: null
             }
           })
         : [],
@@ -166,6 +182,7 @@ export function sealInternalEvaluation(
             sessions: sessions.success
               ? sessions.data.sessions.map(({ name, modelId, usage }) => ({ name, modelId, usage }))
               : [],
+            timingProvenance: slot.arm === "paired-a" ? "projected" : "measured",
             wallMs: Math.round(o.wallMs),
             sessionWorkMs: Math.round(o.sessionWorkMs)
           }
@@ -175,6 +192,7 @@ export function sealInternalEvaluation(
       source: "internal-java",
       caseId: slot.caseId,
       familyId: slot.familyId,
+      leakageGroup: slot.leakageGroup,
       snapshot: { baseSha: slot.baseSha, headSha: slot.headSha },
       caseKind: slot.caseKind,
       evidenceClass: batch.evidenceClass,
@@ -210,7 +228,7 @@ export function acceptanceExposure(
 }
 
 export function observationRechecks(
-  slot: FrozenBatch["schedule"][number],
+  slot: Pick<FrozenBatch["cases"][number], "followUps">,
   results: readonly { findingId: string; code: { kind: string; notRun?: boolean } }[]
 ) {
   return slot.followUps.map((task) => {

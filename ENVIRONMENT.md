@@ -288,11 +288,32 @@ Missing counts or prices disable cost claims while quality-only comparison
 remains possible. Physical runs shared by paired arms are charged once.
 
 Batch directories must be new and outside Git checkouts. Configurations freeze
-the experiment, at least three repeats per case, and promotion rules. Before
+the experiment, 1 to 20 repeats per case, and promotion rules. Single-repeat
+external pilots are valid; fixed-corpus comparisons require at least three
+repeats, and `pass^k` reports insufficient repeats when `K < k`. Before
 model work, the controller commits the schedule, truth digest, product and
 prompt digests, model identity, dirty-worktree flag, and dated prices. Failed,
 budget-truncated, and unfinished slots retain their known-defect denominators.
-Acceptance observation is recorded before its labels are opened.
+Acceptance observation is recorded before its labels are opened, after local
+config, catalog, environment, registry, prices, output, and fixture validation.
+A failed local preflight consumes no holdout exposure. For a sequential
+baseline/candidate comparison, reserve slots before opening labels:
+
+```sh
+bun run eval -- reserve --suite acceptance --config <path> --slots 2
+bun run eval -- --suite acceptance --config <path> --out <baseline-dir> --reservation <reservationId>
+bun run eval -- --suite acceptance --config <path> --out <candidate-dir> --reservation <reservationId>
+bun run eval -- pending --batch <uuid> --blind
+```
+
+Reservations bind truth, config, and registry digests. The default is two slots;
+1 to 8 slots are allowed. Exclusive, no-follow, fsynced private files under
+`<history-root>/acceptance-reservations/<truthDigest>/` arbitrate reservation and
+slot claims. Sequential claims share one exposure receipt and first-observation
+status. Unreserved concurrent runs can award first-observation to at most one
+run. Claimed slots survive crashes and cannot be reused. Existing observed
+acceptance truth cannot become unseen through a reservation. Blind pending
+packets omit arm labels.
 
 Decisions are an array of immutable judgements. Each includes `judgementId`,
 `batchId`, `observationId`, `observationDigest`, `candidateId`, `predecessors`,
@@ -313,12 +334,48 @@ repeats. Arm A stops after discovery under the unchanged
 production review result or handoff. `arm-a-unsplit` is unsupported.
 
 Fixed prior findings and later-snapshot judgments live in
-`evals/follow-ups.json`, outside model material. Standard reviews and full review
-arms execute blind follow-ups through production recheck validation. The
-controller supplies only the prior finding and current snapshot. It joins the
-fixed actual class with the validated model result afterward. Unknown model
-results and unrun tasks remain denominator misses. Discovery-only Control A
-arms declare no recheck task and report `NotApplicable(task-absent)`.
+`evals/follow-ups.json`, outside model material. Standard evaluation and Control B execute each blind follow-up in a separate
+`eval-recheck-observation` engine call, with one prior, the defect-to-persist or
+defect-to-fix range, no discovery, and the old-only deadline profile. Ordinary
+discovery and verification receive zero retained findings and use new-only
+budgets. Both arms of Control A omit rechecks so verification policy is their
+single treatment factor. Recheck receipts retain their own usage, duration,
+status, and evidence; cost includes those physical runs while ordinary review
+latency and session work remain separate. An unknown or failed recheck remains
+a denominator miss even when ordinary discovery completed.
+
+Persist snapshots append a harmless unrelated comment on top of the defect.
+All eight have distinct later SHAs and still fail their Java behavioral oracle.
+Prior IDs depend only on prior-visible fields. The current development truth
+also includes the independently proven overflow defect on `dev-computed:fix`.
+
+Batch version 4 stores case definitions once in `cases`; schedule slots retain
+only observation ID, case ID, repeat, arm, and tasks. Preflight sizes the projected
+frame with 4096 bytes reserved for its envelope before the unchanged 4 MiB
+frame-2 limit. Core contracts carry leakage groups, unresolved root locations,
+strict and tolerant dispositions, separate mapping coverage, and nullable proxy
+metrics. Proxy End-to-End retains unresolved roots and failed slots;
+Per-Protocol uses completed attempts and resolved locations only. Execution
+coverage and mapping coverage have independent preregistered thresholds.
+
+`metrics.json` is validated by `evaluationMetricsExportSchema`, including arm
+reports and Control B comparisons. Run, adjudication, and replay use one renderer
+for all five exported files. The registry commits config digests and hashes eval
+source, fixture sources, development labels, configs, catalog, dependencies, and
+lockfile. Tests, dated prices, and acceptance label contents are excluded.
+`freeze-eval-registry.ts` replaces stale variants; `--append` explicitly preserves
+them. Per-run version evidence must match the frozen product and prompt digests.
+
+Bootstrap draws use a mixed deterministic generator and unbiased bounded
+integers. Family resampling keeps paired leakage groups intact and gives each
+cluster draw unique case IDs. Latency uses matched case/repeat ratios; projected
+paired Arm A timings cannot establish efficiency superiority. Confirmed quality
+promotion additionally requires a common non-null exposure receipt, at least 20
+distinct leakage groups without repeated snapshots across groups, exact primary
+endpoint sign flips, and a sufficient pilot with positive variance. Efficiency
+alone remains provisional. The corrective C1 checkpoint passed 840 tests and
+all six requested verification checks. The complete deterministic evidence is
+recorded in [the Segment 7 design](docs/segment-7-design.md#12-c1-checkpoint-record).
 
 ## Pull request review
 

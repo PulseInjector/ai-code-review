@@ -55,11 +55,18 @@ The existing internal command forms remain, with version 3 configuration:
 ```sh
 	bun run eval -- preflight --suite dev --config <path> --out <new-directory>
 	bun run eval -- --suite dev --config <path> --out <new-directory>
-	bun run eval -- pending --batch <uuid>
+	bun run eval -- pending --batch <uuid> [--blind]
 	bun run eval -- adjudicate --batch <uuid> --input <decisions.json>
 	bun run eval -- report --batch <uuid> --out <new-directory>
 	bun run eval -- compare --baseline <uuid> --candidate <uuid> --out <new-directory>
 ```
+
+For unseen acceptance truth, `eval reserve --suite acceptance --config <path>
+--slots <1..8>` reserves two comparison slots by default. Runs claim them with
+`--reservation <reservationId>`; each claim is consumed permanently. Both runs
+bind the same truth, config, registry, and exposure receipt. Existing observed
+truth is ineligible for a new reservation. Without a reservation, an exclusive
+single-slot claim permits at most one concurrent first observation.
 
 The proposed external commands are:
 
@@ -125,7 +132,7 @@ The new adapters cannot bypass that rule through an unrecognized filename.
 ### 4.1 A normalized case separates truth, execution, and claims
 
 `NormalizedEvaluationCase` has source identity, `caseId`, `familyId`, fixed
-snapshot, `caseKind`, evidence class, supported tasks, frozen roots, and attempts.
+snapshot, `leakageGroup`, `caseKind`, evidence class, supported tasks, frozen roots, and attempts.
 Each attempt has arm, repeat identity, execution state, candidate occurrences,
 displayed cards, suppression evidence, recheck outcomes, and physical-run receipt.
 Every scheduled attempt exists even when execution produces no observation.
@@ -166,6 +173,7 @@ metrics. A caller cannot attach a plausible digest to fabricated summary values.
 | `priceTableSchema` | 1 | 2 |
 | `caseCatalogSchema` | 1 | 2 |
 | `truthSchema` | 1 | 2 |
+| `evaluationRegistrySchema` | Absent | 1 |
 | `externalSnapshotSchema` | Absent | 1 |
 
 All older versions fail closed. Unversioned observations also fail closed.
@@ -174,7 +182,15 @@ The observation version starts at 2 by design and does not imply a version 1
 reader. Frozen historical results remain accessible through their original
 Git revisions and reports.
 
-The final configuration preregisters capabilities, primary endpoint, `δ_min`,
+Batch v4 stores one definition per case in `cases` (identity, leakage group,
+snapshot, kind, roots, follow-ups). Lean schedule slots contain observation ID,
+case ID, repeat, arm, and tasks. Before append, the controller computes projected
+serialized bytes with a 4096-byte envelope reserve and refuses a frame above the
+unchanged 4 MiB frame-2 cap. Run, adjudication refresh, and replay use one
+`evaluationViews()` pipeline; `evaluationMetricsExportSchema` validates the core
+report plus `byArm` and `controlB`. All five exports are byte-identical on replay.
+
+The final configuration permits 1 to 20 repeats and preregisters capabilities, primary endpoint, `δ_min`,
 severity margins, maximum undecidable share, minimum coverage, tail limits,
 statistical scope, seed, resampling count, significance level, and MDE target.
 It also freezes the allowed treatment factors. Rules cannot change after runs.
@@ -217,9 +233,17 @@ Claim-level suppression counts are separate from root-level losses.
 
 End-to-End metrics use intention-to-treat denominators over the complete frozen
 schedule. Failed, missing, skipped, and incomplete attempts retain their roots.
-Per-Protocol metrics use completed eligible attempts only. Both views include
+Per-Protocol metrics use completed eligible attempts only; locator-proxy views
+also filter roots to `locationState: "resolved"`. Both views include
 `completionRate` and denominators. Partial success remains visible but cannot
-turn execution loss into a smaller End-to-End denominator.
+turn execution loss into a smaller End-to-End denominator. Proxy quality carries
+`locatorRecall`, `locatorValidityStrict`, `locatorValidityTolerant`,
+`defectPrUnmatchedRate`, `cleanPrFpRate`, and `mappingCoverage` as exact Metrics.
+Human-adjudicated quality has `proxy: null`; its tolerant dispositions are null.
+Proxy occurrences require both strict and tolerant dispositions. Unresolved
+locations retain a `location-unresolved` loss in End-to-End scoring. Mapping
+coverage has its own `minimumMappingCoverage` gate, independent of execution
+`minimumCoverage`.
 
 Every metric is `Applicable(value)`, `NotApplicable(reason)`, or
 `Unavailable(reason)`. Ratios retain integer numerators and denominators.
@@ -276,12 +300,25 @@ arm output, or expected resolution. Human adjudicators inspect the later code
 independently and without model verdicts or route labels. The controller joins
 these two records only after they are fixed. Runs reuse production recheck
 validation and record real `rechecks` observations instead of empty arrays.
-Standard reviews and the full review arms execute follow-ups. Control A's
-`paired-a` and `full-a` arms declare discovery-only capability. Their follow-up
-axis is `NotApplicable(task-absent)`. Paired execution always runs the full arm's
-fixed tasks once, regardless of which logical arm is scheduled first. Its
-physical receipt stays shared while discovery-only logical usage omits
-verification and recheck work.
+Standard evaluation and Control B execute follow-ups separately from ordinary
+review. Each task supplies only its prior finding to an isolated
+`eval-recheck-observation` engine request, reusing production preparation,
+`prompts/recheck.md`, `validateRecheckValue`, and `completeRechecks`, with discovery
+disabled and an old-only budget. Ordinary review supplies no findings and uses
+new-only budgets. Recheck receipts retain their own physical usage, duration,
+status, and evidence; physical cost includes them, while ordinary latency and
+session work exclude them. Unknown rechecks remain misses independently of the
+ordinary discovery terminal state. Both Control A arms omit rechecks. Their
+required capabilities are discovery and clean, preserving verification policy
+as the only treatment factor. Projected paired Arm A wall time cannot establish
+standalone latency or efficiency superiority.
+
+Each Java family keeps its original base, defect, normal, and fix SHAs. A separate
+persist commit adds an unrelated comment after the defect. All persist oracles
+fail, all original fix oracles pass, and no target equals its prior head. Prior
+IDs hash only family, reference, root cause, trigger, and consequence. The
+`dev-computed:fix` truth independently records its proven high-severity overflow
+root while the truncation follow-up remains addressed.
 
 ### 4.5 Five-stage monotone comparison
 
@@ -300,11 +337,15 @@ produce `not-comparable`.
 
 `hashProductSources` excludes tests, fixture controllers, and eval-metric code
 from the product hash. A committed registry separately covers evaluation code,
-fixtures, labels, dependencies and lockfile, matcher, and all allowed prompt
+fixture sources, development labels, catalog, configs, dependencies and lockfile,
+matcher, and all allowed prompt
 and product variants. Both compared treatments reference the same preregistered
 registry. `evals/registry.json` binds the evaluator digest and the allowed
-variant digests. `scripts/freeze-eval-registry.ts` refreshes this manifest before
-an experiment. Commit the manifest before model work. Preflight reports
+variant and config digests. Tests, dated prices, and acceptance label contents
+are excluded from evaluator identity. Per-run `versions.json` must bind the
+frozen program and prompt digests. `scripts/freeze-eval-registry.ts` replaces
+this manifest deterministically before an experiment. Only explicit `--append`
+retains old variants. Commit the manifest before model work. Preflight reports
 unregistered treatments. Diagnostic runs can preserve their observations, but
 Stage 0 rejects their promotion comparisons. The treatment factors include
 `verification-policy` for the discovery-only and verified Control A arms;
@@ -372,8 +413,13 @@ material cost or latency saving. Efficiency does not depend on
 `minPrecisionGain === 0`, which is removed from the target decision protocol.
 
 USD savings use the five-category dated micro-USD table and unique physical
-runs. Latency savings use paired medians, p90 and maximum tails, and a per-case
-ratio cap. Missing prices disable USD superiority only. Missing timing disables
+runs. Even an arm-selected cost requires settled physical usage. Latency
+savings use matched `(caseId, repeat)` ratios: median, p90, maximum, and
+per-case caps. The deterministic generator mixes its bits and rejection-samples
+bounded integers. Family bootstrap preserves paired leakage clusters intact;
+each replacement draw gets distinct synthetic case IDs. Fixed-corpus inference
+requires at least three repeats. Single-repeat external pilots remain scoreable.
+Missing prices disable USD superiority only. Missing timing disables
 latency superiority only. No qualifying improvement returns `keep-baseline`.
 
 #### Stage 4: statistical scope and structured verdict
@@ -383,8 +429,12 @@ latency superiority only. No qualifying improvement returns `keep-baseline`.
 | `fixed-corpus` | Within-PR repeat exchangeability and stratified repeat resampling. Small internal suites have 4 to 19 independent families. At least five repeats are recommended. | `provisional`. Claims apply only to the fixed corpus. |
 | `family-clustered` | At least 20 independent blind families, paired family-clustered bootstrap, exact sign-flip permutation, and a pre-run MDE check. Acceptance is `first-observation`. | `confirmed`, within the stated evidence class and suite population. |
 
-A repeated snapshot is not an independent family. Correlated PRs share a family
-cluster. Exact sign-flip inference uses family-level paired differences and an
+Stage 4 exact confirmation runs only for a quality gain on the preregistered
+primary endpoint. Efficiency-only promotion returns `efficiency-provisional-only`.
+Distinct leakage groups define independent clusters; repeated snapshot pairs
+across groups block confirmation. Both batches need non-null exposure receipts,
+and different batches must share the same receipt. Correlated PRs share a
+leakage group. Exact sign-flip inference uses family-level paired differences and an
 exact counting method. Equal absolute effects share binomial counts. The
 registered computation limit bounds the product of those group state counts. If the configured computation bound
 cannot produce an exact result, the gate is unavailable. It does not silently
@@ -394,8 +444,8 @@ sample variance and a conservative one-sided Cantelli criterion. With `N`
 families, target effect `d`, and pilot variance `v`, its estimated power lower
 bound is `N*d^2 / (4*v + N*d^2)`. The check requires this bound to reach both
 `1-alpha` and the registered minimum power. The estimate assumes that the pilot
-variance represents the new family population. Missing pilot data fails this
-check. Preflight reports the same calculation used by comparison. A failed MDE check prevents confirmed
+variance represents the new family population. Missing or undersized pilot data and zero pilot variance fail this
+check with an explicit reason. Preflight reports the same calculation used by comparison. A failed MDE check prevents confirmed
 promotion. Smaller or already observed suites retain provisional scope.
 
 `ComparisonReport` has `comparisonSchemaVersion: 1`, `verdict`, `promotionTier`,
@@ -481,8 +531,14 @@ missing slots in the schedule. Retrying execution creates a new physical run
 with explicit provenance. It cannot overwrite or silently replace a completed
 observation. Shared paired-arm work retains one physical receipt.
 
-Acceptance exposure is recorded before the first model call and scoped by
-truth digest. Reopening a partial batch does not restore unseen status.
+Acceptance exposure is recorded after local config, catalog, environment,
+registry, price, output, and fixture validation, before labels open or model
+work begins. Reservations use `O_CREAT | O_EXCL | O_NOFOLLOW`, 0700 directories,
+0600 files, and fsync under `acceptance-reservations/<truthDigest>/`. The
+exclusive manifest binds schema 1, reservation ID, truth/config/registry digests,
+and slots. Exclusive numbered slot files make sequential and concurrent claims
+atomic. A crash consumes the claimed slot; malformed or mismatched receipts fail
+closed. A failed local preflight consumes nothing. Reopening a partial batch does not restore unseen status.
 Adjudication uses immutable IDs and predecessor links. Repeating identical
 records is idempotent. Reusing an ID with different bytes is a conflict.
 
@@ -664,20 +720,29 @@ schema representation as already observed. The audit receipt prevents a schema
 change from creating a new holdout. Existing acceptance families therefore
 cannot establish confirmed promotion.
 
-C1 deterministic checkpoint checks passed on 2026-12-12:
+The corrective C1 pass adds executable proof for the external-shaped proxy
+contract, atomic acceptance claims, exact four-repeat bootstrap reference,
+non-cloned family confirmation, multi-root pending capacity, paired latency,
+registry exclusions, per-run provenance drift, blind packets, all five replayed
+exports, and isolated rechecks. The verification record below separates these
+deterministic checks from live evidence. C2 remains pending; C1 makes no new live model or
+external benchmark claim.
 
-| Check | Result |
+The corrective pass keeps the established C1 schema targets and Segment 6
+`CommentState` v4 and history frame v2. New persist commits preserve all earlier
+fixture SHAs. Acceptance reservations remain consumed after crashes; an unknown
+recheck remains a miss even when its separate discovery attempt completes.
+
+| Corrective checkpoint check (2026-12-12) | Result |
 | --- | --- |
-| `bun run verify doctor` | Passed on the main-derived baseline. |
-| Before-cutover eval tests | 61 passed, 0 failed. |
-| `bun run typecheck` | Passed, including import-boundary checks. |
-| Full `bun test` | 825 passed, 0 failed, including all 34 matrix rows and the blind follow-up journey. |
-| `bun run verify --area cli --area java --area runtime --area orchestration` | All six checks passed. Runtime tests: 157 passed. Orchestration tests: 30 passed. |
-| Canonical journal replay | Scripted report reconstruction is byte-identical. |
-| `git diff --check` | Passed. |
+| `bun run scripts/freeze-eval-registry.ts` | Passed; current manifest replaces stale variants and binds committed configs. |
+| `bun run typecheck` | Passed, including import boundaries. |
+| `bun run scripts/check-boundaries.ts` | Passed. |
+| Full `bun test` | 840 passed, 0 failed, with 5,556 assertions across 41 files. |
+| Focused evaluation, fixture, and boundary suites | 106 passed, 0 failed, with 1,596 assertions across 4 files. |
+| `bun run verify --area cli --area java --area runtime --area orchestration` | All six checks passed. Java fixtures: 19 passed. Runtime: 157 passed. Orchestration: 30 passed. |
+| Five-file canonical replay | Passed after deleting the original export directory. |
+| `git diff --check` | Passed, including the new patch files. |
 
-A regression test first reproduced a multi-root ordering failure at the seal
-boundary, then passed after both frozen and normalized roots used canonical
-ordering. Verification logs and generated run evidence remain outside commits.
-C1 has no new live model comparison or external benchmark result. C2 owns the
-external adapters, source pilots, and separate live segment acceptance.
+All mandatory corrective checks pass. No new live model comparison, external
+dataset import, or pilot result is part of C1.

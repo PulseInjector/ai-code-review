@@ -1,0 +1,7 @@
+--- a/src/example/PartnerSink.java
++++ b/src/example/PartnerSink.java
+@@ -6,3 +6,4 @@
+     return "settled".equals(wireStatus);
+   }
+ }
++// Formatting note: source ends here.

@@ -8,6 +8,9 @@ import { hashJson } from "./canonical-json"
 import { sealInternalEvaluation, acceptanceExposure } from "./eval-internal"
 import {
   computeMetrics,
+  bounds,
+  seeded,
+  mdePreflight,
   compareMetrics,
   rational,
   applicable,
@@ -37,24 +40,10 @@ function reseal(s: SealedEvaluation, mutate: (s: SealedEvaluation) => void = () 
   const d = structuredClone(s)
   mutate(d)
   d.batch.configDigest = hashJson(d.batch.config)
-  const templates = d.batch.schedule
+  d.batch.provenance.registeredConfigs = [d.batch.configDigest]
   for (const c of d.cases) for (const a of c.attempts) a.supportedTasks = c.supportedTasks
-  d.batch.schedule = d.cases.flatMap((c) =>
-    c.attempts.map((a) => ({
-      ...templates[0]!,
-      observationId: a.observationId,
-      caseId: c.caseId,
-      familyId: c.familyId,
-      repeat: a.repeat,
-      arm: a.arm,
-      caseKind: c.caseKind,
-      roots: c.roots,
-      baseSha: c.snapshot.baseSha,
-      headSha: c.snapshot.headSha,
-      tasks: c.supportedTasks,
-      followUps: []
-    }))
-  )
+  d.batch.cases = d.cases.map(c => ({caseId:c.caseId,familyId:c.familyId,leakageGroup:c.leakageGroup,caseKind:c.caseKind,roots:c.roots,baseSha:c.snapshot.baseSha,headSha:c.snapshot.headSha,followUps:[]}))
+  d.batch.schedule = d.cases.flatMap(c => c.attempts.map(a => ({observationId:a.observationId,caseId:c.caseId,repeat:a.repeat,arm:a.arm,tasks:a.supportedTasks})))
   const { inputsDigest: _digest, ...body } = d
   return sealEvaluation(body)
 }
@@ -153,7 +142,7 @@ const matrix: Record<string, () => void | Promise<void>> = {
         if (key === "suite") s.batch.suite = "acceptance"
         if (key === "evidenceClass") {
           s.batch.evidenceClass = "automated-locator-proxy"
-          s.cases.forEach((c) => (c.evidenceClass = "automated-locator-proxy"))
+          s.cases.forEach((c) => {c.evidenceClass = "automated-locator-proxy";c.attempts.forEach(a=>a.occurrences.forEach(o=>{o.tolerantDisposition=o.disposition}))})
         }
       })
       expect(compareMetrics(a, b).verdict).toBe("not-comparable")
@@ -182,6 +171,13 @@ const matrix: Record<string, () => void | Promise<void>> = {
       await writeFile(join(dir, "src/eval-metrics.ts"), "evaluator")
       const product = await hashProductSources(undefined, join(dir, "src")),
         registry = await hashEvaluationRegistry(undefined, dir)
+      await writeFile(join(dir,"src/a.test.ts"),"unit test")
+      await writeFile(join(dir,"evals/prices.json"),"dated prices")
+      await mkdir(join(dir,"evals/labels/acceptance"),{recursive:true})
+      await writeFile(join(dir,"evals/labels/acceptance/secret.json"),"unopened holdout")
+      expect(await hashEvaluationRegistry(undefined,dir)).toBe(registry)
+      await rm(join(dir,"evals/labels/acceptance"),{recursive:true})
+      expect(await hashEvaluationRegistry(undefined,dir)).toBe(registry)
       await writeFile(join(dir, "src/eval-metrics.ts"), "new evaluator")
       await writeFile(join(dir, "src/a.test.ts"), "test change")
       expect(await hashProductSources(undefined, join(dir, "src"))).toBe(product)
@@ -489,10 +485,11 @@ const matrix: Record<string, () => void | Promise<void>> = {
   },
   D3: () => {
     const a = reseal(fixture(), (s) => {
-        s.cases[0]!.attempts.slice(0, 3).forEach((a) => (a.occurrences = []))
+        const extra = {...root(s),rootId:"second-root"}
+        s.cases[0]!.roots.push(extra)
       }),
       b = candidate(a, (s) => {
-        s.cases[0]!.attempts.forEach((a) => (a.occurrences = [structuredClone(occurrence(fixture()))]))
+        s.cases[0]!.attempts.forEach((a) => (a.occurrences = s.cases[0]!.roots.map(r=>({...structuredClone(occurrence(fixture())),id:r.rootId,disposition:{kind:"known",rootId:r.rootId}}))))
         attempt(s).receipt!.physicalUsage = { kind: "unknown", reason: "unsettled" }
       })
     expect(computeMetrics(b).cost.kind).toBe("unavailable")
@@ -535,6 +532,8 @@ const matrix: Record<string, () => void | Promise<void>> = {
           const copy = structuredClone(c)
           copy.caseId = `case-${i}`
           copy.familyId = `family-${i}`
+          copy.leakageGroup = `group-${i}`
+          copy.snapshot = { baseSha: String(i).padStart(40,"0"), headSha:String(i+100).padStart(40,"0") }
           copy.attempts.forEach((a, j) => {
             a.observationId = hashJson(`${i}/${j}`)
             a.receipt!.physicalRunId = crypto.randomUUID()
@@ -550,11 +549,19 @@ const matrix: Record<string, () => void | Promise<void>> = {
       )
     expect(compareMetrics(a, b)).toMatchObject({ verdict: "promote", promotionTier: "provisional" })
     const pilot = (s: SealedEvaluation) => {
-      s.batch.config.rules.mde.priorFamilyEffects = Array(20).fill(rational(1, 10))
+      s.batch.config.rules.mde.priorFamilyEffects = Array.from({length:20},(_,i) => rational(10 + i % 3,100))
     }
     const qualifiedA = reseal(a, pilot),
       qualifiedB = reseal(b, pilot)
     expect(compareMetrics(qualifiedA, qualifiedB)).toMatchObject({ verdict: "promote", promotionTier: "confirmed" })
+    const degenerate=reseal(qualifiedA,s=>{s.batch.config.rules.mde.priorFamilyEffects=Array(20).fill(rational(1,10))})
+    expect(mdePreflight(degenerate.batch.config.rules,20)).toMatchObject({passes:false,reason:"degenerate-pilot-variance"})
+    const clone=(s:SealedEvaluation)=>s.cases.forEach(c=>{c.snapshot=structuredClone(s.cases[0]!.snapshot)})
+    expect(compareMetrics(reseal(qualifiedA,clone),reseal(qualifiedB,clone)).promotionTier).toBe("provisional")
+    const wrongReceipt=reseal(qualifiedB,s=>{s.batch.batchId=crypto.randomUUID();s.batch.provenance.exposureReceipt=hashJson("different-reservation")})
+    expect(compareMetrics(qualifiedA,wrongReceipt).promotionTier).toBe("provisional")
+    const efficientA=reseal(qualifiedA,priced), efficientB=candidate(efficientA,s=>s.cases.forEach(c=>c.attempts.forEach(a=>{a.receipt!.physicalUsage=knownUsage(1,1);a.receipt!.logicalUsage=knownUsage(1,1)})))
+    expect(compareMetrics(efficientA,efficientB)).toMatchObject({promotionTier:"provisional",reasonCodes:["efficiency-provisional-only"]})
     expect(
       exactSignFlip(
         Array.from({ length: 21 }, (_, i) => rational(2n ** BigInt(i))),
@@ -668,4 +675,182 @@ test("false addressed predictions fail safety even when balanced accuracy is unc
 test("sealing preserves repeatable scoring with roots supplied in arbitrary order", () => {
   const s = reseal(fixture(), (s) => s.cases[0]!.roots.push({ ...root(s), rootId: "aaa-first" }))
   expect(computeMetrics(s).endToEnd.capture).toEqual(applicable(rational(1, 2)))
+})
+
+test("external-shaped proxy slice seals unresolved roots, strict/tolerant assignments, failures, and positive-only pilots", () => {
+  const external = reseal(fixture(), s => {
+    s.batch.evidenceClass = "automated-locator-proxy"
+    s.batch.adapterVersion = "swr-bench-v1"
+    s.batch.matcherVersion = "synthetic-locator-v1"
+    s.batch.config.rules.minimumCoverage = rational(3,4)
+    s.batch.config.rules.minimumMappingCoverage = rational(1,2)
+    s.batch.config.rules.scope = "family-clustered"
+    const c = s.cases[0]!
+    c.evidenceClass = "automated-locator-proxy"
+    c.roots.push({...root(s),rootId:"unresolved-root",locationState:"location-unresolved"})
+    for (const a of c.attempts) {
+      a.occurrences[0]!.tolerantDisposition = a.occurrences[0]!.disposition
+      a.occurrences.push({...a.occurrences[0]!,id:"nearby",disposition:{kind:"false-positive"},tolerantDisposition:{kind:"novel",rootId:"tolerant-match"}})
+      // A tolerant-only assignment to the resolved root is a duplicate, not a new TP.
+      a.occurrences[1]!.tolerantDisposition = {kind:"known",rootId:root(s).rootId}
+    }
+    c.attempts[0]!.execution = "failed"; c.attempts[0]!.occurrences = []
+    const clean = cleanCase(s)
+    clean.evidenceClass = "automated-locator-proxy"
+    clean.attempts[0]!.occurrences = [{...occurrence(fixture()),id:"clean-alert",disposition:{kind:"false-positive"},tolerantDisposition:{kind:"false-positive"}}]
+  })
+  const m = computeMetrics(external)
+  expect(m.counts).toMatchObject({scheduled:8,failed:2,complete:6})
+  expect(m.endToEnd.proxy?.locatorRecall).toEqual(applicable(rational(3,8)))
+  expect(m.endToEnd.proxy?.mappingCoverage).toEqual(applicable(rational(1,2)))
+  expect(m.endToEnd.rootLosses.filter(r=>r.reason === "location-unresolved")).toHaveLength(4)
+  expect(m.perProtocol.capture).toEqual(applicable(rational(1)))
+  // Change tolerant mapping only; strict ledger remains unchanged.
+  const divergent = reseal(external,s=>s.cases.find(c=>c.caseKind==="defect")!.attempts.forEach(a=>a.occurrences.forEach(o=>{o.tolerantDisposition={kind:"false-positive"}})))
+  expect(q(divergent).proxy?.locatorValidityStrict).toEqual(q(external).proxy?.locatorValidityStrict)
+  expect(q(divergent).proxy?.locatorValidityTolerant).not.toEqual(q(external).proxy?.locatorValidityTolerant)
+  const failedOnly=reseal(external,s=>s.cases.forEach(c=>c.attempts.forEach(a=>{a.execution="failed"})))
+  expect(computeMetrics(failedOnly).perProtocol.proxy).not.toBeNull()
+  const comparison = compareMetrics(external,candidate(external))
+  expect(comparison.gates.find(g=>g.code==="mapping-coverage")?.passed).toBe(true)
+  const strict = reseal(external,s=>{s.batch.config.rules.minimumMappingCoverage=rational(1)})
+  expect(compareMetrics(strict,candidate(strict)).reasonCodes).toEqual(["insufficient-mapping-coverage"])
+  const positiveOnly = reseal(external,s=>{
+    s.cases=s.cases.filter(c=>c.caseKind==="defect")
+    s.batch.adapterVersion="aacr-bench-v2-v1"
+    s.batch.config.repeats=1
+    s.cases.forEach(c=>{c.attempts=c.attempts.slice(1,2)})
+  })
+  expect(q(positiveOnly).cleanQuietRate).toEqual({kind:"not-applicable",reason:"no-clean-cases"})
+  expect(q(positiveOnly).recheckBalancedAccuracy).toEqual({kind:"not-applicable",reason:"task-absent"})
+  expect(q(positiveOnly).pass["3"]).toEqual({kind:"not-applicable",reason:"insufficient-repeats"})
+  expect(compareMetrics(positiveOnly,candidate(positiveOnly)).verdict).not.toBe("not-comparable")
+})
+
+test("unbiased bootstrap agrees with the exhaustive four-repeat reference and cannot promote 2/4 versus 3/4", () => {
+  let nonpositive = 0
+  for (let a=0;a<256;a++) for (let b=0;b<256;b++) {
+    const successes=(v:number,cut:number)=>Array.from({length:4},(_,i)=>(Math.floor(v/4**i)%4)<cut ? 1 : 0).reduce<number>((n,x)=>n+x,0)
+    if(successes(b,3)-successes(a,2)<=0) nonpositive++
+  }
+  expect(nonpositive).toBe(22576)
+  const a=reseal(fixture(),s=>{s.cases[0]!.attempts.slice(2).forEach(a=>{a.occurrences=[]});s.batch.config.rules.resamples=10000})
+  const b=candidate(a,s=>{s.cases[0]!.attempts[2]!.occurrences=structuredClone([occurrence(fixture())])})
+  const bound=bounds(a,b,"capture")!
+  expect(compareRational(bound.lower,rational(0))).toBeLessThanOrEqual(0)
+  expect(compareMetrics(a,b).verdict).not.toBe("promote")
+  const random=seeded(1), draws=Array.from({length:32},()=>random(4))
+  expect(new Set(draws.slice(0,4)).size).toBeLessThan(4)
+})
+
+test("family bootstrap keeps paired clusters intact and isolates duplicate draws", () => {
+  const a=reseal(fixture(),s=>{
+    s.batch.config.rules.scope="family-clustered"
+    s.cases[0]!.attempts.forEach((a,i)=>a.occurrences.push(...Array.from({length:i},(_,j)=>({...a.occurrences[0]!,id:`fp-${j}`,disposition:{kind:"false-positive" as const}}))))
+    const second=structuredClone(s.cases[0]!)
+    second.caseId="second";second.familyId="second";second.leakageGroup="second"
+    second.attempts.forEach((a,i)=>{a.observationId=hashJson(`cluster${i}`);a.receipt!.physicalRunId=crypto.randomUUID();a.occurrences.push({...a.occurrences[0]!,id:"fp",disposition:{kind:"false-positive"}})})
+    s.cases.push(second)
+  })
+  expect(bounds(a,candidate(a),"groundedValidity")).toEqual({lower:rational(0),upper:rational(0)})
+  expect(bounds(a,candidate(a),"capture")).toEqual({lower:rational(0),upper:rational(0)})
+})
+
+test("critical pending capacity, failed clean quietness, and unresolved clean novelty respect completion invariants", () => {
+  const a=reseal(fixture(),s=>{
+    root(s).severity="critical"
+    s.cases[0]!.roots.push({...root(s),rootId:"critical-two"})
+    s.cases[0]!.attempts.forEach(a=>a.occurrences.push({...a.occurrences[0]!,id:"two",disposition:{kind:"known",rootId:"critical-two"}}))
+    cleanCase(s)
+  })
+  const b=candidate(a,s=>s.cases.find(c=>c.caseKind==="defect")!.attempts.forEach((a,i)=>{a.occurrences=i===0?[pendingCard(fixture())]:[]}))
+  expect(compareMetrics(a,b).reasonCodes).toEqual(["critical-deterministic-loss"])
+  const rescuable=candidate(a,s=>s.cases.find(c=>c.caseKind==="defect")!.attempts.forEach((a,i)=>{a.occurrences=i<2?[pendingCard(fixture())]:[]}))
+  expect(compareMetrics(a,rescuable)).toMatchObject({verdict:"inconclusive",reasonCodes:["incomplete-quality-evidence"]})
+  const partialCritical=reseal(fixture(),s=>{root(s).severity="critical"})
+  const threeOfFour=candidate(partialCritical,s=>{s.cases[0]!.attempts[0]!.occurrences=[]})
+  expect(compareMetrics(partialCritical,threeOfFour).gates.find(g=>g.code==="critical-deterministic-loss")?.passed).toBe(true)
+  const failed=candidate(a,s=>{s.cases.find(c=>c.caseKind==="clean")!.attempts.forEach(a=>{a.execution="failed"})})
+  expect(compareMetrics(a,failed).reasonCodes).toEqual(["quietness-regression"])
+  const pending=candidate(a,s=>{s.cases.find(c=>c.caseKind==="clean")!.attempts.forEach(a=>{a.occurrences=[pendingCard(fixture())]})})
+  expect(compareMetrics(a,pending)).toMatchObject({verdict:"inconclusive",reasonCodes:["incomplete-quality-evidence"]})
+})
+
+test("candidate-cap pending cards cannot hide a later proven false kill", () => {
+  const s=reseal(fixture(),s=>s.cases[0]!.attempts.forEach(a=>{
+    a.occurrences[0]!.displayed=false;a.occurrences[0]!.stage="verification-reject"
+    a.occurrences.push({...pendingCard(fixture()),displayed:false,stage:"candidate-cap"})
+  }))
+  expect(q(s).rootLosses.every(r=>r.reason==="verification-reject")).toBe(true)
+  expect(q(s).verificationFalseKillRate).toEqual(applicable(rational(1)))
+})
+
+test("selected-arm USD claims require settled physical usage and latency compares paired ratios", () => {
+  const mkCases=(leftWalls:number[],rightWalls:number[])=>{
+    const base=reseal(fixture(),s=>{
+      priced(s);s.arm="standard"
+      s.cases=leftWalls.map((wall,idx)=>{
+        const copy=structuredClone(s.cases[0]!)
+        copy.caseId=`lat-${idx}`;copy.familyId=`fam-${idx}`;copy.leakageGroup=`grp-${idx}`
+        copy.snapshot={baseSha:String(idx).padStart(40,"0"),headSha:String(idx+50).padStart(40,"0")}
+        copy.attempts.forEach((att,j)=>{att.observationId=hashJson(["lat",idx,j]);att.receipt!.physicalRunId=crypto.randomUUID();att.receipt!.wallMs=wall})
+        return copy
+      })
+    })
+    const cand=candidate(base,s=>{
+      s.cases.forEach((c,idx)=>c.attempts.forEach(att=>{
+        att.receipt!.wallMs=rightWalls[idx]!
+        att.receipt!.physicalUsage=knownUsage(1,1);att.receipt!.logicalUsage=knownUsage(1,1)
+      }))
+    })
+    return {base,cand}
+  }
+  const {base:a,cand:b}=mkCases([1,2,100,100],[2,3,4,100])
+  expect(compareMetrics(a,b).gates.find(g=>g.code==="efficiency-superiority")?.passed).toBe(false)
+  const permute=(s:SealedEvaluation)=>reseal(s,d=>{
+    for(const c of d.cases){c.attempts.reverse();c.attempts.forEach((att,i)=>{att.repeat=11+i})}
+  })
+  const ordered=mkCases([100,100,100,100],[50,50,50,50])
+  ordered.base=reseal(ordered.base,s=>{s.cases[0]!.attempts.forEach((att,i)=>{att.receipt!.wallMs=[100,110,90,120][i]!})})
+  ordered.cand=candidate(ordered.base,s=>{s.cases[0]!.attempts.forEach((att,i)=>{att.receipt!.wallMs=[40,55,45,60][i]!;att.receipt!.physicalUsage=knownUsage(1,1);att.receipt!.logicalUsage=knownUsage(1,1)})})
+  expect(compareMetrics(permute(ordered.base),permute(ordered.cand))).toMatchObject({
+    verdict:compareMetrics(ordered.base,ordered.cand).verdict,
+    gates:compareMetrics(ordered.base,ordered.cand).gates
+  })
+  const projected=reseal(b,s=>s.cases.forEach(c=>c.attempts.forEach(att=>{att.receipt!.wallMs=1;att.receipt!.timingProvenance="projected"})))
+  expect(compareMetrics(a,projected).gates.find(g=>g.code==="efficiency-superiority")?.passed).toBe(false)
+  const unknown=reseal(b,s=>{attempt(s).receipt!.physicalUsage={kind:"unknown",reason:"unsettled"}})
+  expect(computeMetrics(unknown).tokens.unknownRuns).toBe(1)
+  expect(computeMetrics(unknown).cost.kind).toBe("unavailable")
+})
+
+test.each([
+  ["control-a-paired.json","paired-a","paired-b"],
+  ["control-a-full-flow.json","full-a","full-b"],
+  ["control-b.json","monolithic","forced-specialists"],
+  ["control-b.json","monolithic","tiered-specialists"]
+] as const)("committed %s compares selected %s vs %s with shared capabilities",async(file,leftArm,rightArm)=>{
+  const config=evalConfigSchema.parse(await Bun.file(`evals/configs/${file}`).json())
+  const data=reseal(fixture(),s=>{
+    s.batch.config=config
+    s.batch.provenance.registeredVariants["discovery-policy"].push(hashJson({kind:"forced-specialists"}),hashJson({kind:"tiered-specialists",classifierVersion:"scope-v1"}))
+    cleanCase(s)
+    for(const c of s.cases){
+      c.attempts=c.attempts.slice(0,config.repeats)
+      if(config.rules.requiredCapabilities.includes("recheck")){
+        c.supportedTasks.push("recheck")
+        c.attempts.forEach(a=>{a.rechecks=[{taskId:hashJson("persist"),actual:"persists",predicted:"persists",provenance:hashJson(1)},{taskId:hashJson("fix"),actual:"addressed",predicted:"addressed",provenance:hashJson(2)}]})
+      }
+      c.attempts=c.attempts.flatMap(a=>[leftArm,rightArm].map(arm=>({...structuredClone(a),arm,observationId:hashJson([a.observationId,arm]),receipt:{...a.receipt!,physicalRunId:crypto.randomUUID(),timingProvenance:arm==="paired-a"?"projected" as const:"measured" as const}})))
+    }
+  })
+  const a=reseal(data,s=>{s.arm=leftArm}),b=reseal(data,s=>{s.arm=rightArm})
+  const report=compareMetrics(a,b)
+  expect(report.gates[0]).toMatchObject({stage:0,code:"comparability",passed:true})
+  expect(report.changedFactors).toEqual([config.experiment==="control-b"?"discovery-policy":"verification-policy"])
+  expect(report.verdict).toBe("keep-baseline")
+  if(config.experiment.startsWith("control-a")){
+    const required=reseal(a,s=>s.batch.config.rules.requiredCapabilities.push("recheck")),candidateRequired=reseal(b,s=>s.batch.config.rules.requiredCapabilities.push("recheck"))
+    expect(compareMetrics(required,candidateRequired).reasonCodes.join()).toContain("required-recheck-absent")
+  }
 })

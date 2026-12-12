@@ -1,0 +1,5 @@
+--- a/src/example/Entry.java
++++ b/src/example/Entry.java
+@@ -3 +3,2 @@
+ public record Entry(long cents) {}
++// Formatting note: source ends here.

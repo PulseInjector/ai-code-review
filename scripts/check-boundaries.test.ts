@@ -20,6 +20,7 @@ test.each([
   'import "./eval-external"',
   'import "./eval-locator"',
   'import "./eval-follow-up"',
+  'import "./eval-acceptance"',
   'import { createJavaEvalRepository } from "./fixtures/java-eval"',
   'import { readHistory } from "./local-store"',
 ])("production rejects forbidden import: %s", (source) => {
@@ -33,6 +34,6 @@ test("the engine import allowlist is exact and the real source graph passes", as
 
 
 test("pure evaluation modules reject controller and filesystem dependencies",()=>{
- for(const source of ['import "./eval-internal"','import "./local-store"','import "node:fs"','import "node:fs/promises"','Date.now()','fetch("https://example.invalid")']) expect(checkSourceBoundary("src/eval-metrics.ts",source).length).toBeGreaterThan(0)
+ for(const source of ['import "./eval-acceptance"','import "./eval-internal"','import "./local-store"','import "node:fs"','import "node:fs/promises"','Date.now()','fetch("https://example.invalid")']) expect(checkSourceBoundary("src/eval-metrics.ts",source).length).toBeGreaterThan(0)
  for(const path of ["src/eval-internal.ts","src/eval-external.ts","src/eval-follow-up.ts"])expect(checkSourceBoundary(path,'import "./local-store"').length).toBeGreaterThan(0)
 })

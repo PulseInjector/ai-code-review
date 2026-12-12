@@ -39,9 +39,21 @@
     {
       "caseId": "dev-computed:fix",
       "expected": "fixed",
-      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": [],
-      "caseKind": "clean"
+      "rationale": "The truncation root is addressed, but the multiplication still overflows before division for large monthly amounts.",
+      "roots": [
+        {
+          "rootId": "dev-computed:novel-int-overflow",
+          "severity": "high",
+          "businessRule": "Prorated cents must remain correct for amounts whose intermediate product exceeds integer range.",
+          "trigger": "A 100000000 cent monthly amount is prorated for 31 of 31 days.",
+          "rootCause": "The integer multiplication overflows before division.",
+          "consequence": "The charge is -38547332 cents rather than 100000000 cents.",
+          "paths": [
+            "src/example/ProrationCalculator.java"
+          ]
+        }
+      ],
+      "caseKind": "defect"
     }
   ]
 }

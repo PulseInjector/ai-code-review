@@ -12,7 +12,7 @@ export const categorySchema = z.enum(["cross-file-null", "condition-branch", "re
 export const familySchema = z.strictObject({
   familyId: nameSchema, suite: suiteSchema, leakageGroup: z.string().regex(/^[a-z][a-z-]+$/u), category: categorySchema,
   files: z.array(z.string().regex(/^src\/example\/[A-Za-z]+\.java$/u)).min(1),
-  commits: z.strictObject({ base: gitShaSchema, defect: gitShaSchema, normal: gitShaSchema, fix: gitShaSchema }),
+  commits: z.strictObject({ base: gitShaSchema, defect: gitShaSchema, normal: gitShaSchema, fix: gitShaSchema, persist: gitShaSchema }),
   cases: z.array(z.strictObject({ caseId: z.string().regex(/^(?:dev|acc)-[a-z]+:(?:defect|normal|fix)$/u), kind: caseKindSchema, baseSha: gitShaSchema, headSha: gitShaSchema })).length(3),
 }).refine((family) => new Set(family.files).size === family.files.length && new Set(family.cases.map(({ kind }) => kind)).size === 3 && family.cases.every((entry) => entry.caseId === `${family.familyId}:${entry.kind}` && entry.baseSha === family.commits[entry.kind === "fix" ? "defect" : "base"] && entry.headSha === family.commits[entry.kind]) && family.familyId.startsWith(family.suite === "dev" ? "dev-" : "acc-"), "family snapshots must have canonical identities and ranges")
 export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(2), observedTruthDigests: z.array(digestSchema), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), families: z.array(familySchema).min(1) }).refine(({ families }) => {
@@ -84,7 +84,9 @@ export async function createJavaEvalRepository(input: { directory: string; famil
   git(directory, "apply", join(source, "fix.patch")); const fix = commit("fix")
   git(directory, "switch", "--quiet", "--detach", base)
   git(directory, "apply", join(source, "normal.patch")); const normal = commit("normal")
-  return { base, defect, normal, fix }
+  git(directory, "switch", "--quiet", "--detach", defect)
+  git(directory, "apply", join(source, "persist.patch")); const persist = commit("persist")
+  return { base, defect, normal, fix, persist }
 }
 
 export async function runJavaEvalOracle(input: { directory: string; family: EvalFamily; sha: string; classesDirectory: string }) {

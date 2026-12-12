@@ -1,9 +1,16 @@
 {
   "schemaVersion": 1,
-  "evaluatorDigest": "a9dbd3b336d27c134dfbc2b504e3a43010c225d1b291fd6dfca71562da38cf37",
+  "evaluatorDigest": "d118bef35eb6cc8167e6fd12292f1afa4dd7a65acd4c9ebdd6b2d9bfb85f43ac",
+  "configs": [
+    "49505de23d0dfe77677482f29fb1eae2770680b441586720735345044c02a849",
+    "bbeea8cb14be588e05a14e44fab336d695c91692cf1e61202ffa1c5a13e30b34",
+    "d12b6ce554afc813e3ed167abf4b9544e8ce544af145eed68d2feb5aa15f2fcd",
+    "d6295826922a7314bd2c4863a7ae077eb25aa2c361aa9afab0e64d87e02bb127",
+    "f03ca024767beb1669a07f38f6ed8f8e39714a960dc9bdefc7120a616ca28c93"
+  ],
   "variants": {
     "code": [
-      "993a657f7f0b54026cf9bb8c04694a8c17c79865e712735005399224b62e2836"
+      "75ab00db983911aa98d7d021b2891f6aed5b8e25d404b583f9db2752e8837db1"
     ],
     "discovery-prompt": [
       "50fc232187b206fd89d059af65af7a486ccac8fddc827daee5820c7e546cd5fc"

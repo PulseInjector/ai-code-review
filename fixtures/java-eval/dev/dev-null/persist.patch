@@ -1,0 +1,7 @@
+--- a/src/example/OrderService.java
++++ b/src/example/OrderService.java
+@@ -9,3 +9,4 @@
+     return orders.get(customer);
+   }
+ }
++// Formatting note: source ends here.

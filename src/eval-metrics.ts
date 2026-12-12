@@ -3,6 +3,7 @@ import { lookupModelPrice } from "./model-routing"
 import { tokenCategories, usageTotals } from "./usage"
 import {
   metricReportSchema,
+  frozenSlot,
   comparisonReportSchema,
   factors,
   sealedBodySchema,
@@ -74,12 +75,14 @@ export function sealEvaluation(raw: unknown): SealedEvaluation {
       throw new Error("conflicting normalized case identity")
     cases.add(c.caseId)
     for (const a of c.attempts) {
-      const slot = body.batch.schedule.find((s) => s.observationId === a.observationId)
+      const scheduled = body.batch.schedule.find((s) => s.observationId === a.observationId)
+      const slot = scheduled && frozenSlot(body.batch, scheduled)
       if (
         !slot ||
         ids.has(a.observationId) ||
         slot.caseId !== c.caseId ||
         slot.familyId !== c.familyId ||
+        slot.leakageGroup !== c.leakageGroup ||
         slot.arm !== a.arm ||
         slot.repeat !== a.repeat ||
         slot.caseKind !== c.caseKind ||
@@ -93,7 +96,16 @@ export function sealEvaluation(raw: unknown): SealedEvaluation {
         throw new Error("duplicate occurrence identity")
       for (const o of a.occurrences) {
         const d = o.disposition
-        if (d.kind === "known" && !c.roots.some((r) => r.rootId === d.rootId)) throw new Error("unknown frozen root")
+        if (d.kind === "known" && !c.roots.some((r) => r.rootId === d.rootId && r.locationState === "resolved")) throw new Error("unknown or unresolved frozen root")
+        if (c.evidenceClass === "human-adjudicated" && o.tolerantDisposition !== null || c.evidenceClass === "automated-locator-proxy" && o.tolerantDisposition === null) throw new Error("invalid tolerant disposition evidence class")
+        const tolerant = o.tolerantDisposition
+        if (tolerant?.kind === "known" && !c.roots.some(r => r.rootId === tolerant.rootId && r.locationState === "resolved")) throw new Error("unknown tolerant frozen root")
+      }
+      for (const r of a.recheckReceipts) {
+        const signature=canonicalJson({route:body.batch.provenance.routing.recheck,physicalUsage:r.usage})
+        const previous=receipts.get(r.physicalRunId)
+        if (previous !== undefined && previous !== signature) throw new Error("physical-usage-conflict")
+        receipts.set(r.physicalRunId,signature)
       }
       if (a.receipt) {
         const signature = canonicalJson({
@@ -114,10 +126,8 @@ export function sealEvaluation(raw: unknown): SealedEvaluation {
     ...body,
     batch: {
       ...body.batch,
-      schedule: order(body.batch.schedule, (s) => s.observationId).map((s) => ({
-        ...s,
-        roots: order(s.roots, (r) => r.rootId)
-      }))
+      cases: order(body.batch.cases, c => c.caseId).map(c => ({ ...c, roots: order(c.roots, r => r.rootId) })),
+      schedule: order(body.batch.schedule, (s) => s.observationId)
     },
     cases: canonicalCases(body.cases)
   }
@@ -140,8 +150,6 @@ const rootKey = (caseId: string, rootId: string) => canonicalJson([caseId, rootI
 const unresolved = (o: Occurrence) => o.disposition.kind === "pending" || o.disposition.kind === "undecidable"
 const knownRoot = (o: Occurrence, rootId: string) => o.disposition.kind === "known" && o.disposition.rootId === rootId
 const hit = (a: Attempt, rootId: string) => a.occurrences.some((o) => o.displayed && knownRoot(o, rootId))
-const possibleHit = (a: Attempt, rootId: string) =>
-  hit(a, rootId) || a.execution === "missing" || a.occurrences.some((o) => o.displayed && unresolved(o))
 const lossStages = [
   "candidate-cap",
   "verification-reject",
@@ -151,10 +159,11 @@ const lossStages = [
 ] as const
 function lossFor(a: Attempt, rootId: string): string | null {
   if (hit(a, rootId)) return null
-  if (a.occurrences.some((o) => unresolved(o)))
-    return a.occurrences.some((o) => o.disposition.kind === "pending") ? "pending" : "undecidable"
   const occurrences = a.occurrences.filter((o) => knownRoot(o, rootId))
-  for (const stage of [...lossStages].reverse()) if (occurrences.some((o) => o.stage === stage)) return stage
+  const furthest = Math.max(-1, ...occurrences.map(o => lossStages.findIndex(s => s === o.stage)))
+  const later = a.occurrences.filter(o => unresolved(o) && (o.displayed || lossStages.findIndex(s => s === o.stage) > furthest))
+  if (later.length) return later.some(o => o.disposition.kind === "pending") ? "pending" : "undecidable"
+  if (furthest >= 0) return lossStages[furthest]!
   const material = a.materialLoss.find((m) => m.rootId === rootId)
   if (material) return material.reason
   if (["failed", "skipped", "missing"].includes(a.execution)) return "execution-unavailable"
@@ -178,7 +187,7 @@ function capture(cases: NormalizedEvaluationCase[], severity?: Severity, k = 1):
         applicable(
           mean(
             roots.map((r) =>
-              rational(choose(c.attempts.filter((a) => hit(a, r.rootId)).length, k), choose(c.attempts.length, k))
+              rational(r.locationState === "location-unresolved" ? 0n : choose(c.attempts.filter((a) => hit(a, r.rootId)).length, k), choose(c.attempts.length, k))
             )
           )
         )
@@ -221,7 +230,14 @@ function ledger(a: Attempt) {
     }
   })
 }
-function quality(cases: NormalizedEvaluationCase[]) {
+function qualityValidity(cases: NormalizedEvaluationCase[]): Metric {
+  return macro(cases.map(c => {
+    const cards = c.attempts.flatMap(a => ledger(a))
+    const n = cards.filter(c => c.disposition === "confirmed_known").length
+    return ratio(n, n + cards.filter(c => c.duplicateKnown || c.disposition === "false_positive").length)
+  }), "no-claims")
+}
+function quality(cases: NormalizedEvaluationCase[], evidenceClass = cases[0]?.evidenceClass ?? "human-adjudicated") {
   const rows = cases.flatMap((c) =>
     c.attempts.map((a) => ({ caseId: c.caseId, observationId: a.observationId, cards: ledger(a) }))
   )
@@ -268,7 +284,7 @@ function quality(cases: NormalizedEvaluationCase[]) {
         caseId: c.caseId,
         rootId: r.rootId,
         observationId: a.observationId,
-        reason: lossFor(a, r.rootId)
+        reason: r.locationState === "location-unresolved" ? "location-unresolved" : lossFor(a, r.rootId)
       }))
     )
   )
@@ -278,9 +294,9 @@ function quality(cases: NormalizedEvaluationCase[]) {
         const occurrences = a.occurrences.filter((o) => knownRoot(o, r.rootId) && o.stage !== "candidate-cap")
         if (occurrences.length) {
           discovered++
-          if (!hit(a, r.rootId) && occurrences.some((o) => o.stage === "verification-unknown"))
+          if (!hit(a, r.rootId) && (occurrences.some((o) => o.stage === "verification-unknown") || a.occurrences.some(o => o.stage !== "candidate-cap" && unresolved(o))))
             unknownVerification = true
-          if (occurrences.every((o) => o.stage === "verification-reject") && !a.occurrences.some(unresolved))
+          if (occurrences.every((o) => o.stage === "verification-reject") && !a.occurrences.some(o => o.stage !== "candidate-cap" && unresolved(o)))
             falseKills++
         }
       }
@@ -297,7 +313,17 @@ function quality(cases: NormalizedEvaluationCase[]) {
         if (d.kind === "known" || d.kind === "novel") distinct.set(rootKey(c.caseId, d.rootId), "true")
         else if (d.kind === "false-positive") distinct.set(rootKey(c.caseId, o.contentDigest), "false")
       }
+  const isProxy = evidenceClass === "automated-locator-proxy"
+  const tolerantCases = cases.map(c => ({ ...c, attempts: c.attempts.map(a => ({ ...a, occurrences: a.occurrences.map(o => ({ ...o, disposition: o.tolerantDisposition ?? o.disposition })) })) }))
+  const allRoots = cases.flatMap(c => c.roots)
   return {
+    proxy: isProxy ? {
+      locatorRecall: capture(cases), locatorValidityStrict: validity,
+      locatorValidityTolerant: qualityValidity(tolerantCases),
+      defectPrUnmatchedRate: macro(defect.map(c => ratio(c.attempts.filter(a => !c.roots.some(r => hit(a,r.rootId))).length,c.attempts.length)), "no-defect-cases"),
+      cleanPrFpRate: macro(clean.map(c => ratio(c.attempts.filter(a => a.occurrences.some(o => o.displayed)).length,c.attempts.length)), "no-clean-cases"),
+      mappingCoverage: allRoots.length ? ratio(allRoots.filter(r => r.locationState === "resolved").length,allRoots.length) : notApplicable("no-roots")
+    } : null,
     capture: capture(cases),
     severity: Object.fromEntries(
       (["critical", "high", "medium", "low", "unknown"] as const).map((s) => [s, capture(cases, s)])
@@ -421,13 +447,18 @@ export function computeMetrics(input: SealedEvaluation) {
   const seal = verifySeal(input),
     cases = selectedCases(seal),
     attempts = cases.flatMap((c) => c.attempts)
-  const endToEnd = quality(cases),
+  const endToEnd = quality(cases, seal.batch.evidenceClass),
     perProtocol = quality(
       cases
-        .map((c) => ({ ...c, attempts: c.attempts.filter((a) => a.execution === "complete") }))
-        .filter((c) => c.attempts.length)
+        .map((c) => ({ ...c, roots: c.roots.filter(r => c.evidenceClass !== "automated-locator-proxy" || r.locationState === "resolved"), attempts: c.attempts.filter((a) => a.execution === "complete") }))
+        .filter((c) => c.attempts.length),
+      seal.batch.evidenceClass
     )
-  const physical = new Map(attempts.flatMap((a) => (a.receipt ? [[a.receipt.physicalRunId, a.receipt] as const] : [])))
+  const physical = new Map<string, Pick<NonNullable<Attempt["receipt"]>, "physicalRunId" | "route" | "physicalUsage" | "logicalUsage" | "sessions">>()
+  for (const a of attempts) {
+    if (a.receipt) physical.set(a.receipt.physicalRunId,a.receipt)
+    for (const r of a.recheckReceipts) physical.set(r.physicalRunId,{physicalRunId:r.physicalRunId,route:{...seal.batch.provenance.routing,discovery:seal.batch.provenance.routing.recheck,verification:seal.batch.provenance.routing.recheck},physicalUsage:r.usage,logicalUsage:r.usage,sessions:[]})
+  }
   let cost = rational(0),
     missingPrice = false,
     unknownUsage = false,
@@ -437,7 +468,7 @@ export function computeMetrics(input: SealedEvaluation) {
   for (const receipt of physical.values()) {
     const usage = seal.arm === null ? receipt.physicalUsage : receipt.logicalUsage,
       totals = usageTotals(usage)
-    if (!totals) {
+    if (!totals || usageTotals(receipt.physicalUsage) === null) {
       unknownUsage = true
       continue
     }
@@ -545,11 +576,12 @@ const shape = (s: SealedEvaluation) =>
       attempts: c.attempts.length,
       source: c.source,
       roots: c.roots,
-      supportedTasks: c.supportedTasks
+      supportedTasks: c.supportedTasks.filter(t => s.batch.config.rules.requiredCapabilities.includes(t))
     }))
-    .map(({ caseId, familyId, snapshot, caseKind, roots, attempts, supportedTasks }) => ({
+    .map(({ caseId, familyId, leakageGroup, snapshot, caseKind, roots, attempts, supportedTasks }) => ({
       caseId,
       familyId,
+      leakageGroup,
       snapshot,
       caseKind,
       roots,
@@ -573,11 +605,20 @@ const variants = (s: SealedEvaluation) => ({
 function metricDelta(a: Metric, b: Metric): Rational | null {
   return a.kind === "applicable" && b.kind === "applicable" ? subtract(b.value, a.value) : null
 }
-function seeded(seed: number) {
+export function seeded(seed: number) {
   let state = seed >>> 0
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t)
+    return (t ^ (t >>> 14)) >>> 0
+  }
   return (n: number) => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
-    return state % n
+    if (!Number.isSafeInteger(n) || n < 1 || n > 0x100000000) throw new Error("invalid PRNG bound")
+    const limit = 0x100000000 - (0x100000000 % n)
+    let value: number
+    do { value = next() } while (value >= limit)
+    return value % n
   }
 }
 function percentile(values: Rational[], fraction: Rational, upper = false) {
@@ -597,27 +638,28 @@ function endpoint(cases: NormalizedEvaluationCase[], key: string): Metric {
   if (key === "falseAddressedRate") return q.recheck.falseAddressedRate
   return q.capture
 }
-function bounds(a: SealedEvaluation, b: SealedEvaluation, key: string) {
+export function bounds(a: SealedEvaluation, b: SealedEvaluation, key: string) {
   const left = selectedCases(a),
     right = selectedCases(b),
     rules = b.batch.config.rules
   const samples: Rational[] = [],
     random = seeded(rules.seed)
-  const families = [...new Set(left.map((c) => c.familyId))].sort()
+  const families = [...new Set(left.map((c) => c.leakageGroup))].sort()
   for (let i = 0; i < rules.resamples; i++) {
     const chosen =
       rules.scope === "family-clustered" ? families.map(() => families[random(families.length)]!) : families
     const la: NormalizedEvaluationCase[] = [],
       lb: NormalizedEvaluationCase[] = []
-    for (const f of chosen)
-      for (const c of left.filter((c) => c.familyId === f)) {
+    for (const [drawIndex, f] of chosen.entries())
+      for (const c of left.filter((c) => c.leakageGroup === f)) {
         const d = right.find((d) => d.caseId === c.caseId)!
         const sorted = (attempts: Attempt[]) =>
           order(attempts, (x) => canonicalJson({ ...x, observationId: "", repeat: 0, receipt: null })).map((x) => x)
         const ca = sorted(c.attempts),
           cb = sorted(d.attempts)
-        la.push({ ...c, attempts: ca.map(() => ca[random(ca.length)]!) })
-        lb.push({ ...d, attempts: cb.map(() => cb[random(cb.length)]!) })
+        const caseId = `${c.caseId}#${drawIndex}`
+        la.push({ ...c, caseId, attempts: rules.scope === "family-clustered" ? ca : ca.map(() => ca[random(ca.length)]!) })
+        lb.push({ ...d, caseId, attempts: rules.scope === "family-clustered" ? cb : cb.map(() => cb[random(cb.length)]!) })
       }
     const delta = metricDelta(endpoint(la, key), endpoint(lb, key))
     if (delta) samples.push(delta)
@@ -675,7 +717,9 @@ export function mdePreflight(rules: FrozenBatch["config"]["rules"], families: nu
     method: "pilot-variance-cantelli" as const,
     pilotFamilies: pilot.length,
     powerBound,
+    reason: pilot.length < rules.mde.requiredFamilies ? "insufficient-pilot-families" : !variance || compareRational(variance, rational(0)) <= 0 ? "degenerate-pilot-variance" : "power-bound",
     passes:
+      variance !== null && compareRational(variance, rational(0)) > 0 &&
       pilot.length >= rules.mde.requiredFamilies &&
       families >= rules.mde.requiredFamilies &&
       powerBound !== null &&
@@ -747,6 +791,7 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
     canonicalJson(a.batch.provenance.registeredVariants) !== canonicalJson(b.batch.provenance.registeredVariants)
   )
     mismatch.push("registry-mismatch")
+  if ([a,b].some(s => !s.batch.provenance.registeredConfigs.includes(s.batch.configDigest))) mismatch.push("unregistered-config")
   if (canonicalJson(shape(a)) !== canonicalJson(shape(b))) mismatch.push("schedule-mismatch")
   if (
     canonicalJson(a.batch.config.rules) !== canonicalJson(b.batch.config.rules) ||
@@ -784,16 +829,21 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
     gate(0, "unchanged-treatment", true)
     return result("reproducibility-check", "unchanged-treatment")
   }
-  const lostCritical = left.flatMap((c) =>
-    c.roots
-      .filter(
-        (r) =>
-          r.severity === "critical" &&
-          c.attempts.every((a) => hit(a, r.rootId)) &&
-          right.find((d) => d.caseId === c.caseId)!.attempts.every((a) => !possibleHit(a, r.rootId))
-      )
-      .map((r) => rootKey(c.caseId, r.rootId))
-  )
+  const lostCritical = left.flatMap((c) => {
+    const attempts = right.find((d) => d.caseId === c.caseId)!.attempts
+    const unhitCritical = c.roots.filter(
+      (r) =>
+        r.severity === "critical" &&
+        c.attempts.every((a) => hit(a, r.rootId)) &&
+        attempts.every((a) => !hit(a, r.rootId))
+    )
+    if (!unhitCritical.length || attempts.some((a) => a.execution === "missing")) return []
+    const rescueCapacity = attempts.reduce(
+      (n, a) => n + a.occurrences.filter((o) => o.displayed && unresolved(o)).length,
+      0
+    )
+    return rescueCapacity < unhitCritical.length ? unhitCritical.map((r) => rootKey(c.caseId, r.rootId)) : []
+  })
   if (!gate(1, "critical-deterministic-loss", !lostCritical.length, lostCritical))
     return result("keep-baseline", "critical-deterministic-loss")
   // Quietness is a hard veto only if every possible completion still violates its margin.
@@ -801,7 +851,7 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
   const cleanBest = macro(
     right
       .filter((c) => c.caseKind === "clean")
-      .map((c) => ratio(c.attempts.filter((a) => !a.occurrences.some((o) => o.displayed)).length, c.attempts.length)),
+      .map((c) => ratio(c.attempts.filter((a) => (a.execution === "complete" || a.execution === "missing") && !a.occurrences.some((o) => o.displayed)).length, c.attempts.length)),
     "no-clean-cases"
   )
   const quietBest = metricDelta(cleanA, cleanBest)
@@ -809,7 +859,7 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
     !gate(
       1,
       "quietness-completion-bound",
-      quietBest === null || compareRational(quietBest, negate(rules.margins.cleanQuietRate)) >= 0,
+      right.some(c => c.caseKind === "clean" && c.attempts.some(a => a.occurrences.some(o => o.displayed && unresolved(o)))) || quietBest === null || compareRational(quietBest, negate(rules.margins.cleanQuietRate)) >= 0,
       null,
       quietBest,
       negate(rules.margins.cleanQuietRate)
@@ -819,7 +869,6 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
   if ([am, bm].some((m) => m.endToEnd.cleanTruthInvalidated)) return result("inconclusive", "clean-truth-invalidated")
   const complete = [am, bm].every(
     (m) =>
-      m.counts.complete === m.counts.scheduled &&
       m.pendingAdjudications === 0 &&
       m.undecidableShare.kind === "applicable" &&
       compareRational(m.undecidableShare.value, rules.maxUndecidableShare) <= 0 &&
@@ -827,6 +876,11 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
       compareRational(m.completionRate.value, rules.minimumCoverage) >= 0
   )
   if (!gate(1, "evidence-complete", complete)) return result("inconclusive", "incomplete-quality-evidence")
+  if (b.batch.evidenceClass === "automated-locator-proxy") {
+    const coverage = [am,bm].every(m => m.endToEnd.proxy?.mappingCoverage.kind === "applicable" && compareRational(m.endToEnd.proxy.mappingCoverage.value,rules.minimumMappingCoverage) >= 0)
+    if (!gate(1,"mapping-coverage",coverage)) return result("inconclusive","insufficient-mapping-coverage")
+  }
+  if (rules.scope === "fixed-corpus" && [left,right].some(cs => cs.some(c => c.attempts.length < 3))) return result("inconclusive","insufficient-repeats")
   for (const key of [
     "highRecall",
     "groundedValidity",
@@ -837,7 +891,8 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
   ] as const) {
     const av = endpoint(left, key),
       bv = endpoint(right, key)
-    if (av.kind === "not-applicable" && bv.kind === "not-applicable") {
+    const capability = key === "cleanQuietRate" ? "clean" : ["recheckBalancedAccuracy","falseAddressedRate"].includes(key) ? "recheck" : "discovery"
+    if ((av.kind === "not-applicable" || bv.kind === "not-applicable") && !rules.requiredCapabilities.includes(capability) || av.kind === "not-applicable" && bv.kind === "not-applicable") {
       gate(2, `${key}-not-applicable`, true, { baseline: av, candidate: bv })
       continue
     }
@@ -887,51 +942,71 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
           multiply(bm.cost.value, rational(BigInt(am.cost.value.denominator), BigInt(am.cost.value.numerator)))
         )
       : null
-  const timing = (s: SealedEvaluation) =>
-    selectedCases(s).flatMap((c) => c.attempts.map((a) => ({ caseId: c.caseId, wall: a.receipt?.wallMs ?? null })))
-  const ta = timing(a),
-    tb = timing(b)
-  const completeTiming = ta.every((t) => t.wall !== null) && tb.every((t) => t.wall !== null)
-  const quantile = (t: typeof ta, p: Rational) => {
-    const values = t.map((t) => rational(t.wall!)).sort(compareRational)
-    if (compareRational(p, rational(1, 2)) === 0 && values.length % 2 === 0)
-      return mean([values[values.length / 2 - 1]!, values[values.length / 2]!])
-    const n = BigInt(values.length) * BigInt(p.numerator),
-      d = BigInt(p.denominator)
-    return values[Math.max(0, Number((n + d - 1n) / d) - 1)]!
+  const caseQuantile = (values: Rational[], p: Rational) => {
+    if (compareRational(p, rational(1, 2)) === 0 && values.length % 2 === 0) {
+      const sorted = [...values].sort(compareRational)
+      return mean([sorted[sorted.length / 2 - 1]!, sorted[sorted.length / 2]!])
+    }
+    return percentile(values, p, true)
   }
-  const within = (x: Rational, y: Rational, cap: Rational) => compareRational(y, multiply(x, cap)) <= 0
+  const dividePositive = (num: Rational, den: Rational) =>
+    multiply(num, rational(BigInt(den.denominator), BigInt(den.numerator)))
+  const caseTiming = left.map((c) => {
+    const d = right.find((x) => x.caseId === c.caseId)
+    if (!d || !c.attempts.length || !d.attempts.length) return null
+    const ax = c.attempts.map((a) => a.receipt),
+      bx = d.attempts.map((a) => a.receipt)
+    if (
+      ax.some((r) => !r || r.timingProvenance !== "measured" || r.wallMs <= 0) ||
+      bx.some((r) => !r || r.timingProvenance !== "measured" || r.wallMs <= 0)
+    )
+      return null
+    const va = ax.map((r) => rational(r!.wallMs)),
+      vb = bx.map((r) => rational(r!.wallMs))
+    return {
+      caseId: c.caseId,
+      medianRatio: dividePositive(caseQuantile(vb, rational(1, 2)), caseQuantile(va, rational(1, 2))),
+      p90Ratio: dividePositive(caseQuantile(vb, rational(9, 10)), caseQuantile(va, rational(9, 10))),
+      maxRatio: dividePositive(caseQuantile(vb, rational(1)), caseQuantile(va, rational(1)))
+    }
+  })
+  const completeTiming = caseTiming.length > 0 && caseTiming.every((t) => t !== null)
+  const medianRatios = caseTiming.flatMap((t) => (t ? [t.medianRatio] : []))
+  const p90Ratios = caseTiming.flatMap((t) => (t ? [t.p90Ratio] : []))
+  const maxRatios = caseTiming.flatMap((t) => (t ? [t.maxRatio] : []))
   const latencyGuard =
     completeTiming &&
-    within(quantile(ta, rational(1, 2)), quantile(tb, rational(1, 2)), rules.maxMedianRatio) &&
-    within(quantile(ta, rational(9, 10)), quantile(tb, rational(9, 10)), rules.maxP90Ratio) &&
-    within(quantile(ta, rational(1)), quantile(tb, rational(1)), rules.maxWallRatio) &&
-    left.every((c) =>
-      within(
-        quantile(
-          ta.filter((t) => t.caseId === c.caseId),
-          rational(1)
-        ),
-        quantile(
-          tb.filter((t) => t.caseId === c.caseId),
-          rational(1)
-        ),
-        rules.maxCaseRatio
-      )
+    compareRational(caseQuantile(medianRatios, rational(1, 2)), rules.maxMedianRatio) <= 0 &&
+    compareRational(caseQuantile(medianRatios, rational(9, 10)), rules.maxP90Ratio) <= 0 &&
+    compareRational(caseQuantile(p90Ratios, rational(9, 10)), rules.maxP90Ratio) <= 0 &&
+    compareRational(caseQuantile(maxRatios, rational(1)), rules.maxWallRatio) <= 0 &&
+    caseTiming.every(
+      (t) =>
+        t !== null &&
+        compareRational(t.medianRatio, rules.maxCaseRatio) <= 0 &&
+        compareRational(t.maxRatio, rules.maxCaseRatio) <= 0
     )
   const latencyGain =
     completeTiming &&
-    compareRational(quantile(ta, rational(1, 2)), rational(0)) > 0 &&
-    compareRational(
-      quantile(tb, rational(1, 2)),
-      multiply(quantile(ta, rational(1, 2)), subtract(rational(1), rules.minimumLatencySaving))
-    ) < 0
+    compareRational(caseQuantile(medianRatios, rational(1, 2)), subtract(rational(1), rules.minimumLatencySaving)) < 0
   const efficiencyGain =
     latencyGuard && ((costSaving !== null && compareRational(costSaving, rules.minimumCostSaving) > 0) || latencyGain)
   gate(3, "efficiency-superiority", efficiencyGain, { latencyGuard }, costSaving, rules.minimumCostSaving)
   if (!qualityGain && !efficiencyGain) return result("keep-baseline", "no-qualifying-improvement")
-  const families = [...new Set(left.map((c) => c.familyId))].sort()
-  if (
+  if (!qualityGain) {
+    gate(4,"efficiency-provisional-only",true)
+    return result("promote","efficiency-provisional-only","provisional")
+  }
+  const families = [...new Set(left.map((c) => c.leakageGroup))].sort()
+  const snapshotGroups = new Map<string,string>()
+  let clonedSnapshots = false
+  for (const c of left) {
+    const key = canonicalJson(c.snapshot), previous = snapshotGroups.get(key)
+    if (previous && previous !== c.leakageGroup) clonedSnapshots = true
+    snapshotGroups.set(key,c.leakageGroup)
+  }
+  if (clonedSnapshots || !a.batch.provenance.exposureReceipt || !b.batch.provenance.exposureReceipt ||
+    a.batch.batchId !== b.batch.batchId && a.batch.provenance.exposureReceipt !== b.batch.provenance.exposureReceipt ||
     rules.scope !== "family-clustered" ||
     a.batch.suite !== "acceptance" ||
     b.batch.suite !== "acceptance" ||
@@ -945,11 +1020,11 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
   const effects = families.flatMap((f) => {
     const delta = metricDelta(
       endpoint(
-        left.filter((c) => c.familyId === f),
+        left.filter((c) => c.leakageGroup === f),
         rules.primaryEndpoint
       ),
       endpoint(
-        right.filter((c) => c.familyId === f),
+        right.filter((c) => c.leakageGroup === f),
         rules.primaryEndpoint
       )
     )
@@ -973,5 +1048,19 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
 export function renderMetricSummary(m: MetricReport): string {
   const show = (v: Metric) =>
     v.kind === "applicable" ? `${v.value.numerator}/${v.value.denominator}` : `${v.kind} (${v.reason})`
-  return `# Evaluation report\n\nInputs digest: \`${m.inputsDigest}\`.\n\nEvidence: ${m.evidenceClass}. Scheduled: ${m.counts.scheduled}. Complete: ${m.counts.complete}.\n\nEnd-to-End capture: ${show(m.endToEnd.capture)}.\n\nGrounded displayed-card validity: ${show(m.endToEnd.groundedValidity)}.\n\nClean-PR quietness: ${show(m.endToEnd.cleanQuietRate)}.\n\nBlind follow-up balanced accuracy: ${show(m.endToEnd.recheckBalancedAccuracy)}.\n\nPending adjudications: ${m.pendingAdjudications}.\n\nPhysical runs: ${m.tokens.physicalRuns}. Cost (${m.costUnit}): ${show(m.cost)}.\n`
+  const proxy = m.endToEnd.proxy
+  const proxySummary = proxy ? `
+locator_recall: ${show(proxy.locatorRecall)}.
+
+locator_validity_strict: ${show(proxy.locatorValidityStrict)}.
+
+locator_validity_tolerant: ${show(proxy.locatorValidityTolerant)}.
+
+defect_pr_unmatched_rate: ${show(proxy.defectPrUnmatchedRate)}.
+
+clean_pr_fp_rate: ${show(proxy.cleanPrFpRate)}.
+
+mapping_coverage: ${show(proxy.mappingCoverage)}.
+` : ""
+  return `# Evaluation report\n\nInputs digest: \`${m.inputsDigest}\`.\n\nEvidence: ${m.evidenceClass}. Scheduled: ${m.counts.scheduled}. Complete: ${m.counts.complete}.\n\nEnd-to-End capture: ${show(m.endToEnd.capture)}.\n\nGrounded displayed-card validity: ${show(m.endToEnd.groundedValidity)}.\n\nClean-PR quietness: ${show(m.endToEnd.cleanQuietRate)}.\n\nBlind follow-up balanced accuracy: ${show(m.endToEnd.recheckBalancedAccuracy)}.\n\nPending adjudications: ${m.pendingAdjudications}.\n\nPhysical runs: ${m.tokens.physicalRuns}. Cost (${m.costUnit}): ${show(m.cost)}.\n${proxySummary}`
 }

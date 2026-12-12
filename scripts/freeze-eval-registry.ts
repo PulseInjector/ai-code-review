@@ -2,6 +2,7 @@ import { hashEvaluationRegistry, hashProductSources, hashPromptTemplates } from 
 import { hashJson } from "../src/canonical-json"
 import { resolveModelRouting } from "../src/model-routing"
 import { evalConfigSchema, variantsSchema, factors } from "../src/eval-contracts"
+import { readdir } from "node:fs/promises"
 import { z } from "zod"
 
 // Run before an experiment, commit the registry, and never refresh it from outcomes.
@@ -13,6 +14,7 @@ const routing = resolveModelRouting({
 const registry = {
   schemaVersion: 1,
   evaluatorDigest: await hashEvaluationRegistry(),
+  configs: await Promise.all((await readdir("evals/configs")).filter(p => p.endsWith(".json")).sort().map(async p => hashJson(evalConfigSchema.parse(await Bun.file(`evals/configs/${p}`).json())))),
   variants: variantsSchema.parse({
     code: [await hashProductSources()],
     "discovery-prompt": [prompts.discoverPrompt],
@@ -28,10 +30,10 @@ registry.variants["discovery-policy"].push(
   hashJson({ kind: "forced-specialists" }),
   hashJson({ kind: "tiered-specialists", classifierVersion: "scope-v1" })
 )
-const existing = (await Bun.file("evals/registry.json").exists())
+const existing = process.argv.includes("--append") && (await Bun.file("evals/registry.json").exists())
   ? z.object({ variants: variantsSchema }).parse(await Bun.file("evals/registry.json").json())
   : null
-if (existing)
-  for (const key of factors)
-    registry.variants[key] = [...new Set([...existing.variants[key], ...registry.variants[key]])].sort()
+for (const key of factors)
+  registry.variants[key] = [...new Set([...(existing ? existing.variants[key] : []), ...registry.variants[key]])].sort()
+registry.configs = [...new Set(registry.configs)].sort()
 await Bun.write("evals/registry.json", JSON.stringify(registry, null, 2) + "\n")

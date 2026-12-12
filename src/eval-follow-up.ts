@@ -5,7 +5,7 @@ import { createFinding, findingIdSchema, generationIdSchema } from "./state"
 import { followUpTaskSchema } from "./eval-contracts"
 import { z } from "zod"
 
-const priorCardSchema = z.strictObject({
+export const priorCardSchema = z.strictObject({
   familyId: z.string(),
   rootId: z.string(),
   reference: z.strictObject({
@@ -28,6 +28,7 @@ export async function readFollowUpTasks(input: {
   caseId: string
   baseSha: string
   defectSha: string
+  persistSha: string
   headSha: string
 }) {
   if (!input.caseId.endsWith(":defect") && !input.caseId.endsWith(":fix")) return []
@@ -35,10 +36,18 @@ export async function readFollowUpTasks(input: {
     .strictObject({ schemaVersion: z.literal(1), cards: z.array(priorCardSchema) })
     .parse(JSON.parse(await readFile(join(import.meta.dir, "../evals/follow-ups.json"), "utf8")))
     .cards.filter((c) => c.familyId === input.familyId)
-  return cards.map((card, index) => {
-    const target = card.targets.find((t) => t.caseId === input.caseId && t.headSha === input.headSha)
+  return cards.map(card => {
+    const task=followUpFromCard(card,input)
+    const expected=input.caseId.endsWith(":fix") ? input.headSha : input.persistSha
+    if(task.headSha !== expected || task.headSha === input.defectSha) throw new Error("follow-up target must bind the distinct later fixture snapshot")
+    return task
+  })
+}
+export function followUpFromCard(card: z.infer<typeof priorCardSchema>, input: { familyId: string; caseId: string; baseSha: string; defectSha: string; headSha: string }) {
+    const index = 0
+    const target = card.targets.find((t) => t.caseId === input.caseId)
     if (!target) throw new Error("follow-up truth does not bind the fixed later snapshot")
-    const generation = generationIdSchema.parse(`G${hashJson({ family: input.familyId, prior: card })}`),
+    const generation = generationIdSchema.parse(`G${hashJson({ familyId: card.familyId, reference: card.reference, rootCause: card.rootCause, trigger: card.trigger, consequence: card.consequence })}`),
       reference = card.reference
     const prior = createFinding({
       id: findingIdSchema.parse(`${generation}-${index + 1}`),
@@ -63,9 +72,10 @@ export async function readFollowUpTasks(input: {
     })
     return followUpTaskSchema.parse({
       taskId: hashJson({ caseId: input.caseId, prior: prior.id }),
+      baseSha: input.defectSha,
+      headSha: target.headSha,
       actual: target.actual,
       adjudicationDigest: hashJson({ source: card.adjudicationDigest, target }),
       prior
     })
-  })
 }

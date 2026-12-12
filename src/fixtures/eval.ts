@@ -22,6 +22,7 @@ export function vector() {
   })
   const root = {
     rootId: "root-1",
+    locationState: "resolved",
     severity: "high",
     businessRule: "rule",
     trigger: "trigger",
@@ -42,18 +43,9 @@ export function vector() {
     config,
     configDigest: hashJson(config),
     prices: { schemaVersion: 2, entries: [] },
+    cases: ["defect","normal"].map(caseId => ({ caseId, familyId:"family",leakageGroup:"family",caseKind:caseId === "normal" ? "clean" : "defect",roots:caseId === "normal" ? [] : [root],followUps:[],baseSha:"a".repeat(40),headSha:"b".repeat(40) })),
     schedule: Array.from({ length: 5 }, (_, i) => ({
-      observationId: hashJson(i),
-      caseId: i === 4 ? "normal" : "defect",
-      familyId: "family",
-      repeat: i + 1,
-      arm: "standard",
-      caseKind: i === 4 ? "clean" : "defect",
-      tasks: ["discovery"],
-      followUps: [],
-      roots: i === 4 ? [] : [root],
-      baseSha: "a".repeat(40),
-      headSha: "b".repeat(40)
+      observationId: hashJson(i), caseId: i === 4 ? "normal" : "defect", repeat: i+1, arm:"standard", tasks:["discovery"]
     })),
     provenance: {
       gitRevision: "a".repeat(40),
@@ -68,6 +60,7 @@ export function vector() {
         }
       }),
       registryDigest: hashJson("registry"),
+      registeredConfigs: [hashJson(config)],
       registeredVariants: {
         code: [hashJson("program"), hashJson("new code")],
         "discovery-prompt": [hashJson("discover")],
