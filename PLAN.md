@@ -35,10 +35,13 @@ Segment 5 merged into `main` in pull request #22 (`581db91`). The release tag
 lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md) and
 [release verification record](docs/segment-5-release-results.md).
 
-Segment 6 C1 and C2 implementation are present on `feat/segment-6`. Local
-deterministic and provider-backed checks have passed. Hosted acceptance and its
-review remain pending. Segment 6 owns the product and history schema cutover. The Segment 7 design remains drafted
-and depends on completed Segment 6 acceptance for its evaluation schema cutover.
+Segment 6 C1 and C2 implementation and all acceptance executions are complete on
+`feat/segment-6`. Deterministic checks, separate local live checks, and the pinned
+hosted lifecycle passed on 2026-12-12. The branch and evidence await integration
+review; Segment 6 is not merged into `main`. See the
+[acceptance record](docs/segment-6-acceptance-results.md). Segment 6 owns the
+product and history schema cutover. The Segment 7 design remains drafted and
+its implementation awaits review of Segment 6 acceptance.
 See [the Segment 6 design](docs/segment-6-design.md) and
 [the Segment 7 design](docs/segment-7-design.md).
 
@@ -226,10 +229,12 @@ pinned release. The segment merged into `main` in PR #22 (`581db91`), with tag
 
 [The Segment 6 design](docs/segment-6-design.md) owns the contracts, module
 boundaries, invariants, and executable checkpoint evidence. C1 and C2 are
-implemented on `feat/segment-6`. Local deterministic checks, model/review smoke,
-and local deletion, excluded-only, plan, and telemetry acceptance have passed.
-Hosted S6-A2/S6-A4/S6-A6 evidence and full segment acceptance remain pending;
-Segment 7 cannot start.
+implemented on `feat/segment-6`. All S6-A1 through S6-A6 acceptance executions
+passed, including deterministic gates, separate local live checks, and the
+SHA-pinned hosted review, fix, and unchanged manual lifecycle. The
+[acceptance record](docs/segment-6-acceptance-results.md) fixes the product,
+workflow, and caller commits. Integration and evidence review remain pending;
+Segment 7 implementation awaits that review.
 
 ### Goal
 

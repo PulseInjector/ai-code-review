@@ -454,15 +454,18 @@ Existing retry and deadline sensitivity checks remain.
 
 C2 implements the caller surface, accepted-output capture and timeout salvage,
 the shared route breaker, and current-frame telemetry without another schema
-version change. Local deterministic gates and provider-backed model/review smoke
-have separate evidence. Live fixed deletion and excluded-only reviews, a plan
-without model settings, and telemetry over live frame-2 records also passed.
+version change. All S6-A1 through S6-A6 acceptance executions passed on
+2026-12-12. The [acceptance record](segment-6-acceptance-results.md) separates
+eight deterministic gates on product P from local live model/review smoke,
+fixed deletion and exclusion, byte-identical zero-model planning, and exact
+five-run frame-2 telemetry with independently recomputed usage.
 
-Hosted fixed-snapshot transport/cleanup, the hosted canonical version-4 comment
-round-trip, and the hosted review lifecycle have not been run for C2. They require
-the final product commit to be published and pinned by a caller workflow. A local
-commit does not satisfy S6-A2, S6-A4, or S6-A6's hosted evidence. Segment acceptance
-and the Segment 7 entry gate remain pending that evidence and its review.
+The hosted lifecycle pins product P through workflow W and caller C. It proves
+native modern-Git base attributes and NUL framing, successful fixed-repository
+cleanup, a canonical version-4 comment, fix closure with the same finding ID,
+and unchanged manual dispatch without model work or duplicate publication.
+The implementation and evidence await integration review on `feat/segment-6`;
+Segment 6 is not merged into `main`. Segment 7 implementation awaits that review.
 
 The original serial retry models retain their complete integer-second bounds.
 The added `CircuitBreaker.tla` checks a bounded two-failure prefix, three sessions,
