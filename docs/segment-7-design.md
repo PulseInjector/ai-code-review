@@ -67,7 +67,7 @@ bind the same truth, config, registry, and exposure receipt. Existing observed
 truth is ineligible for a new reservation. Without a reservation, an exclusive
 single-slot claim permits at most one concurrent first observation.
 
-The proposed external commands are:
+The external commands are:
 
 ```sh
 	bun run eval -- import --source swr-bench --input <descriptor.json> --out <new-directory>
@@ -75,15 +75,14 @@ The proposed external commands are:
 	bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory>
 ```
 
-The descriptor pins the dataset revision and license and gives the dataset path
-and checksum. Its checksummed before-and-after source archive pairs are required
-for runnable cases. `--repos` supplies an alternate version-1 source-pair
-manifest when pair data is stored separately. Import creates a validated
-`externalSnapshotSchema` version 1 bundle with source revision, checksums,
-license record, normalized identities, and locator diagnostics. Import makes
-no model call. Repository acquisition is explicit and bounded.
-The external runner uses the imported fixed snapshot and the shared review engine.
-It freezes scheduled slots before execution, including unresolved locations.
+Schema v2 descriptors distinguish official complete pinned datasets from local
+fixtures. Official source pairs require independently reviewed receipts. An
+ancestral pair supplies before/after archives; a diverged pair also supplies the
+original merge-base archive. `--repos` accepts a schema v2 source-pair manifest.
+Import publishes an external snapshot v2 without model calls. The runner uses
+`--case <sha256>` or `--limit <1..N>` (default one), freezes every selected slot,
+and follows the verified product path. Section 13 owns the corrective C2
+contracts and acceptance boundary.
 
 Preflight validates source capabilities, schema versions, schedule, registry,
 quality endpoints, margins, prices, and statistical scope. Missing prices permit
@@ -177,7 +176,7 @@ metrics. A caller cannot attach a plausible digest to fabricated summary values.
 | `caseCatalogSchema` | 1 | 2 |
 | `truthSchema` | 1 | 2 |
 | `evaluationRegistrySchema` | Absent | 1 |
-| `externalSnapshotSchema` | Absent | 1 |
+| `externalSnapshotSchema` | Absent | 2 |
 
 All older versions fail closed. Unversioned observations also fail closed.
 There are no parallel decoders, converters, or compatibility modes.
@@ -467,8 +466,8 @@ validates the upstream revision and license before any live ingestion.
 
 SWR-Bench uses `ZZR0/SWRench`, under MIT, and includes defect and clean PRs.
 The adapter derives head from `pr_commits[-1].sha` and freezes the base comparison.
-It parses `change_introducing.code_snippet` hunk headers and remaps their lines
-against the fixed PR diff. A failed mapping becomes `location-unresolved`.
+It resolves `change_introducing.code_snippet` through bounded exact hunk and
+fragment parsing against authenticated fixed PR source and changed intervals. A failed mapping becomes `location-unresolved`.
 It never disappears from the frozen schedule or silently earns a match.
 
 Before preparing model snapshots, the adapter removes `all_commits`, `pr_title`,
@@ -494,7 +493,9 @@ resolved locator ranges. It first maximizes match cardinality, then minimizes
 integer line distance. A Hungarian assignment uses dummy vertices and a cost
 bound that makes cardinality dominate distance. Canonical root and card ordering
 breaks remaining ties. Strict overlap and a preregistered tolerant distance each
-produce a separate matching. One claim matches at most one root. One root credits
+produce a separate matching over displayed cards only. Suppressed attribution
+runs afterward against residual roots and cannot change displayed metrics.
+One claim matches at most one root. One root credits
 at most one claim. Split and duplicate cards cannot multiply credit.
 
 The proxy report uses `locator_recall`, `locator_validity_strict`,
@@ -690,15 +691,17 @@ stub recheck schedules, and parallel decoders.
 | Checkpoint | Change and review argument | Before-check | After-check |
 | --- | --- | --- | --- |
 | C1: Pure core, internal schema cutover, and blind follow-up | Separate product and evaluation provenance, implement the normalized zero-I/O Claim Ledger, four axes, and five-stage veto-first comparator, delete the old scoring engine, and cut over every internal eval schema once (`evalConfigSchema` 3, `frozenBatchSchema` 4, `observationSchema` 2, `metrics-v4`, `comparisonSchemaVersion` 1, `priceTableSchema` 2, `caseCatalogSchema` 2, and `truthSchema` 2). Route the controller through the internal adapter and populate real blind follow-up rechecks. | Segment 6 final acceptance and `bun test src/eval-metrics.test.ts src/eval.test.ts`. | `bun run typecheck`, full `bun test` (including all 34 red-team matrix rows, `verificationFalseKillRate` fixtures, old-version rejection, and scripted blind rechecks in `src/rechecks.test.ts`), and `bun run verify --area cli --area java --area runtime --area orchestration`. |
-| C2: External adapters, pilots, and segment acceptance | Add isolated SWR-Bench and AACR-Bench v2 adapters, `externalSnapshotSchema` version 1, and deterministic locator matching without modifying C1 schemas. Run preregistered dev, follow-up, and external pilots, align documentation, and record all `S7-A1` through `S7-A6` evidence separately. | C1 checks pass. | `bun test src/eval-external.test.ts src/eval-locator.test.ts`, every command in `S7-A6`, canonical report replay, and separate live and pilot records stating evidence class and maximum justified tier. |
+| C2: External adapters, pilots, and segment acceptance | Add isolated SWR-Bench and AACR-Bench v2 adapters, `externalSnapshotSchema` version 2, and deterministic locator matching while retaining C1 schemas except the two corrected external adapter tags. Run preregistered dev, follow-up, and external pilots, align documentation, and record all `S7-A1` through `S7-A6` evidence separately. | C1 checks pass. | `bun test src/eval-external.test.ts src/eval-locator.test.ts`, every command in `S7-A6`, canonical report replay, and separate live and pilot records stating evidence class and maximum justified tier. |
 
 Only C1 permits scoped temporary type and fixture failures during its uncommitted
 cutover. Its affected set is evaluation contracts, controller calls,
 configurations, price fixtures, case catalog, truth, blind recheck integration,
 and dependent tests. C1 closes with full tests green and real recheck execution
 in place, leaving no stub intermediate checkpoint. C2 adds
-`externalSnapshotSchema` version 1 and external pilot evidence without modifying
-any C1 schema or introducing a legacy decoder.
+`externalSnapshotSchema` version 2 and external pilot evidence without modifying
+the C1 internal wire structures. The batch adapter enum replaces only the two
+external tags with `swr-bench-v2` and `aacr-bench-v2-v2`; `internal-v2` stays
+unchanged. No legacy decoder is introduced.
 
 
 ## 12. C1 checkpoint record
@@ -752,86 +755,217 @@ dataset import, or pilot result is part of C1.
 
 ## 13. C2 checkpoint record
 
-C2 adds `src/eval-external.ts` and `src/eval-locator.ts`. The importer pins
-SWR-Bench `67ae1d4395ac05f800d62b0e13678eadeb9fa5c7` (MIT) and AACR-Bench v2
-`372237f3c35ef61e3eeb90e1fcb0eb465c19bef2` (Apache-2.0). Import verifies input
-checksums, fixed source commits, the upstream and repository licenses, and the
-version-1 external manifest digest. SWR and AACR fields normalize into isolated
-locator roots. A locator resolves only when its path and full line range lie in
-the fixed before/after source diff and the target source contains those lines.
-Leak-bearing annotation text never enters normalized cases,
-model material, observations, or report exports.
+C2 is the final Segment 7 checkpoint. Corrective units C2-R1 through C2-R5
+implement the contracts below. C2-R6 live acceptance awaits independent review,
+a clean implementation commit, and clean-HEAD execution. S7-A1 through S7-A6
+remain the closure criteria; the red-team C3–C5 row names are not checkpoints.
 
-Source tar archives are bounded and validated before use. Dataset files are
-capped at 128 MiB; each source archive is capped at 32 MiB compressed and 128
-MiB expanded; a manifest admits at most 512 MiB of unique compressed source
-archives, 10,000 entries per archive, and 2 MiB per regular file. Regular files only
-enter deterministic, local Git tree and commit construction. Git uses the
-explicit isolated environment from the existing Git boundary. Missing source
-pairs, invalid source references, and unusable labels remain failed frozen
-slots. A failed sample is never silently filtered from the denominator.
-Reconstructed commit SHAs and diffs are checked against the fixed manifest
-before external reviews run. The pure assignment is maximum-cardinality,
-minimum-distance, and canonically tie-broken. Strict and tolerant matches are
-independent; duplicate cards can reference a credited root but cannot raise
-one-to-one root credit. External reports use the shared scoring core and retain
-`automated-locator-proxy` evidence.
+### Baseline and corrective change
 
-The default discovery-plus-verification product path remains the execution
-engine. External pilot runs use a preregistered discovery-only config because
-AACR is positive-only and does not support clean quietness or follow-up claims.
-The run freezes a schema-4 batch, source snapshot, and per-slot intent before
-model calls. The source snapshot and observations are committed to immutable
-history. Reports can replay after both the imported directory and run output are
-deleted. Replay verifies the journaled snapshot digest, fixed revisions,
-registry, matcher, and program and prompt versions.
+The inherited C2 implementation accepted caller-controlled dataset identities,
+matched displayed and suppressed cards jointly, reconstructed every pair as
+ancestral, journaled the entire snapshot in one event, and rendered run and
+replay exports differently. The corrective architecture authenticates complete
+upstream datasets and source receipts, freezes displayed credit first,
+reconstructs actual PR scope, and journals a bounded selected replay bundle.
+C1 metrics-v4 and internal wire formats remain intact. Segment 6 CommentState
+v4 and history frame v2 remain intact. Product runtime limits, including the
+12-step worker cap, remain unchanged. No LLM judge is used.
 
-| C2 invariant | Owner | Proof |
-| --- | --- | --- |
-| Unsupported upstream versions or licenses cannot be imported. | `externalImportSchema` and source pin in `importExternalSnapshot` | Pinned descriptor import and strict schema tests. |
-| Untrusted archive members cannot supply executable Git configuration or filesystem links. | `admitSourceArchive`, `externalGitEnvironment`, `reconstructExternalRepository` | Adversarial tar fixtures and deterministic commit reconstruction. |
-| Source truth, labels, and discussion remain outside model material. | `parseRecords` and the external runner | Leakage canaries; live worker sees fixed source material and no annotations. |
-| A locator match credits at most one root and one primary card. | `matchLocators` and the proxy seal | Exhaustive cardinality/distance reference cases, tie permutations, duplicate-card ledger test. |
-| Failed scheduled imports and runs stay in End-to-End denominators. | External schedule and `sealExternalEvaluation` | Missing-source fixture runner test and retained failed metrics. |
-| Historical reports do not depend on output or imported source directories. | `observation-run-finished` journal event and `readExternalSnapshot` | Delete both directories and compare canonical replay bytes. |
+### Current contracts and trusted owners
 
-During implementation, the official source tarballs carried one PAX global
-header containing the fixed Git revision. The importer accepts only that exact
-bounded metadata record and discards it. All other extension records, links,
-devices, and non-regular entries still fail closed. This is a narrow archive
-format allowance, not a repository metadata reader.
-
-The AACR archive README documents Git commands used to inspect source history.
-This implementation never opens archive-supplied Git metadata. It requires
-fixed, separately checksummed before and after source archives instead. A
-sample without both archives stays as an explicit failed slot. This preserves
-the no-execution boundary and follows the repository's fail-closed input rule.
-
-The first C1 baseline run exposed one stale test expectation: a single defect
-case with a config requiring clean cases correctly returns `not-comparable`
-because `required-clean-absent` is a Stage 0 mismatch. The test now asserts
-that specified verdict and reason directly.
-
-The deterministic C2 checks pass. Live internal review and blind follow-up
-pilot slots completed on the registered model route. External source imports
-and external live pilot slots also completed; the model worker exhausted its
-12-step limit before it submitted a result for each of those three slots. Those
-slots remain failed in the End-to-End denominators. They provide no locator
-precision or recall evidence. No result here supports comparison with LLM-judge
-leaderboards or a generalized quality claim.
-
-| C2 verification (2026-12-12) | Result |
+| Contract | Version / owner |
 | --- | --- |
-| `bun run typecheck` and boundary checks | Passed after C2 source and package wiring. |
-| `bun test src/eval-external.test.ts src/eval-locator.test.ts` | 17 passed, 0 failed, including pinned SWR and AACR fixtures, deterministic commit rebuild, one-to-one matching, fixed-diff locator admission, leak canaries, missing-source failures, and replay after deleting both output and snapshot directories. |
-| SWR-Bench pinned pilot | Two scheduled cases: one defect and one clean. Both retained `model-format` failures when the 12-step worker limit was reached before result submission. `cleanQuietRate` is 0/1 because the clean case failed. No proxy validity claims. |
-| AACR-Bench v2 pinned pilot | One positive-only PR. Its slot retained a `model-format` failure at the same worker limit. Clean and follow-up axes remain `NotApplicable`; no validity claim. |
-| Internal blind follow-up pilot | Three complete discovery and persist-recheck observations on `dev-null:defect`. Persists class: 3; addressed class: 0; all three predictions were `persists`. Balanced accuracy is unavailable because the addressed class was absent. The three unadjudicated discoveries remain pending claims. |
-| `bun run smoke:model` | Passed against `deepseek-v4.1-flash`; the SDK accepted a model reply. |
-| `bun run smoke:review` | Passed: defect complete with one finding, guarded complete with zero findings, incomplete partial with its omitted path. A private temporary history root was required because the pre-existing default root has mode 0755 and is rejected by the storage boundary. |
-| C1 area verification | `cli`, `java`, `java-fixtures`, `sdk`, `runtime-tests`, and `orchestration-tests` passed. |
+| Import descriptor and repository-pair manifest | 2; `eval-external.ts` |
+| Imported external snapshot | 2; `eval-external.ts` |
+| ExternalReplayBundle and header/chunk/commit protocol | 2; `eval-external.ts`, `eval.ts` |
+| External diagnostics | 1; `externalDiagnostics` |
+| Matcher | `hungarian-displayed-first-v2`; `eval-locator.ts` |
+| Mapping policy | `fixed-pr-exact-v2`; `eval-external-pins.ts` |
+| Frozen batch | 4; only external tags change to `swr-bench-v2` / `aacr-bench-v2-v2` |
+| Internal metrics and comparison | metrics-v4 / comparison 1; unchanged |
 
-The external failures result from the frozen per-session step cap; C2 does not
-change runtime policy. The pilot record preserves every failure and does not
-turn an incomplete run into a clean result. These runs establish ingestion,
-scheduling, history, failure retention, and report behavior only.
+Unsupported external v1 artifacts fail closed. There are no converters or
+parallel decoders. `eval-external-pins.ts` is pure, excluded from product source
+identity, and included in evaluator registry identity. Its pin and receipt
+changes require registry replacement and review.
+
+The provenance union has three strict variants. `official-authenticated`
+requires the complete pinned dataset and reviewed source receipts for every
+runnable case. `official-dataset-only` retains unavailable source as explicit
+failed slots. Dataset-only definitions are independently committed for every
+upstream case. `local-unverified` carries no official pin or source receipt and
+uses `external-local:*`; Stage 0 rejects it with `local-unverified-fixture`.
+The current proxy protocol cannot reach confirmed promotion at Stage 4.
+
+Official authentication reads the entire dataset before `selectedCaseIds`
+selection, preserving all annotations for each PR. Receipts bind the dataset
+pin, case/repository and original commits, merge base and topology, archive
+SHA-256s, admitted tree digests, repository license SPDX and hash, PR diff hash
+and statistics, canonical case projection, and acquisition procedure
+`github-object-archive-v1`. The importer, manifest reader, case preparation,
+seal, replay loader, and comparison controller revalidate those commitments.
+A self-rehashed locator or archive substitution fails. Supplied archives
+contradicting a reviewed receipt are integrity errors. Missing material stays
+failed; unauthenticated merge bases cannot produce runnable official cases.
+
+### Independently verified upstream pins and pilot population
+
+Raw dataset and LICENSE bytes were downloaded again from the immutable upstream
+revisions on 2026-12-13. Each admitted source file was checked against its
+upstream Git blob SHA under the authoritative commit tree. The committed pin
+module stores the reviewed commitments; acquisition artifacts remain outside
+the checkout.
+
+| Source | Dataset SHA-256 | LICENSE SHA-256 |
+| --- | --- | --- |
+| SWR: `ZZR0/SWRench@67ae1d4395ac05f800d62b0e13678eadeb9fa5c7` | `7048e7a92ea9f7a1e6812646694a040582448cc1dd9d515264a4b55071aff95d` (84,826,523 bytes) | MIT: `568f99d2d8ac1f8a41402078816325f7a80d38c3e94432975e398584126ae9bf` |
+| AACR: `Alibaba-Aone/aacr-bench@372237f3c35ef61e3eeb90e1fcb0eb465c19bef2` | `98ef74e4d4d9adb08b6b6feab41294df785ebc9312570e1a77bbff48638c4129` (952,505 bytes) | Apache-2.0: `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
+
+| Official pilot PR | Label / topology | Actual PR diff | Mapped roots |
+| --- | --- | --- | --- |
+| `psf/requests#2072` | Defect; ancestral | 1 file, 2 changed lines | 1/1 |
+| `pytest-dev/pytest#2610` | Defect; diverged | 1 file, 2 changed lines | 2/2 (distinct annotations) |
+| `psf/requests#461` | Clean; diverged | 1 file, 2 changed lines | No roots |
+| `cline/cline#1808` | Positive-only; diverged | 3 files, 16 changed lines | 3/3 at 17, 39, 39 |
+| `browser-use/browser-use#857` | Positive-only; diverged | 11 files, 97 changed lines | 1/1 |
+
+Direct Git verification establishes Cline #1808's original merge base as
+`283d7d6928755ce5f62827e25c437a7a77964549`. The pinned full PR changes
+`.changeset/hot-pens-own.md`, `src/api/providers/deepseek.ts`, and
+`src/api/providers/openai.ts`. The latter has nine changed lines. The upstream
+annotation's 11-line statistic does not describe that exact Git diff. The
+receipt records the authenticated three-file, 16-line result. No annotation
+path filtering is applied. Candidates with oversized archive files or
+export-ignored tracked source were excluded before model outcomes.
+
+### Material, mapping, and trust boundaries
+
+Ancestral pairs reconstruct `syntheticBase -> syntheticHead`. Diverged pairs
+reconstruct a shared synthetic merge base with separate base and head children.
+Git verifies the merge-base relation. The product reads REVIEW.md and attribute
+authority from syntheticBase, and discovers from syntheticMergeBase to head.
+Changed paths come from hardened NUL-framed Git change records; per-file patches
+use the product rename, literal path, no-ext-diff, no-textconv, and context
+policy. No diff-body line is trusted as a path.
+
+AACR retains `pr_source_commit -> originalBase` and
+`pr_target_commit -> originalHead`. Roots stay unresolved until fixed-source
+validation. Right-side label-1 ranges require valid UTF-8 regular head source,
+valid complete endpoints under `splitLines`, at least one nonblank line, and
+changed-line intersection. Interior blank lines are allowed. No endpoint is
+clipped. SWR normalizes line endings, recognized outer fences and path headings,
+then validates explicit hunks or exact contiguous source fragments. Pathless
+fragments require a unique side/path/range across bounded changed files.
+Deletion-only fragments use merge-base source. Snippet bytes, search work and
+total import work are bounded; fuzzy matching and prose inference are rejected.
+Unresolved roots retain stable reason codes and denominator membership.
+
+Archives admit only bounded regular source, with no-follow reads, complete tar
+validation, isolated Git environments, empty templates, disabled hooks/filters,
+and no execution of external code. Git metadata is discarded. Only the bounded
+PAX revision comment is allowed and its role revision is checked. Required
+positive safe-integer limits enforce the stricter recorded/current caps:
+32 MiB compressed, 128 MiB expanded, 2 MiB per file, 10,000 entries, 128 MiB
+dataset, 512 MiB unique archives, and 1,000 cases. Actual recorded sizes and
+cross-field consistency are checked on import and preparation.
+
+### Matching and diagnostics
+
+Candidate identities, verification references, and publication stages partition
+into disjoint displayed, publication-cap, display-dedup, verification-unknown,
+verification-reject, and candidate-cap populations. Contradictions fail before
+matching. Failed execution cannot invent a verification rejection.
+
+Strict and tolerant Hungarian assignments independently maximize cardinality
+then minimize distance over displayed cards only. Unmatched displayed cards
+can associate only with already-credited compatible roots, using canonical
+code-unit tie breaks. Suppressed cards cannot change displayed credit,
+dispositions, duplicate count, validity, capture, or pooled precision/recall/F1.
+Residual roots are attributed in publication-cap, display-dedup,
+verification-unknown, verification-reject, candidate-cap order. Additional
+occurrence associations do not create new root losses or displace witnesses.
+Unknown alternatives affecting a false-kill conclusion make verification safety
+unavailable; ambiguous edges remain in external diagnostics.
+
+Diagnostics distinguish full population, selected slice, mapping method/reason,
+and scheduled execution. Pooled precision is matched/displayed, recall is
+matched/scheduledRoots, and F1 is 2*matched/(displayed+scheduledRoots), with typed
+zero-denominator applicability. They remain separate from PR-macro metrics.
+Proxy summaries say `Displayed-card locator agreement (strict):`; human reports
+retain `Grounded displayed-card validity:`.
+
+### Durable evidence and canonical exports
+
+The replay bundle stores only scheduled projections, provenance and policy
+commitments, full-snapshot and selected-slice digests, frozen limits and tolerance.
+It contains no archive paths/bytes, annotation prose, raw records, or multiline
+license text. Identity strings must survive the redaction floor unchanged.
+Free-text observation evidence is cleaned before candidate and observation
+hashes are computed.
+
+The journal confirms header, ordered bounded chunks, and commit before
+batch-started. Every event is at most 1 MiB. Replay checks ordering, completeness,
+byte counts, chunk and bundle hashes, exact schedule coverage, every frozen case
+(including missing observations), source receipts, and observation bindings.
+Incomplete or conflicting evidence cannot establish a trusted report. Output
+paths are new directories; atomic manifest publication marks a successful import.
+Failed imports remove only their unpublished output. Retry creates a new run,
+never overwrites prior failures, and retains every scheduled denominator.
+
+`evaluationViews` is the pure renderer for both run and report. Runs read the
+committed journal before canonical export. Common files are batch.json,
+cases.jsonl, judgements.jsonl, metrics.json, and summary.md. External files add
+normalized-cases.jsonl, external-snapshot.json, and external-diagnostics.json.
+External judgements.jsonl is exactly zero bytes. External metrics extend the
+unchanged internal export with required provenance/pin/bundle/selection bindings.
+Execution result and review directories live under execution/. Frame-size
+preflight remains mandatory; there is no eight-case limit.
+
+### Verification and final acceptance boundary
+
+C2-R1 covers the two assignment hijacking counterexamples, every suppression
+stage/order, independent small populations, stage precedence, and false-kill
+uncertainty. All 34 C1 red-team rows remain. C2-R2/R3 cover old-format rejection,
+synthetic official forgery, pure injected authentication, archive attacks,
+diverged DAG/base authority, AACR blank ranges, and bounded SWR exact mapping.
+C2-R4 checks both sources across complete, failed, unavailable-source,
+unresolved-location and interrupted schedules, exact canonical inventories and
+bytes after source/output deletion, corrupted chunks and forged provenance,
+a full snapshot over 4 MiB with a small selected slice, and a 20-group schedule.
+
+C2-R5 requires doctor, typecheck, boundary checks, the complete Bun suite, full
+verification journeys, and diff whitespace validation. Registry freezing uses
+replacement mode with .env.local loaded so local and active live routes are
+registered together. Final working-tree deterministic verification on 2026-12-13
+passed; the implementation remains uncommitted for independent review.
+
+| Required deterministic check | Final result |
+| --- | --- |
+| `bun run verify doctor` | Exit 0; all toolchain and checkout checks passed. |
+| `bun run typecheck` | Exit 0. |
+| `bun run scripts/check-boundaries.ts` | Exit 0. |
+| `bun test` | Exit 0; 884 passed, 0 failed across 43 files. |
+| `bun run verify` | Exit 0; typecheck, 884 tests, SDK, Java, CLI, snapshot, and history checks passed. |
+| `git diff --check` | Exit 0. |
+
+Both official CLI imports passed with authenticated provenance, no failed
+preparations, and mapping coverage 1/1. All five final pilot PRs also passed
+ordinary product material preparation with zero incomplete paths. These are
+offline proofs; they do not establish live model scoring or clean-HEAD
+comparability.
+
+The preregistered internal comparison is baseline.json versus
+dev-tiered-specialists.json: full dev, identical standard rules and three repeats,
+changing only discovery policy. C2-R6 must independently adjudicate ordinary
+claims and both persists/addressed follow-ups, run separate live smoke and both
+authenticated external pilots, keep every failed slot, and reproduce canonical
+exports from journals alone. Proxy pilots require completed displayed scoring;
+a positive match is required before claiming positive matching was exercised.
+No favorable comparison verdict or product default change is required.
+
+Retained pre-correction dirty-worktree pilots are historical diagnostics. They
+used caller-supplied subsets and cannot establish authenticated current-schema
+acceptance, full follow-up fidelity, or live locator quality. They are preserved
+without migration or relabeling. Clean-HEAD C2-R6 remains open until its actual
+S7-A1 through S7-A6 evidence is reviewed.

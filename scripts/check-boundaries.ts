@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 const root = resolve(import.meta.dir, "..")
 const production = (path: string) => path.startsWith("src/") && !/\.test\.ts$|^src\/(?:fixtures|smoke|verification)\//u.test(path)
-const controller = new Set(["src/eval.ts", "src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-internal.ts", "src/eval-acceptance.ts", "src/eval-follow-up.ts", "src/eval-external.ts", "src/eval-locator.ts"])
+const controller = new Set(["src/eval.ts", "src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-internal.ts", "src/eval-acceptance.ts", "src/eval-follow-up.ts", "src/eval-external.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"])
 
 function tokens(source: string): { text: string; literal?: string }[] {
   const result: { text: string; literal?: string }[] = []
@@ -20,7 +20,7 @@ export function checkSourceBoundary(path: string, source: string): string[] {
   if (!production(path)) return []
   const issues: string[] = [], imports = new Set(new Bun.Transpiler({ loader: "ts" }).scanImports(source).map(({ path }) => path))
   const stream = tokens(source)
-  if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts"].includes(path) && stream.some(t=>["Date","fetch","Bun","process","performance"].includes(t.text))) issues.push(`${path}: pure evaluation modules cannot read clocks or ambient state`)
+  if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"].includes(path) && stream.some(t=>["Date","fetch","Bun","process","performance"].includes(t.text))) issues.push(`${path}: pure evaluation modules cannot read clocks or ambient state`)
 
   for (let index = 0; index < stream.length; index++) {
     const token = stream[index]!
@@ -35,7 +35,7 @@ export function checkSourceBoundary(path: string, source: string): string[] {
     if (token.text === "from" && stream[index + 1]?.literal !== undefined) imports.add(stream[index + 1]!.literal!)
   }
   for (const specifier of imports) {
-    if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts"].includes(path) && /^(?:node:(?:fs|http|https|net|child_process)(?:\/|$)|bun(?:$|:)|.*eval-(?:internal|external|follow-up|acceptance)(?:\.[jt]s)?$|.*local-store(?:\.[jt]s)?$)/u.test(specifier)) issues.push(`${path}: pure evaluation modules cannot perform I/O or import adapters`)
+    if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"].includes(path) && /^(?:node:(?:fs|http|https|net|child_process)(?:\/|$)|bun(?:$|:)|.*eval-(?:internal|external|follow-up|acceptance)(?:\.[jt]s)?$|.*local-store(?:\.[jt]s)?$)/u.test(specifier)) issues.push(`${path}: pure evaluation modules cannot perform I/O or import adapters`)
 
     if (specifier.includes("\\")) { issues.push(`${path}: escaped import specifier is forbidden`); continue }
     if (/^(?:file|https?):/u.test(specifier)) { issues.push(`${path}: URL imports are forbidden in production`); continue }

@@ -246,28 +246,52 @@ bun run eval -- import --source aacr-bench-v2 --input <descriptor.json> --out <s
 bun run eval -- external --snapshot <snapshot>/manifest.json --config evals/configs/external-proxy.json --out <pilot-directory> --limit 1
 ```
 
-External import accepts a versioned descriptor with the pinned upstream
-revision, dataset and license digests, and checksummed before and after source
-archives for each selected repository snapshot. The current upstream pins and
-field contracts are recorded in the [Segment 7 design](docs/segment-7-design.md#13-c2-checkpoint-record).
-AACR source archives do not provide a supported way to open their Git metadata;
-provide separate regular-source before and after archives. Missing source pairs
-remain frozen failed slots. The importer admits datasets up to 128 MiB and
-archives up to 32 MiB each and 512 MiB total. Expanded tar data is capped at
-128 MiB per archive, with a 2 MiB per-file limit and 10,000-entry limit. It
-strips Git metadata, verifies the repository license file, and rebuilds fixed
-local commits.
+External import accepts schema v2 descriptors. An official descriptor uses
+`kind: "official"`, a complete pinned upstream dataset and LICENSE, explicit
+`selectedCaseIds`, and reviewed source pairs. The compiled evaluator pins both
+dataset bytes and source receipts. A subset dataset or caller checksum cannot
+establish official provenance. Synthetic fixtures use `kind: "local-unverified"`
+and the `external-local:*` suite namespace. They cannot enter comparisons.
+The [Segment 7 design](docs/segment-7-design.md#13-c2-checkpoint-record) records
+pins, authentication, and current contracts. Version 1 external inputs fail closed.
 
-External pilot configs must preregister the selected model route, product and
-prompt versions, and the discovery-only treatment. The checked-in
-`evals/configs/external-proxy.json` uses one repeat, no clean/recheck capability,
-and the locator mapping threshold. Imports make no model calls. External runs
-call the shared review engine, commit the source manifest and every scheduled
-observation to evaluation history, and export proxy metrics under the same
-four-axis schemas. Missing or failed slots return exit `1` and remain in the
-report denominator. External journals replay after the imported snapshot and
-run output directories are removed. These runs report locator agreement only;
-they do not estimate semantic precision or claim leaderboard equivalence.
+Each source pair declares an authenticated original merge base and either an
+`ancestral` topology with before/after archives or a `diverged` topology with
+base/merge-base/head archives. Reconstruction keeps base instruction and
+attribute authority while reviewing the exact merge-base-to-head PR diff.
+Untrusted Git metadata is never opened. Missing authenticated source remains
+an explicit failed slot. The limits are 128 MiB of dataset bytes; 32 MiB
+compressed and 128 MiB expanded per archive; 512 MiB of unique archives in
+total; 2 MiB per regular file; 10,000 archive entries; and 1,000 selected cases.
+Recorded smaller limits remain binding when reading and preparing snapshots.
+
+External configs preregister the route, product, prompts, and verified product
+path. `evals/configs/external-proxy.json` scores `requiredCapabilities:
+["discovery"]`, uses one repeat, and requires complete root mapping for curated
+pilots. The ordinary review path still performs independent verification.
+`--limit <1..N>` defaults to one and accepts canonical positive decimal integers
+up to the selected snapshot population and recorded case limit. It is mutually
+exclusive with `--case`. Imports make no model calls.
+
+External journals confirm a bounded header/chunk/commit replay bundle before
+batch execution. Each event is at most 1 MiB. The bundle contains selected
+case projections, provenance commitments, frozen limits and mapping policy;
+it contains no source archive paths or bytes, raw annotations, or license text.
+Canonical exports are `batch.json`, `cases.jsonl`, `judgements.jsonl`,
+`metrics.json`, and `summary.md`. External exports additionally include
+`normalized-cases.jsonl`, `external-snapshot.json`, and
+`external-diagnostics.json`. External `judgements.jsonl` is empty. Execution
+outputs live under `execution/`. Runs read their committed journal and use the
+same pure export renderer as `eval report`, so replay works after imported and
+original run directories are removed. Missing or failed slots return exit 1
+and remain in denominators. Locator evidence cannot produce confirmed promotion.
+
+For the clean-HEAD internal C2 acceptance, `baseline.json` and
+`dev-tiered-specialists.json` preregister a full-dev, three-repeat comparison
+that changes only discovery policy. Both retain discovery, clean, and recheck
+capabilities and exercise persisting and addressed follow-ups. Live acceptance
+awaits a reviewed clean implementation commit. Do not collect live evaluation
+batches from a dirty worktree.
 
 `eval preflight` validates store admission, output availability, configuration,
 catalog selection, model settings, and dated price coverage without creating

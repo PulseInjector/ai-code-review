@@ -178,6 +178,11 @@ const matrix: Record<string, () => void | Promise<void>> = {
       expect(await hashEvaluationRegistry(undefined,dir)).toBe(registry)
       await rm(join(dir,"evals/labels/acceptance"),{recursive:true})
       expect(await hashEvaluationRegistry(undefined,dir)).toBe(registry)
+      await writeFile(join(dir, "src/eval-external-pins.ts"), "reviewed pins")
+      expect(await hashProductSources(undefined, join(dir, "src"))).toBe(product)
+      expect(await hashEvaluationRegistry(undefined, dir)).not.toBe(registry)
+      await rm(join(dir, "src/eval-external-pins.ts"))
+      expect(await hashEvaluationRegistry(undefined, dir)).toBe(registry)
       await writeFile(join(dir, "src/eval-metrics.ts"), "new evaluator")
       await writeFile(join(dir, "src/a.test.ts"), "test change")
       expect(await hashProductSources(undefined, join(dir, "src"))).toBe(product)
@@ -680,7 +685,7 @@ test("sealing preserves repeatable scoring with roots supplied in arbitrary orde
 test("external-shaped proxy slice seals unresolved roots, strict/tolerant assignments, failures, and positive-only pilots", () => {
   const external = reseal(fixture(), s => {
     s.batch.evidenceClass = "automated-locator-proxy"
-    s.batch.adapterVersion = "swr-bench-v1"
+    s.batch.adapterVersion = "swr-bench-v2"
     s.batch.matcherVersion = "synthetic-locator-v1"
     s.batch.config.rules.minimumCoverage = rational(3,4)
     s.batch.config.rules.minimumMappingCoverage = rational(1,2)
@@ -717,7 +722,7 @@ test("external-shaped proxy slice seals unresolved roots, strict/tolerant assign
   expect(compareMetrics(strict,candidate(strict)).reasonCodes).toEqual(["insufficient-mapping-coverage"])
   const positiveOnly = reseal(external,s=>{
     s.cases=s.cases.filter(c=>c.caseKind==="defect")
-    s.batch.adapterVersion="aacr-bench-v2-v1"
+    s.batch.adapterVersion="aacr-bench-v2-v2"
     s.batch.config.repeats=1
     s.cases.forEach(c=>{c.attempts=c.attempts.slice(1,2)})
   })
@@ -853,4 +858,12 @@ test.each([
     const required=reseal(a,s=>s.batch.config.rules.requiredCapabilities.push("recheck")),candidateRequired=reseal(b,s=>s.batch.config.rules.requiredCapabilities.push("recheck"))
     expect(compareMetrics(required,candidateRequired).reasonCodes.join()).toContain("required-recheck-absent")
   }
+})
+
+test("local external fixtures fail Stage 0 even with otherwise comparable treatments", () => {
+  const local = reseal(fixture(), s => { s.batch.suite = "external-local:swr-bench" })
+  const report = compareMetrics(local, local)
+  expect(report.verdict).toBe("not-comparable")
+  expect(report.reasonCodes.join(",")).toContain("local-unverified-fixture")
+  expect(report.promotionTier).toBe("none")
 })

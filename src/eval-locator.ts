@@ -7,7 +7,8 @@ export const locatorSchema = z.strictObject({
 }).refine(v => v.endLine >= v.startLine, "invalid locator range")
 export type Locator = z.infer<typeof locatorSchema>
 export type LocatedItem = { id: string; locations: readonly Locator[] }
-export const LOCATOR_VERSION = "hungarian-overlap-distance-v1"
+export const LOCATOR_VERSION = "hungarian-displayed-first-v2"
+export const canonicalCompare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0
 const byId = (a: LocatedItem, b: LocatedItem) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 export function locatorDistance(a: Locator, b: Locator): number | null {
   if (a.side !== b.side || a.path !== b.path) return null
@@ -70,4 +71,44 @@ export function matchLocators(input: { roots: readonly LocatedItem[]; cards: rea
       matches.push({ cardId: cards[p[j]! - 1]!.id, rootId: roots[j - 1]!.id, distance })
   }
   return matches.sort((a, b) => a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0)
+}
+
+export function matchDisplayedLocators(input: { roots: readonly LocatedItem[]; displayed: readonly LocatedItem[]; tolerance: number }) {
+  const matches = matchLocators({ roots: input.roots, cards: input.displayed, tolerance: input.tolerance })
+  const creditedRootIds = matches.map(m => m.rootId).sort(canonicalCompare)
+  const assigned = new Set(matches.map(m => m.cardId))
+  const duplicates = [...input.displayed].sort(byId).flatMap(card => {
+    if (assigned.has(card.id)) return []
+    const nearest = input.roots.filter(r => creditedRootIds.includes(r.id)).flatMap(root => {
+      const distance = compatibleDistance(card, root)
+      return distance !== null && distance <= input.tolerance ? [{ cardId: card.id, rootId: root.id, distance }] : []
+    }).sort((a, b) => a.distance - b.distance || canonicalCompare(a.rootId, b.rootId))[0]
+    return nearest ? [nearest] : []
+  })
+  return { matches, creditedRootIds, duplicates, falsePositiveIds: input.displayed.filter(c => !assigned.has(c.id) && !duplicates.some(d => d.cardId === c.id)).map(c => c.id).sort(canonicalCompare) }
+}
+export const suppressionStages = ["publication-cap", "display-dedup", "verification-unknown", "verification-reject", "candidate-cap"] as const
+export type SuppressedLocator = LocatedItem & { stage: typeof suppressionStages[number] }
+export function attributeSuppressedLocators(input: { roots: readonly LocatedItem[]; displayedAssignment: ReturnType<typeof matchDisplayedLocators>; suppressed: readonly SuppressedLocator[]; tolerance: number }) {
+  const displayedIds = new Set([...input.displayedAssignment.matches, ...input.displayedAssignment.duplicates].map(m => m.cardId).concat(input.displayedAssignment.falsePositiveIds))
+  if (input.suppressed.some(c => displayedIds.has(c.id))) throw new Error("displayed and suppressed locator populations overlap")
+  // Validate the entire population even when no residual roots remain.
+  matchLocators({ roots: input.roots, cards: input.suppressed, tolerance: input.tolerance })
+  const attributed = new Set(input.displayedAssignment.creditedRootIds)
+  const matches: (ReturnType<typeof matchLocators>[number] & { stage: SuppressedLocator["stage"] })[] = []
+  for (const stage of suppressionStages) {
+    const stageMatches = matchLocators({ roots: input.roots.filter(r => !attributed.has(r.id)), cards: input.suppressed.filter(c => c.stage === stage), tolerance: input.tolerance })
+    for (const match of stageMatches) { attributed.add(match.rootId); matches.push({ ...match, stage }) }
+  }
+  const associations = [...input.suppressed].sort(byId).flatMap(card => input.roots.filter(r => attributed.has(r.id)).flatMap(root => {
+    const distance = compatibleDistance(card, root)
+    return distance !== null && distance <= input.tolerance ? [{ cardId: card.id, rootId: root.id, distance, stage: card.stage }] : []
+  })).sort((a, b) => canonicalCompare(a.cardId, b.cardId) || a.distance - b.distance || canonicalCompare(a.rootId, b.rootId))
+  const ambiguousVerificationEdges = associations.filter(edge => ["publication-cap", "display-dedup", "verification-unknown"].includes(edge.stage) && matches.some(m => m.rootId === edge.rootId && m.stage === "verification-reject"))
+  const assignments = input.suppressed.flatMap(card => {
+    const primary = matches.find(m => m.cardId === card.id)
+    const additional = associations.find(a => a.cardId === card.id)
+    return primary ? [primary] : additional ? [additional] : []
+  }).sort((a, b) => canonicalCompare(a.cardId, b.cardId))
+  return { matches, associations, assignments, ambiguousVerificationEdges }
 }

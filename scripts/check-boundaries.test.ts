@@ -37,3 +37,8 @@ test("pure evaluation modules reject controller and filesystem dependencies",()=
  for(const source of ['import "./eval-acceptance"','import "./eval-internal"','import "./local-store"','import "node:fs"','import "node:fs/promises"','Date.now()','fetch("https://example.invalid")']) expect(checkSourceBoundary("src/eval-metrics.ts",source).length).toBeGreaterThan(0)
  for(const path of ["src/eval-internal.ts","src/eval-external.ts","src/eval-follow-up.ts"])expect(checkSourceBoundary(path,'import "./local-store"').length).toBeGreaterThan(0)
 })
+
+test("source pins are evaluator-owned and pure", () => {
+  expect(checkSourceBoundary("src/review.ts", 'import "./eval-external-pins"').length).toBeGreaterThan(0)
+  for (const source of ['import "node:fs/promises"', 'import "./eval-external"', 'import "./local-store"', 'Date.now()', 'fetch("https://example.invalid")', 'Bun.file("x")', 'process.env', 'performance.now()']) expect(checkSourceBoundary("src/eval-external-pins.ts", source).length).toBeGreaterThan(0)
+})

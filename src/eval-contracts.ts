@@ -137,7 +137,7 @@ export const frozenBatchSchema = z
     viewsDirectory: z.string().startsWith("/"),
     truthDigest: digestSchema,
     evidenceClass: evidenceClassSchema,
-    adapterVersion: z.enum(["internal-v2", "swr-bench-v1", "aacr-bench-v2-v1"]),
+    adapterVersion: z.enum(["internal-v2", "swr-bench-v2", "aacr-bench-v2-v2"]),
     matcherVersion: z.string(),
     config: evalConfigSchema,
     configDigest: digestSchema,

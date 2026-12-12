@@ -37,7 +37,7 @@ import {
 } from "./eval-contracts"
 import { acceptanceExposure, observationRechecks, resolveJudgements, sealInternalEvaluation } from "./eval-internal"
 import { readFollowUpTasks } from "./eval-follow-up"
-import { externalSnapshotSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, type ExternalSnapshot } from "./eval-external"
+import { externalReplayBundle, externalSnapshotBinding, externalReplayEvents, loadExternalReplayEvents, externalDiagnostics, externalEvidence, externalMetricsExportSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, type ExternalReplayBundle } from "./eval-external"
 const metricsFor = (
   batch: FrozenBatch,
   observations: readonly Observation[],
@@ -309,12 +309,14 @@ export async function readEvaluation(batchId: string, providedLocation?: StoreLo
   if (batch.batchId !== batchId) throw new Error("batch identity mismatch")
   const observations = new Map<string, Observation>(),
     judgements = new Map<string, Judgement>()
-  let externalSnapshot: ExternalSnapshot | null = null
+  let externalSnapshot: ExternalReplayBundle | null = null
+  const replayEvents: unknown[] = []
+  let batchStarted = false
   for (const event of history.records) {
+    if (event.kind === "batch-started") batchStarted = true
     if (event.kind === "observation-run-finished" && batch.evidenceClass === "automated-locator-proxy") {
-      const evidence = z.strictObject({ kind: z.literal("external-snapshot"), batchId: z.uuidv4(), snapshot: externalSnapshotSchema }).parse(event.evidence)
-      if (evidence.batchId !== batchId || externalSnapshot && externalSnapshot.digest !== evidence.snapshot.digest) throw new Error("conflicting external journal snapshot")
-      externalSnapshot = evidence.snapshot
+      if (batchStarted) throw new Error("external replay evidence must precede batch-started")
+      replayEvents.push(event.evidence)
     }
     if (event.kind === "observation-finished") {
       const observation = observationSchema.parse(event.observation)
@@ -340,6 +342,7 @@ export async function readEvaluation(batchId: string, providedLocation?: StoreLo
       judgements.set(judgement.judgementId, judgement)
     }
   }
+  if (batch.evidenceClass === "automated-locator-proxy") externalSnapshot = loadExternalReplayEvents(replayEvents, batch)
   const result = { batch, observations: [...observations.values()], judgements: [...judgements.values()], externalSnapshot }
   if (batch.evidenceClass === "human-adjudicated") validateJudgements(result)
   else {
@@ -390,7 +393,7 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
     return { ...result, exitCode: 0 }
   }
   if (sub === "external")
-    return runExternalEvaluation({ snapshot: required("--snapshot"), configPath: required("--config"), out: required("--out"), ...(values.has("--case") ? { caseId: required("--case") } : {}), ...(values.has("--limit") ? { limit: Number(required("--limit")) } : {}) }, { env })
+    return runExternalEvaluation({ snapshot: required("--snapshot"), configPath: required("--config"), out: required("--out"), ...(values.has("--case") ? { caseId: required("--case") } : {}), ...(values.has("--limit") ? { limit: required("--limit") } : {}) }, { env })
   const location = await locationFor(env)
   if (sub === "reserve") {
     if (required("--suite") !== "acceptance") throw new Error("reserve requires acceptance suite")
@@ -458,7 +461,23 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
   }
   metricsFor(input.batch, input.observations, input.judgements)
 }
-function evaluationViews(data: { batch: FrozenBatch; observations: Observation[]; judgements: Judgement[] }) {
+export function evaluationViews(data: { batch: FrozenBatch; observations: Observation[]; judgements: Judgement[]; externalSnapshot?: ExternalReplayBundle | null }) {
+  if (data.batch.evidenceClass === "automated-locator-proxy") {
+    const snapshot = data.externalSnapshot
+    if (!snapshot) throw new Error("external replay bundle is missing")
+    const seal = sealExternalEvaluation({ batch: data.batch, observations: data.observations, snapshot })
+    const metrics = computeMetrics(seal)
+    return { metrics, files: {
+      "batch.json": data.batch,
+      "cases.jsonl": data.observations.map(canonicalJson).join("\n") + (data.observations.length ? "\n" : ""),
+      "judgements.jsonl": "",
+      "normalized-cases.jsonl": seal.cases.map(canonicalJson).join("\n") + "\n",
+      "external-snapshot.json": snapshot,
+      "external-diagnostics.json": externalDiagnostics({ batch: data.batch, observations: data.observations, snapshot }),
+      "metrics.json": externalMetricsExportSchema.parse({ ...metrics, byArm: { standard: metrics }, controlB: [], externalEvidence: externalEvidence(snapshot) }),
+      "summary.md": renderMetricSummary(metrics)
+    } }
+  }
   const metrics = metricsFor(data.batch, data.observations, data.judgements)
   const byArm = Object.fromEntries(
     [...new Set(data.batch.schedule.map(({ arm }) => arm))].map((arm) => [
@@ -483,12 +502,7 @@ function evaluationViews(data: { batch: FrozenBatch; observations: Observation[]
 }
 export async function reportEvaluation(input: { batchId: string; out: string; location?: StoreLocation }) {
   const data = await readEvaluation(input.batchId, input.location)
-  const { metrics, files } = data.batch.evidenceClass === "automated-locator-proxy"
-    ? await sealedMetrics(data).then(seal => {
-        const metrics = computeMetrics(seal)
-        return { metrics, files: { "batch.json": data.batch, "cases.jsonl": data.observations.map(canonicalJson).join("\n") + (data.observations.length ? "\n" : ""), "judgements.jsonl": "", "metrics.json": evaluationMetricsExportSchema.parse({ ...metrics, byArm: { standard: metrics }, controlB: [] }), "summary.md": renderMetricSummary(metrics) } }
-      })
-    : evaluationViews(data)
+  const { metrics, files } = evaluationViews(data)
   await exportViews(input.out, files, true)
   return {
     batchId: input.batchId,
@@ -583,11 +597,15 @@ export async function compareEvaluations(input: {
     if (!arm && new Set(data.batch.schedule.map((s) => s.arm)).size > 1)
       throw new Error("multi-arm comparison requires explicit arm selection")
   const result = compareMetrics(await sealedMetrics(a, input.baselineArm ?? null), await sealedMetrics(b, input.candidateArm ?? null))
+  if (a.externalSnapshot || b.externalSnapshot) {
+    const gate = result.gates.find(g => g.stage === 0 && g.code === "comparability")
+    if (gate) gate.evidence = json({ comparison: gate.evidence, baselineExternalEvidence: a.externalSnapshot ? externalEvidence(a.externalSnapshot) : null, candidateExternalEvidence: b.externalSnapshot ? externalEvidence(b.externalSnapshot) : null })
+  }
   await exportViews(
     input.out,
     {
       "comparison.json": result,
-      "summary.md": `# Evaluation comparison\n\nVerdict: ${result.verdict}.\n\nChanged factors: ${result.changedFactors.length ? result.changedFactors.join(", ") : "none"}.\n\n${result.reasonCodes.join("\n\n")}\n`
+      "summary.md": `# Evaluation comparison\n\nVerdict: ${result.verdict}.\n\nEvidence: ${a.batch.evidenceClass}; baseline provenance: ${a.externalSnapshot?.provenance.kind ?? "human-adjudicated"}; candidate provenance: ${b.externalSnapshot?.provenance.kind ?? "human-adjudicated"}.\n\nChanged factors: ${result.changedFactors.length ? result.changedFactors.join(", ") : "none"}.\n\n${result.reasonCodes.join("\n\n")}\n`
     },
     true
   )
@@ -595,19 +613,22 @@ export async function compareEvaluations(input: {
 }
 
 export async function runExternalEvaluation(
-  input: { snapshot: string; configPath: string; out: string; caseId?: string; limit?: number },
+  input: { snapshot: string; configPath: string; out: string; caseId?: string; limit?: number | string },
   deps: { env?: NodeJS.ProcessEnv; review?: typeof runReview; progress?: (event: { caseId: string; repeat: number; status: string }) => void } = {}
 ) {
   const env = deps.env ?? process.env, config = evalConfigSchema.parse(JSON.parse(await readFile(input.configPath, "utf8")))
   if (config.experiment !== "standard" || config.rules.requiredCapabilities.length !== 1 || config.rules.requiredCapabilities[0] !== "discovery")
     throw new Error("external runs require a standard discovery-only configuration")
-  if (!Number.isSafeInteger(input.limit ?? 1) || (input.limit ?? 1) < 1 || (input.limit ?? 1) > 8)
-    throw new Error("external pilot limit must be between 1 and 8")
   const snapshot = await readExternalSnapshot(input.snapshot)
+  if (input.caseId !== undefined && input.limit !== undefined) throw new Error("--case and --limit are mutually exclusive")
+  const limitText = String(input.limit ?? 1)
+  const limit = Number(limitText)
+  if (!/^[1-9][0-9]*$/u.test(limitText) || !Number.isSafeInteger(limit) || limit > Math.min(snapshot.cases.length, snapshot.limits.cases)) throw new Error("external limit must be a canonical integer in 1..N")
   const selected = input.caseId
     ? snapshot.cases.filter(c => c.caseId === input.caseId)
-    : snapshot.cases.slice(0, input.limit ?? 1)
+    : snapshot.cases.slice(0, limit)
   if (!selected.length) throw new Error("external case selection matched no frozen cases")
+  const bundle = externalReplayBundle(snapshot, selected), binding = externalSnapshotBinding(bundle)
   const out = await availableOutput(input.out), configDigest = hashJson(config)
   const registry = await readRegistry(), prompts = await hashPromptTemplates(), programDigest = await hashProductSources()
   if (!registry.configs.includes(configDigest)) throw new Error("external evaluation config is not preregistered")
@@ -652,28 +673,27 @@ export async function runExternalEvaluation(
   })
   const schedule = definitions.flatMap(c => Array.from({ length: config.repeats }, (_, index) => ({ observationId: hashJson({ batchId, caseId: c.caseId, repeat: index + 1, arm }), caseId: c.caseId, repeat: index + 1, arm, tasks: ["discovery" as const] })))
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 4, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v1" : "aacr-bench-v2-v1", matcherVersion: snapshot.matcherVersion,
-    batchId, at, suite: `external:${snapshot.source}`, viewsDirectory: out, truthDigest: snapshot.digest, config, configDigest, prices,
+    schemaVersion: 4, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
+    batchId, at, suite: `${snapshot.provenance.kind === "local-unverified" ? "external-local" : "external"}:${snapshot.source}`, viewsDirectory: out, truthDigest: hashJson(binding), config, configDigest, prices,
     cases: definitions, schedule,
     provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" }
   })
   await mkdir(out, { mode: 0o700 })
-  await writeFile(join(out, "external-snapshot.json"), `${canonicalJson(snapshot)}\n`, { flag: "wx", mode: 0o600 })
+  await mkdir(join(out, "execution"), { mode: 0o700 })
   const observations: Observation[] = [], location = await locationFor(env)
   const journal = await openJournal({ location, scope: { kind: "eval", batchId }, secrets: [connection.apiKey, env.GITHUB_TOKEN ?? ""], deadlineEpochMs: Date.now() + 24 * 60 * 60 * 1000 })
   try {
-    if (Buffer.byteLength(canonicalJson(snapshot)) + 4096 > 4 * 1024 * 1024) throw new Error("external snapshot exceeds history frame limit; import a preregistered pilot slice")
     validateBatchFrameSize(batch)
-    await journal.append({ kind: "observation-run-finished", evidence: json({ kind: "external-snapshot", batchId, snapshot }) })
+    for (const event of externalReplayEvents(batchId, bundle)) await journal.append({ kind: "observation-run-finished", evidence: json(event) })
     await journal.append({ kind: "batch-started", batch: json(batch) })
     for (const slot of batch.schedule) {
       const definition = frozenSlot(batch, slot), sourceCase = selected.find(c => c.caseId === slot.caseId)!
-      const runId = randomUUID(), runOut = join(out, slot.observationId), started = Date.now()
+      const runId = randomUUID(), runOut = join(out, "execution", slot.observationId), started = Date.now()
       deps.progress?.({ caseId: slot.caseId, repeat: slot.repeat, status: "start" })
       await journal.append({ kind: "observation-intent", batchId, observationId: slot.observationId, at: new Date().toISOString() })
       let status: Observation["status"] = "failed", failureCode: string | null = "execution-failed"
       let candidates: Observation["candidates"] = [], verifications: Observation["verifications"] = [], displayedIds: string[] = [], duplicateIds: string[] = [], cappedIds: string[] = [], candidateCap: Observation["candidateCap"] = []
-      let usage: Observation["usage"] = { kind: "unknown", reason: "execution did not settle" }, wallMs = 0, sessionWorkMs = 0, evidence: z.infer<typeof z.json> = { externalSnapshot: { digest: snapshot.digest, matcherVersion: snapshot.matcherVersion }, failure: sourceCase.preparation.kind === "failed" ? sourceCase.preparation.reason : "execution failed before validated evidence" }
+      let usage: Observation["usage"] = { kind: "unknown", reason: "execution did not settle" }, wallMs = 0, sessionWorkMs = 0, evidence: z.infer<typeof z.json> = { externalSnapshot: binding, failure: sourceCase.preparation.kind === "failed" ? sourceCase.preparation.reason : "execution failed before validated evidence" }
       try {
         const repository = prepared.get(slot.caseId)
         if (!repository) throw new Error("source archive unavailable")
@@ -688,25 +708,29 @@ export async function runExternalEvaluation(
         cappedIds = run.discovery?.unreportedCandidateIds ?? []
         status = result.status; failureCode = run.failure?.failure.code ?? null; usage = result.usage
         wallMs = result.durationMs; sessionWorkMs = run.discovery?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? run.failure?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? 0
-        evidence = json({ externalSnapshot: { digest: snapshot.digest, matcherVersion: snapshot.matcherVersion }, "coverage.json": { incompletePaths: result.coverage.incompletePaths, excludedPaths: result.coverage.excludedPaths }, "versions.json": { program: result.versions.program, discoverPrompt: result.versions.discoverPrompt, verifyPrompt: result.versions.verifyPrompt }, resultDigest: hashJson(result), snapshot: run.context.snapshot, sessions: (run.discovery?.runtime?.sessions ?? run.failure?.runtime?.sessions ?? []).map(session => ({ ...session, modelId: session.modelId ?? "unknown" })) })
+        evidence = json({ externalSnapshot: binding, "coverage.json": { incompletePaths: result.coverage.incompletePaths, excludedPaths: result.coverage.excludedPaths }, "versions.json": { program: result.versions.program, discoverPrompt: result.versions.discoverPrompt, verifyPrompt: result.versions.verifyPrompt }, resultDigest: hashJson(result), snapshot: run.context.snapshot, sessions: (run.discovery?.runtime?.sessions ?? run.failure?.runtime?.sessions ?? []).map(session => ({ ...session, modelId: session.modelId ?? "unknown" })) })
       } catch (error) {
         failureCode = "external-preparation-or-execution-failed"
-        evidence = { externalSnapshot: { digest: snapshot.digest, matcherVersion: snapshot.matcherVersion }, failure: error instanceof Error ? error.message : "external execution failed" }
+        evidence = { externalSnapshot: binding, failure: error instanceof Error ? error.message : "external execution failed" }
         wallMs = Date.now() - started
       }
-      const body = observationBodySchema.parse({ schemaVersion: 2, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, rechecks: [] })
+      const body = observationBodySchema.parse(clean({ schemaVersion: 2, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, rechecks: [] }, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
+      body.candidateDigest = hashJson(body.candidates)
       const observation = observationSchema.parse({ ...body, digest: hashJson(body) })
       await journal.append({ kind: "observation-finished", observation: json(observation) })
       observations.push(observation)
       deps.progress?.({ caseId: slot.caseId, repeat: slot.repeat, status })
     }
-    const seal = sealExternalEvaluation({ batch, observations, snapshot })
+    const seal = sealExternalEvaluation({ batch, observations, snapshot: bundle })
     const metrics = computeMetrics(seal)
     const failed = observations.filter(o => o.status === "failed" || o.status === "skipped").length
     const status = failed || observations.some(o => o.status === "partial" || o.status === "budget-truncated") ? "partial" : "complete"
     const result = { batchId, source: snapshot.source, status, scheduled: batch.schedule.length, completed: observations.length, failed, unfinished: 0, inputsDigest: metrics.inputsDigest, metricsPath: join(out, "metrics.json"), exitCode: status === "complete" ? 0 : 1 }
     await journal.append({ kind: "batch-finished", batchId, at: new Date().toISOString(), status: status === "complete" ? "complete" : "partial" })
-    await exportViews(out, { "batch.json": batch, "cases.jsonl": observations.map(canonicalJson).join("\n") + "\n", "normalized-cases.jsonl": seal.cases.map(canonicalJson).join("\n") + "\n", "metrics.json": evaluationMetricsExportSchema.parse({ ...metrics, byArm: { standard: metrics }, controlB: [] }), "summary.md": renderMetricSummary(metrics), "result.json": result }, false)
+    await journal.close()
+    const committed = await readEvaluation(batchId, location)
+    await exportViews(out, evaluationViews(committed).files, false)
+    await writeFile(join(out, "execution/result.json"), `${canonicalJson(result)}\n`, { flag: "wx", mode: 0o600 })
     return result
   } catch (error) {
     throw error
@@ -744,9 +768,10 @@ export async function runEvaluation(
   const connection = loadModelConfiguration(env), registry = await readRegistry()
   const prices = pricesSchema.parse(JSON.parse(await readFile(join(root,"evals/prices.json"),"utf8")))
   await exportViews(input.out, {}, true)
+  await mkdir(join(resolve(input.out), "execution"), { mode: 0o700 })
   const repositories = new Map<string,string>()
   for (const family of families) {
-    const directory = join(resolve(input.out),`fixture-${family.familyId}`)
+    const directory = join(resolve(input.out),"execution",`fixture-${family.familyId}`)
     const commits = await createJavaEvalRepository({directory,family})
     if (hashJson(commits) !== hashJson(family.commits)) throw new Error("fixed fixture SHA mismatch")
     repositories.set(family.familyId,directory)
@@ -891,7 +916,7 @@ export async function runEvaluation(
               repo: repositories.get(slot.familyId)!,
               base: slot.baseSha,
               head: slot.headSha,
-              out: join(resolve(input.out), slot.observationId)
+              out: join(resolve(input.out), "execution", slot.observationId)
             },
             options: { runId, model: () => connection, discovery },
             experiment: { batchId, observationId: slot.observationId }
@@ -928,7 +953,7 @@ export async function runEvaluation(
               repo: repositories.get(slot.familyId)!,
               base: slot.baseSha,
               head: slot.headSha,
-              out: join(resolve(input.out), slot.observationId)
+              out: join(resolve(input.out), "execution", slot.observationId)
             },
             { runId, model: () => connection, discovery, findings: [] }
           )
@@ -1073,7 +1098,7 @@ export async function runEvaluation(
       for (const task of slot.tasks.includes("recheck") ? slot.followUps : []) {
         const recheckRunId = randomUUID(), recheckStarted = Date.now()
         try {
-          const outcome = await (deps.recheck ?? executeReview)({purpose:"eval-recheck-observation",prior:task.prior,input:{repo:repositories.get(slot.familyId)!,base:task.baseSha,head:task.headSha,out:join(resolve(input.out),`${slot.observationId}-recheck-${task.taskId}`)},options:{runId:recheckRunId,model:()=>connection}})
+          const outcome = await (deps.recheck ?? executeReview)({purpose:"eval-recheck-observation",prior:task.prior,input:{repo:repositories.get(slot.familyId)!,base:task.baseSha,head:task.headSha,out:join(resolve(input.out),"execution",`${slot.observationId}-recheck-${task.taskId}`)},options:{runId:recheckRunId,model:()=>connection}})
           const run = outcome.run
           const results = run.discovery?.rechecks ?? run.failure?.rechecks ?? []
           body.rechecks.push(...observationRechecks({followUps:[task]},results))

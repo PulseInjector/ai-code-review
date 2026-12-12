@@ -51,7 +51,7 @@ const macro = (v: Metric[], absent: string): Metric => {
   return values.length ? applicable(mean(values)) : (v.find((m) => m.kind === "unavailable") ?? notApplicable(absent))
 }
 const order = <T>(values: readonly T[], key: (v: T) => string) =>
-  [...values].sort((a, b) => key(a).localeCompare(key(b)))
+  [...values].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)
 function canonicalCases(cases: readonly NormalizedEvaluationCase[]) {
   return order(cases, (c) => c.caseId).map((c) => ({
     ...c,
@@ -277,7 +277,7 @@ function quality(cases: NormalizedEvaluationCase[], evidenceClass = cases[0]?.ev
       : unavailable("missing-recheck-class")
   let falseKills = 0,
     discovered = 0,
-    unknownVerification = false
+    unknownVerification = cases.some(c => c.evidenceClass === "automated-locator-proxy" && c.attempts.some(a => a.occurrences.some(o => o.stage === "verification-reject" && unresolved(o))))
   const rootLosses = cases.flatMap((c) =>
     c.attempts.flatMap((a) =>
       c.roots.map((r) => ({
@@ -798,6 +798,7 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
     a.batch.config.experiment !== b.batch.config.experiment
   )
     mismatch.push("rules-mismatch")
+  if ([a, b].some(s => s.batch.suite.startsWith("external-local:"))) mismatch.push("local-unverified-fixture")
   if ([a, b].some((s) => s.batch.provenance.dirtyWorktree)) mismatch.push("dirty-inputs")
   if ([a, b].some((s) => factors.some((f) => !s.batch.provenance.registeredVariants[f].includes(variants(s)[f]))))
     mismatch.push("unregistered-treatment")
@@ -1034,6 +1035,7 @@ export function compareMetrics(rawA: SealedEvaluation, rawB: SealedEvaluation): 
   const mde = mdePreflight(rules, families.length)
 
   const confirmed =
+    a.batch.evidenceClass === "human-adjudicated" &&
     effects.length === families.length &&
     inference.kind === "applicable" &&
     compareRational(inference.value, rules.alpha) <= 0 &&
@@ -1062,5 +1064,5 @@ clean_pr_fp_rate: ${show(proxy.cleanPrFpRate)}.
 
 mapping_coverage: ${show(proxy.mappingCoverage)}.
 ` : ""
-  return `# Evaluation report\n\nInputs digest: \`${m.inputsDigest}\`.\n\nEvidence: ${m.evidenceClass}. Scheduled: ${m.counts.scheduled}. Complete: ${m.counts.complete}.\n\nEnd-to-End capture: ${show(m.endToEnd.capture)}.\n\nGrounded displayed-card validity: ${show(m.endToEnd.groundedValidity)}.\n\nClean-PR quietness: ${show(m.endToEnd.cleanQuietRate)}.\n\nBlind follow-up balanced accuracy: ${show(m.endToEnd.recheckBalancedAccuracy)}.\n\nPending adjudications: ${m.pendingAdjudications}.\n\nPhysical runs: ${m.tokens.physicalRuns}. Cost (${m.costUnit}): ${show(m.cost)}.\n${proxySummary}`
+  return `# Evaluation report\n\nInputs digest: \`${m.inputsDigest}\`.\n\nEvidence: ${m.evidenceClass}. Scheduled: ${m.counts.scheduled}. Complete: ${m.counts.complete}.\n\nEnd-to-End capture: ${show(m.endToEnd.capture)}.\n\n${m.evidenceClass === "human-adjudicated" ? "Grounded displayed-card validity:" : "Displayed-card locator agreement (strict):"} ${show(m.endToEnd.groundedValidity)}.\n\nClean-PR quietness: ${show(m.endToEnd.cleanQuietRate)}.\n\nBlind follow-up balanced accuracy: ${show(m.endToEnd.recheckBalancedAccuracy)}.\n\nPending adjudications: ${m.pendingAdjudications}.\n\nPhysical runs: ${m.tokens.physicalRuns}. Cost (${m.costUnit}): ${show(m.cost)}.\n${proxySummary}`
 }

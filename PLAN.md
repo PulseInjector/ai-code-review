@@ -35,15 +35,17 @@ Segment 5 merged into `main` in pull request #22 (`581db91`). The release tag
 lifecycle passed. See [the Segment 5 design](docs/segment-5-design.md) and
 [release verification record](docs/segment-5-release-results.md).
 
-Segment 6 C1 and C2 implementation and all acceptance executions are complete on
-`feat/segment-6`. Deterministic checks, separate local live checks, and the pinned
-hosted lifecycle passed on 2026-12-12. The branch and evidence await integration
-review; Segment 6 is not merged into `main`. See the
-[acceptance record](docs/segment-6-acceptance-results.md). Segment 6 owns the
-product and history schema cutover. The Segment 7 design remains drafted and
-its implementation awaits review of Segment 6 acceptance.
-See [the Segment 6 design](docs/segment-6-design.md) and
-[the Segment 7 design](docs/segment-7-design.md).
+Segment 6 merged into `main` through PR #23 at `2f57a77`. Its C1 and C2
+acceptance passed, including deterministic checks, local live checks, and the
+SHA-pinned hosted lifecycle. See the [Segment 6 acceptance
+record](docs/segment-6-acceptance-results.md).
+
+Segment 7 C1 is implemented on `feat/segment-7`. C2 is the final implementation
+checkpoint and is undergoing corrective acceptance. External schema v2,
+authenticated upstream material, displayed-first locator matching, and bounded
+journal replay are implemented. Clean-HEAD C2-R6 live acceptance remains open;
+retained dirty-worktree pilots are historical diagnostics. See the
+[Segment 7 design](docs/segment-7-design.md).
 
 ## Goal and scope
 
@@ -225,16 +227,13 @@ pinned release. The segment merged into `main` in PR #22 (`581db91`), with tag
 [the Segment 5 design](docs/segment-5-design.md) and
 [release results](docs/segment-5-release-results.md).
 
-## Segment 6: review correctness, coverage, runtime reliability, and telemetry
+## Segment 6: review correctness, coverage, runtime reliability, and telemetry (completed)
 
-[The Segment 6 design](docs/segment-6-design.md) owns the contracts, module
-boundaries, invariants, and executable checkpoint evidence. C1 and C2 are
-implemented on `feat/segment-6`. All S6-A1 through S6-A6 acceptance executions
-passed, including deterministic gates, separate local live checks, and the
-SHA-pinned hosted review, fix, and unchanged manual lifecycle. The
-[acceptance record](docs/segment-6-acceptance-results.md) fixes the product,
-workflow, and caller commits. Integration and evidence review remain pending;
-Segment 7 implementation awaits that review.
+Segment 6 merged through PR #23 at `2f57a77`. Both checkpoints and S6-A1 through
+S6-A6 acceptance passed. The [design](docs/segment-6-design.md) owns the
+contracts and verification, and the [acceptance
+record](docs/segment-6-acceptance-results.md) fixes the tested product,
+workflow, and caller commits.
 
 ### Goal
 
@@ -282,17 +281,11 @@ and read-only telemetry over current history.
 ## Segment 7: evaluation core, follow-up experiments, and external benchmarks
 
 [The Segment 7 design](docs/segment-7-design.md) owns metric definitions,
-comparison stages, schemas, adapters, and the 34-case red-team matrix. C1 is
-implemented on `feat/segment-7`; the corrective pass finalizes isolated blind
-rechecks, atomic comparison exposure, external-ready contracts, normalized
-case storage, canonical exports, and the statistical and comparator proofs.
-Checkpoint verification is recorded in the design. C1 corrective verification passed 840 tests and all six requested CLI, Java,
-SDK, runtime, and orchestration checks. C2 now implements both isolated
-external adapters and the deterministic locator matcher. Its live internal
-follow-up pilot completed; the SWR-Bench and AACR-Bench pilot slots reached the
-registered worker step limit without a submitted review result. Those failures
-remain visible in the pilot denominators. See the C2 checkpoint record for the
-evidence boundary and individual outcomes.
+comparison stages, current schemas, adapters, and all 34 red-team rows. C1 is
+implemented. C2 includes the corrective C2-R1 through C2-R5 implementation and
+deterministic evidence. C2-R6 will collect clean-HEAD live acceptance for
+S7-A1 through S7-A6 after independent review and the implementation commit.
+Segment 7 has only C1 and C2 implementation checkpoints.
 
 ### Goal
 
@@ -303,7 +296,7 @@ blind incremental follow-up without mixing human and locator evidence.
 ### Steps
 
 1. C1 separates product and evaluation provenance, replaces the scoring and comparison engine with the normalized pure core and all 34 red-team proof cases, and executes the single internal evaluation schema cutover. It also populates real blind follow-up recheck observations.
-2. C2 adds isolated SWR-Bench and AACR-Bench v2 snapshot adapters with `externalSnapshotSchema` version 1 and deterministic locator matching. It also runs preregistered pilots and completes deterministic and separate live segment acceptance.
+2. C2 adds isolated SWR-Bench and AACR-Bench v2 snapshot adapters with `externalSnapshotSchema` version 2 and deterministic locator matching. It also runs preregistered pilots and completes deterministic and separate live segment acceptance.
 
 ### Non-goals
 

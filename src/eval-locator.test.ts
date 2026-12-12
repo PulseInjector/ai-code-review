@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { locatorDistance, matchLocators, type LocatedItem } from "./eval-locator"
+import { locatorDistance, matchLocators, matchDisplayedLocators, attributeSuppressedLocators, suppressionStages, type LocatedItem } from "./eval-locator"
 
 const located = (id: string, startLine: number, endLine = startLine): LocatedItem => ({
   id, locations: [{ side: "head", path: "src/example.py", startLine, endLine }]
@@ -57,4 +57,54 @@ test("assignment matches an exhaustive cardinality-distance reference on small a
     const matches = matchLocators({ roots, cards, tolerance: 2 })
     expect({ hits: matches.length, distance: matches.reduce((n,m) => n + m.distance, 0) }).toEqual(objectives[0]!)
   }
+})
+
+test("displayed assignment is invariant to every suppression stage and order", () => {
+  const fixtures = [
+    { roots: [located("r1", 10), located("r2", 12)], displayed: [located("c_disp2", 10), located("c_disp1", 11)], suppressed: located("c_rej", 12), tolerance: 1 },
+    { roots: [located("r1", 10, 11), located("r2", 11, 12)], displayed: [located("b_only", 10), located("c_wide", 11)], suppressed: located("a_rej", 12), tolerance: 0 }
+  ]
+  for (const fixture of fixtures) {
+    const expected = matchDisplayedLocators(fixture)
+    expect(expected.matches).toHaveLength(2)
+    expect(expected.duplicates).toEqual([])
+    expect(expected.falsePositiveIds).toEqual([])
+    for (const stage of suppressionStages) for (const reverse of [false, true]) for (const extra of [false, true]) {
+      const roots = reverse ? [...fixture.roots].reverse() : fixture.roots
+      const displayed = reverse ? [...fixture.displayed].reverse() : fixture.displayed
+      const assignment = matchDisplayedLocators({ roots, displayed, tolerance: fixture.tolerance })
+      const suppressed = [{ ...fixture.suppressed, stage }, ...(extra ? [{ ...located("extra", 10, 12), stage }] : [])]
+      const diagnostics = attributeSuppressedLocators({ roots, displayedAssignment: assignment, suppressed, tolerance: fixture.tolerance })
+      expect(JSON.stringify(assignment)).toBe(JSON.stringify(expected))
+      expect(diagnostics.matches).toEqual([])
+    }
+    expect(attributeSuppressedLocators({ ...fixture, displayedAssignment: expected, suppressed: [] }).matches).toEqual([])
+  }
+  expect(matchDisplayedLocators({ ...fixtures[0]!, tolerance: 0 }).matches).toHaveLength(1)
+})
+
+test("suppression attribution freezes stage witnesses and exposes unknown verification alternatives", () => {
+  const roots = [located("r1", 10), located("r2", 12)]
+  const displayedAssignment = matchDisplayedLocators({ roots, displayed: [], tolerance: 0 })
+  const result = attributeSuppressedLocators({ roots, displayedAssignment, tolerance: 0, suppressed: [
+    { ...located("unknown", 10, 12), stage: "verification-unknown" },
+    { ...located("reject", 12), stage: "verification-reject" }
+  ] })
+  expect(result.matches).toEqual([
+    { cardId: "unknown", rootId: "r1", distance: 0, stage: "verification-unknown" },
+    { cardId: "reject", rootId: "r2", distance: 0, stage: "verification-reject" }
+  ])
+  expect(result.ambiguousVerificationEdges).toEqual([{ cardId: "unknown", rootId: "r2", distance: 0, stage: "verification-unknown" }])
+})
+
+test("small displayed and suppressed populations vary independently without changing displayed credit", () => {
+  for (let r1 = 1; r1 <= 3; r1++) for (let r2 = 1; r2 <= 3; r2++)
+    for (let d1 = 1; d1 <= 3; d1++) for (let d2 = 1; d2 <= 3; d2++) for (const tolerance of [0, 1]) {
+      const roots = [located("r1", r1), located("r2", r2)], displayed = [located("d1", d1), located("d2", d2)]
+      const expected = matchDisplayedLocators({ roots, displayed, tolerance })
+      for (let s1 = 1; s1 <= 3; s1++) for (let s2 = 1; s2 <= 3; s2++) for (const stage of suppressionStages) {
+        attributeSuppressedLocators({ roots, displayedAssignment: expected, tolerance, suppressed: [{ ...located("s1", s1), stage }, { ...located("s2", s2), stage }] })
+        expect(matchDisplayedLocators({ roots, displayed, tolerance })).toEqual(expected)
+      }
+    }
 })

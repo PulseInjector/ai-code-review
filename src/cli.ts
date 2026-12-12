@@ -62,7 +62,7 @@ const HELP = [LOCAL_HELP,
   "       bun run eval -- --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
   "       bun run eval -- preflight --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
   "       bun run eval -- import --source swr-bench|aacr-bench-v2 --input <descriptor.json> [--repos <pairs.json>] --out <new-directory>",
-  "       bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory> [--case <sha256> | --limit 1..8]",
+  "       bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory> [--case <sha256> | --limit <1..N>]",
   "       bun run eval -- pending --batch <uuid>",
   "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
 
