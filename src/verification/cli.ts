@@ -125,7 +125,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
       await verifyHistoryCli({ drive, scratch, evidence })
     } }],
     orchestration: [command("orchestration-tests", test("src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"))],
-    eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval.test.ts"))],
+    eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval-external.test.ts", "src/eval-locator.test.ts", "src/eval.test.ts"))],
   }
   const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
     : mode.areas ? mode.areas.flatMap((area) => local[area]) : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), ...local.history]

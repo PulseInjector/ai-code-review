@@ -241,7 +241,33 @@ bun run eval -- pending --batch <batch-uuid>
 bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
 bun run eval -- report --batch <batch-uuid> --out /tmp/eval-report-new
 bun run eval -- compare --baseline <batch-uuid> --candidate <batch-uuid> --out /tmp/eval-compare-new
+bun run eval -- import --source swr-bench --input <descriptor.json> --out <snapshot-directory>
+bun run eval -- import --source aacr-bench-v2 --input <descriptor.json> --out <snapshot-directory>
+bun run eval -- external --snapshot <snapshot>/manifest.json --config evals/configs/external-proxy.json --out <pilot-directory> --limit 1
 ```
+
+External import accepts a versioned descriptor with the pinned upstream
+revision, dataset and license digests, and checksummed before and after source
+archives for each selected repository snapshot. The current upstream pins and
+field contracts are recorded in the [Segment 7 design](docs/segment-7-design.md#13-c2-checkpoint-record).
+AACR source archives do not provide a supported way to open their Git metadata;
+provide separate regular-source before and after archives. Missing source pairs
+remain frozen failed slots. The importer admits datasets up to 128 MiB and
+archives up to 32 MiB each and 512 MiB total. Expanded tar data is capped at
+128 MiB per archive, with a 2 MiB per-file limit and 10,000-entry limit. It
+strips Git metadata, verifies the repository license file, and rebuilds fixed
+local commits.
+
+External pilot configs must preregister the selected model route, product and
+prompt versions, and the discovery-only treatment. The checked-in
+`evals/configs/external-proxy.json` uses one repeat, no clean/recheck capability,
+and the locator mapping threshold. Imports make no model calls. External runs
+call the shared review engine, commit the source manifest and every scheduled
+observation to evaluation history, and export proxy metrics under the same
+four-axis schemas. Missing or failed slots return exit `1` and remain in the
+report denominator. External journals replay after the imported snapshot and
+run output directories are removed. These runs report locator agreement only;
+they do not estimate semantic precision or claim leaderboard equivalence.
 
 `eval preflight` validates store admission, output availability, configuration,
 catalog selection, model settings, and dated price coverage without creating

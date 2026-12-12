@@ -287,8 +287,12 @@ implemented on `feat/segment-7`; the corrective pass finalizes isolated blind
 rechecks, atomic comparison exposure, external-ready contracts, normalized
 case storage, canonical exports, and the statistical and comparator proofs.
 Checkpoint verification is recorded in the design. C1 corrective verification passed 840 tests and all six requested CLI, Java,
-SDK, runtime, and orchestration checks. C2 and its separate live acceptance
-remain pending.
+SDK, runtime, and orchestration checks. C2 now implements both isolated
+external adapters and the deterministic locator matcher. Its live internal
+follow-up pilot completed; the SWR-Bench and AACR-Bench pilot slots reached the
+registered worker step limit without a submitted review result. Those failures
+remain visible in the pilot denominators. See the C2 checkpoint record for the
+evidence boundary and individual outcomes.
 
 ### Goal
 

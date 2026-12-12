@@ -1,9 +1,8 @@
 # Segment 7 design: evaluation core, follow-up experiments, and external benchmarks
 
-Status: C1 implemented and deterministic checkpoint checks passed on
-`feat/segment-7`, based on merged Segment 6 at
-`2f57a77`. C2 and its live pilots remain pending. The checkpoint record below
-separates deterministic checks from live benchmark evidence.
+Status: C1 and C2 implemented on `feat/segment-7`, based on merged Segment 6
+at `2f57a77`. Checkpoint records separate deterministic checks from live
+benchmark evidence and bound every external conclusion to its evidence class.
 
 ## 1. Inherited baseline and proposed change
 
@@ -71,14 +70,18 @@ single-slot claim permits at most one concurrent first observation.
 The proposed external commands are:
 
 ```sh
-	bun run eval -- import --source swr-bench --input <dataset> --out <new-directory>
-	bun run eval -- import --source aacr-bench-v2 --input <dataset> --repos <archives> --out <new-directory>
+	bun run eval -- import --source swr-bench --input <descriptor.json> --out <new-directory>
+	bun run eval -- import --source aacr-bench-v2 --input <descriptor.json> [--repos <pairs.json>] --out <new-directory>
 	bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory>
 ```
 
-Import creates a validated `externalSnapshotSchema` version 1 bundle with source
-revision, checksums, license record, normalized identities, and locator diagnostics.
-Import makes no model call. Repository acquisition is explicit and bounded.
+The descriptor pins the dataset revision and license and gives the dataset path
+and checksum. Its checksummed before-and-after source archive pairs are required
+for runnable cases. `--repos` supplies an alternate version-1 source-pair
+manifest when pair data is stored separately. Import creates a validated
+`externalSnapshotSchema` version 1 bundle with source revision, checksums,
+license record, normalized identities, and locator diagnostics. Import makes
+no model call. Repository acquisition is explicit and bounded.
 The external runner uses the imported fixed snapshot and the shared review engine.
 It freezes scheduled slots before execution, including unresolved locations.
 
@@ -746,3 +749,89 @@ recheck remains a miss even when its separate discovery attempt completes.
 
 All mandatory corrective checks pass. No new live model comparison, external
 dataset import, or pilot result is part of C1.
+
+## 13. C2 checkpoint record
+
+C2 adds `src/eval-external.ts` and `src/eval-locator.ts`. The importer pins
+SWR-Bench `67ae1d4395ac05f800d62b0e13678eadeb9fa5c7` (MIT) and AACR-Bench v2
+`372237f3c35ef61e3eeb90e1fcb0eb465c19bef2` (Apache-2.0). Import verifies input
+checksums, fixed source commits, the upstream and repository licenses, and the
+version-1 external manifest digest. SWR and AACR fields normalize into isolated
+locator roots. A locator resolves only when its path and full line range lie in
+the fixed before/after source diff and the target source contains those lines.
+Leak-bearing annotation text never enters normalized cases,
+model material, observations, or report exports.
+
+Source tar archives are bounded and validated before use. Dataset files are
+capped at 128 MiB; each source archive is capped at 32 MiB compressed and 128
+MiB expanded; a manifest admits at most 512 MiB of unique compressed source
+archives, 10,000 entries per archive, and 2 MiB per regular file. Regular files only
+enter deterministic, local Git tree and commit construction. Git uses the
+explicit isolated environment from the existing Git boundary. Missing source
+pairs, invalid source references, and unusable labels remain failed frozen
+slots. A failed sample is never silently filtered from the denominator.
+Reconstructed commit SHAs and diffs are checked against the fixed manifest
+before external reviews run. The pure assignment is maximum-cardinality,
+minimum-distance, and canonically tie-broken. Strict and tolerant matches are
+independent; duplicate cards can reference a credited root but cannot raise
+one-to-one root credit. External reports use the shared scoring core and retain
+`automated-locator-proxy` evidence.
+
+The default discovery-plus-verification product path remains the execution
+engine. External pilot runs use a preregistered discovery-only config because
+AACR is positive-only and does not support clean quietness or follow-up claims.
+The run freezes a schema-4 batch, source snapshot, and per-slot intent before
+model calls. The source snapshot and observations are committed to immutable
+history. Reports can replay after both the imported directory and run output are
+deleted. Replay verifies the journaled snapshot digest, fixed revisions,
+registry, matcher, and program and prompt versions.
+
+| C2 invariant | Owner | Proof |
+| --- | --- | --- |
+| Unsupported upstream versions or licenses cannot be imported. | `externalImportSchema` and source pin in `importExternalSnapshot` | Pinned descriptor import and strict schema tests. |
+| Untrusted archive members cannot supply executable Git configuration or filesystem links. | `admitSourceArchive`, `externalGitEnvironment`, `reconstructExternalRepository` | Adversarial tar fixtures and deterministic commit reconstruction. |
+| Source truth, labels, and discussion remain outside model material. | `parseRecords` and the external runner | Leakage canaries; live worker sees fixed source material and no annotations. |
+| A locator match credits at most one root and one primary card. | `matchLocators` and the proxy seal | Exhaustive cardinality/distance reference cases, tie permutations, duplicate-card ledger test. |
+| Failed scheduled imports and runs stay in End-to-End denominators. | External schedule and `sealExternalEvaluation` | Missing-source fixture runner test and retained failed metrics. |
+| Historical reports do not depend on output or imported source directories. | `observation-run-finished` journal event and `readExternalSnapshot` | Delete both directories and compare canonical replay bytes. |
+
+During implementation, the official source tarballs carried one PAX global
+header containing the fixed Git revision. The importer accepts only that exact
+bounded metadata record and discards it. All other extension records, links,
+devices, and non-regular entries still fail closed. This is a narrow archive
+format allowance, not a repository metadata reader.
+
+The AACR archive README documents Git commands used to inspect source history.
+This implementation never opens archive-supplied Git metadata. It requires
+fixed, separately checksummed before and after source archives instead. A
+sample without both archives stays as an explicit failed slot. This preserves
+the no-execution boundary and follows the repository's fail-closed input rule.
+
+The first C1 baseline run exposed one stale test expectation: a single defect
+case with a config requiring clean cases correctly returns `not-comparable`
+because `required-clean-absent` is a Stage 0 mismatch. The test now asserts
+that specified verdict and reason directly.
+
+The deterministic C2 checks pass. Live internal review and blind follow-up
+pilot slots completed on the registered model route. External source imports
+and external live pilot slots also completed; the model worker exhausted its
+12-step limit before it submitted a result for each of those three slots. Those
+slots remain failed in the End-to-End denominators. They provide no locator
+precision or recall evidence. No result here supports comparison with LLM-judge
+leaderboards or a generalized quality claim.
+
+| C2 verification (2026-12-12) | Result |
+| --- | --- |
+| `bun run typecheck` and boundary checks | Passed after C2 source and package wiring. |
+| `bun test src/eval-external.test.ts src/eval-locator.test.ts` | 17 passed, 0 failed, including pinned SWR and AACR fixtures, deterministic commit rebuild, one-to-one matching, fixed-diff locator admission, leak canaries, missing-source failures, and replay after deleting both output and snapshot directories. |
+| SWR-Bench pinned pilot | Two scheduled cases: one defect and one clean. Both retained `model-format` failures when the 12-step worker limit was reached before result submission. `cleanQuietRate` is 0/1 because the clean case failed. No proxy validity claims. |
+| AACR-Bench v2 pinned pilot | One positive-only PR. Its slot retained a `model-format` failure at the same worker limit. Clean and follow-up axes remain `NotApplicable`; no validity claim. |
+| Internal blind follow-up pilot | Three complete discovery and persist-recheck observations on `dev-null:defect`. Persists class: 3; addressed class: 0; all three predictions were `persists`. Balanced accuracy is unavailable because the addressed class was absent. The three unadjudicated discoveries remain pending claims. |
+| `bun run smoke:model` | Passed against `deepseek-v4.1-flash`; the SDK accepted a model reply. |
+| `bun run smoke:review` | Passed: defect complete with one finding, guarded complete with zero findings, incomplete partial with its omitted path. A private temporary history root was required because the pre-existing default root has mode 0755 and is rejected by the storage boundary. |
+| C1 area verification | `cli`, `java`, `java-fixtures`, `sdk`, `runtime-tests`, and `orchestration-tests` passed. |
+
+The external failures result from the frozen per-session step cap; C2 does not
+change runtime policy. The pilot record preserves every failure and does not
+turn an incomplete run into a clean result. These runs establish ingestion,
+scheduling, history, failure retention, and report behavior only.
