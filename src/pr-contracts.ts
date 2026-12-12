@@ -142,7 +142,7 @@ export const phaseCheckpointSchema = z.discriminatedUnion("kind", [
 export type PhaseCheckpoint = z.infer<typeof phaseCheckpointSchema>
 
 export const recoverableFailureCodes = new Set<Failure["code"]>([
-  "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
+  "breaker-open", "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
 

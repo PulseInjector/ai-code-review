@@ -537,3 +537,26 @@ test("the shared read arbiter admits the exact 512 KiB boundary and no byte beyo
   expect(budget.exhausted).toBe(true)
   expect(applyReadBudget("one byte too many", defaultReadLimits, budget)).toBe("")
 })
+
+test("salvage requires accepted receipts with matching prompt, snapshot, candidate set and digest", async () => {
+  const { salvagePhase, acceptedPhaseText } = await import("./review-output")
+  const { hashText } = await import("../canonical-json")
+  const { runtimeFailure } = await import("./contracts")
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const promptDigest = hashText("prompt"), text = '{"candidates":[]}'
+  const runtime = { ...runtimeFailure("deadline", "timeout", false, "discovery-timeout"),
+    submissions: [{ name: "discover", sessionId: "s", submission: { kind: "accepted" as const, sessionId: "s", userMessageId: "u", promptDigest } }],
+    acceptedOutputs: [{ sessionId: "s", promptDigest, snapshot, candidateIds: [], callId: "call", phase: "discover" as const, text }] }
+  const phase = { name: "discover", sessionID: "s", status: "timeout" as const, error: "deadline", code: "discovery-timeout" as const, usage: { kind: "unknown" as const, reason: "deadline" } }
+  const expected = { promptDigest, snapshot, phase: "discover" as const, candidateIds: [] }
+  const salvaged = salvagePhase(phase, runtime, expected)
+  expect(salvaged.status).toBe("timeout")
+  expect(acceptedPhaseText(salvaged, runtime)).toBe(text)
+  for (const changed of [{ ...expected, promptDigest: hashText("other") }, { ...expected, snapshot: { ...snapshot, headSha: "c".repeat(40) } }, { ...expected, candidateIds: ["foreign"] }]) {
+    expect(salvagePhase(phase, runtime, changed).salvage).toBeUndefined()
+  }
+  expect(salvagePhase(phase, { ...runtime, acceptedOutputsCapped: true }, expected).salvage).toBeUndefined()
+  expect(salvagePhase({ ...phase, status: "failed", code: "model-refusal" }, runtime, expected).salvage).toBeUndefined()
+  expect(acceptedPhaseText(salvaged, { acceptedOutputs: [{ ...runtime.acceptedOutputs[0]!, text: "tampered" }] })).toBeUndefined()
+  expect(salvagePhase(phase, { ...runtime, acceptedOutputs: [...runtime.acceptedOutputs, { ...runtime.acceptedOutputs[0]!, callId: "other", text: "conflict" }] }, expected)).toMatchObject({ status: "failed", code: "model-format" })
+})

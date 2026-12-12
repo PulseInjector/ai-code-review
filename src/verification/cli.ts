@@ -92,7 +92,7 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
   const drive: Drive = async (name, argv, overrides, cwd) => {
     const started = Date.now()
-    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : name === "tests" ? 300_000 : 120_000, cwd)
+    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : ["tests", "runtime-tests"].includes(name) ? 300_000 : 120_000, cwd)
       .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: String(error) }))
     const stdout = `${name}.stdout.txt`
     const stderr = `${name}.stderr.txt`

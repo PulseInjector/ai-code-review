@@ -68,7 +68,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
   }
 }, 15_000)
 
-for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap"] as const) {
+for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "late-invalid", "content-filter"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))
     const material = join(root, "material")
@@ -89,6 +89,11 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         const bad = { ...reference, ...(scenario === "excerpt" ? { excerpt: "invented" } : { path: "head/change.txt" }) }
         return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [bad] }] }))
       }
+      if (scenario === "late-invalid" && index === 2) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [{ ...reference, excerpt: "invalid after acceptance" }] }] }))
+      if (scenario === "content-filter" && index === 2) {
+        const response = modelResponse("Filtered")
+        return new Response((await response.text()).replace('"finish_reason":"stop"', '"finish_reason":"content_filter"'), { headers: response.headers })
+      }
       if (scenario === "truncated" && index === 2) {
         const response = modelResponse("Incomplete acknowledgement")
         return new Response((await response.text()).replace('"finish_reason":"stop"', '"finish_reason":"length"'), { headers: response.headers })
@@ -108,7 +113,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         prompts: [{ name: "discover", text: "Discover the change through the result tool." }],
       })
       const phase = result.sessions[0]
-      if (["conflict", "wrong-phase", "prose-only", "truncated", "step-cap"].includes(scenario)) {
+      if (["conflict", "wrong-phase", "prose-only", "truncated", "step-cap", "late-invalid", "content-filter"].includes(scenario)) {
         expect(result.status).toBe("failed")
         expect(phase?.status).toBe("failed")
         expect(phase).not.toHaveProperty("text")
@@ -693,3 +698,59 @@ test("the installed SDK corrects a foreign root-cause match in the same verifica
     expect(JSON.parse(verification.text).verifications[0].match.findingId).toBe(existing)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 20_000)
+
+for (const stalled of ["discover", "verify"] as const) {
+  test(`accepted ${stalled} output survives a deadline without completing its session`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "accepted-deadline-")), material = join(root, "material")
+    await mkdir(join(material, "head"), { recursive: true })
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } satisfies CodeReference
+    const candidate = { id: "C-1", changeLocation: reference, trigger: "trigger", consequence: "effect", rootCause: "cause", citations: [reference] }
+    const calls = { discover: 0, verify: 0 }
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      const raw = await request.text(), phase = raw.includes("Verification phase") ? "verify" : "discover"
+      calls[phase]++
+      if (calls[phase] === 1) return resultToolResponse(phase === "discover" ? "review_submit_discovery" : "review_submit_verification",
+        JSON.stringify(phase === "discover" ? { candidates: [candidate] } : { verifications: [{ candidateId: "C-1", decision: "reject", reason: "guarded", evidence: [reference] }] }))
+      if (phase === stalled) return new Response(new ReadableStream<Uint8Array>({ start() {} }), { headers: { "content-type": "text/event-stream" } })
+      return modelResponse("Done")
+    } })
+    try {
+      const started = Date.now()
+      const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "deadline-test-key", timeoutMs: 10_000, cleanupGraceMs: 1_000,
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
+        phaseDeadlines: { prepareInitEpochMs: started + 3_000, discoveryEpochMs: started + 4_000, analysisStopEpochMs: started + 7_000, workerKillEpochMs: started + 9_000, finalEpochMs: started + 10_000,
+          requestLimits: { requestMs: 10_000, batchMs: 10_000, sendAdmissionMs: 100, batchAdmissionMs: 100 } },
+        phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: "head", path: reference.path }] },
+        prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
+      })
+      expect(result.status).toBe("timeout")
+      const phase = result.sessions.find(({ name }) => name === stalled)
+      expect(phase).toMatchObject({ status: "timeout", code: stalled === "discover" ? "discovery-timeout" : "verification-timeout", salvage: { kind: "accepted", callIds: [expect.any(String)] }, usage: { kind: "unknown" } })
+      expect(result.acceptedOutputs?.map(({ phase }) => phase)).toEqual(["discover", "verify"])
+      expect(calls).toEqual({ discover: 2, verify: 2 })
+      const progress = workerProgressSchema.parse(JSON.parse(await readFile(join(root, "runtime/result.json.progress.json"), "utf8")))
+      expect(progress.record.acceptedOutputs).toHaveLength(2)
+    } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+  }, 15_000)
+}
+
+test("the supervisor recovers only accepted output from an atomic progress file after a forced kill", async () => {
+  const { hashText } = await import("../canonical-json")
+  const root = await mkdtemp(join(tmpdir(), "supervisor-salvage-")), material = join(root, "material"), script = join(root, "worker.ts")
+  await mkdir(material)
+  const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  const prompt = "Discovery phase", promptDigest = hashText(prompt)
+  const phaseDeadlines = { prepareInitEpochMs: started + 2_000, discoveryEpochMs: started + 2_500, analysisStopEpochMs: started + 3_000, workerKillEpochMs: started + 3_500, finalEpochMs: started + 4_000 }
+  const progress = { ...runtimeFailure("in progress"), phaseDeadlines, submissions: [{ name: "discover", sessionId: "session", submission: { kind: "accepted" as const, sessionId: "session", userMessageId: "u", promptDigest } }],
+    acceptedOutputs: [{ sessionId: "session", promptDigest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
+  await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nsetInterval(() => {}, 1000);\n`)
+  try {
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "supervisor-salvage-key", timeoutMs: 4_000, cleanupGraceMs: 500,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }), phaseDeadlines,
+      phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+    }, { clock: deadlineClock, workerPath: script })
+    expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, sessions: [{ status: "timeout", salvage: { kind: "accepted", callIds: ["call"] }, usage: { kind: "unknown" } }] })
+    expect(result.requests.records).toHaveLength(0)
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 8_000)

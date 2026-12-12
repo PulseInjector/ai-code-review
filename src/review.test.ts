@@ -176,3 +176,23 @@ test("verified peers survive incomplete specialist coverage as a partial public 
   expect(run.artifacts.result.issues.map(({ candidate }) => candidate.id)).toEqual(["B-1"])
   expect(run.artifacts.result.coverage.notes.some((note) => note.includes("contract") && note.includes("timeout"))).toBe(true)
 })
+
+test("accepted verification at its deadline produces a partial local report with verified keeps", async () => {
+  const { hashText } = await import("./canonical-json")
+  const run = await runReview(input("salvaged-verification"), { model: () => configuration, runWorker: async (worker) => {
+    const output = completed([candidate], [keep])
+    const text = JSON.stringify({ verifications: [keep] })
+    const { canonicalizeCandidates } = await import("./contracts")
+    const { resolvePhasePrompt } = await import("./runtime/opencode-v227")
+    const promptDigest = hashText(resolvePhasePrompt(worker.prompts[1]!.text, JSON.stringify({ candidates: [candidate], identities: canonicalizeCandidates([candidate], worker.phaseValidation!.snapshot).occurrences })))
+    const snapshot = worker.phaseValidation!.snapshot
+    output.sessions[1] = { name: "verify", sessionID: "salvaged", status: "timeout", code: "verification-timeout", error: "deadline", usage: { kind: "unknown", reason: "unfinished request" },
+      salvage: { kind: "accepted", sessionId: "salvaged", promptDigest, snapshot, candidateIds: [candidate.id], callIds: ["call"], textDigest: hashText(text) } }
+    return { ...output, status: "timeout", code: "verification-timeout", error: "deadline",
+      submissions: [...output.submissions, { name: "verify", sessionId: "salvaged", submission: { kind: "accepted", sessionId: "salvaged", userMessageId: "u", promptDigest } }],
+      acceptedOutputs: [{ sessionId: "salvaged", promptDigest, snapshot, candidateIds: [candidate.id], phase: "verify", callId: "call", text }], acceptedOutputsCapped: false }
+  } })
+  expect(run.artifacts.result).toMatchObject({ status: "partial", issues: [{ candidate: { id: "C-1" } }] })
+  expect(run.failure?.runtime?.sessions[1]).toMatchObject({ status: "timeout", salvage: { kind: "accepted" } })
+  expect(run.artifacts.result.stageErrors).not.toHaveLength(0)
+})

@@ -230,4 +230,22 @@ test("frame v2 retains bounded runtime capacity flags and salvage digest without
   const stored = await readHistory({ location, query: { kind: "runs" } })
   expect(stored.issues).toEqual([])
   expect(stored.records[0]).toMatchObject({ kind: "run-finished", evidence: { runtimeEvidence, sessions } })
+  const { historyTelemetry } = await import("./local-store")
+  const telemetry = await historyTelemetry({ location, since: "2026-12-11" })
+  expect(telemetry).toMatchObject({ runs: 1, terminalStates: { partial: 1 }, incompleteReasons: { unfinished: 1 }, salvagedSessions: 1,
+    steps: { known: 0, unavailableSessions: 1 }, usage: { kind: "known", uncachedInput: null, missing: { uncachedInput: 1 } } })
+  expect((await historyTelemetry({ location, since: "2026-12-12" })).runs).toBe(0)
+})
+
+test("telemetry scans every review shard, filters inclusively, and never repairs an incomplete tail", async () => {
+  const { historyTelemetry } = await import("./local-store")
+  const { directory, location } = await setup()
+  for (let index = 0; index < 22; index++) await write(location, [{ ...event(), at: index === 0 ? "2026-12-01T00:00:00Z" : "2026-12-12T00:00:00Z" }])
+  const path = join(location.root, "journals/review", (await readdir(join(location.root, "journals/review")))[0]!)
+  await appendFile(path, '{"unfinished":')
+  const before = await readFile(path, "utf8")
+  const summary = await historyTelemetry({ location, since: "2026-12-12" })
+  expect(summary).toMatchObject({ runs: 0, unfinishedRuns: 21, scannedShards: 22, issues: [{ code: "incomplete-tail" }] })
+  expect(await readFile(path, "utf8")).toBe(before)
+  expect(await readdir(directory)).toEqual(["store"])
 })

@@ -156,6 +156,7 @@ const expectRejected = (reduction: ReviewReduction, code: Failure["code"], patte
 }
 
 const recoverableCodes: ReadonlySet<Failure["code"]> = new Set([
+  "breaker-open",
   "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
@@ -463,7 +464,7 @@ test("every recoverable failure code yields partial from a checkpoint and failed
 
 test("every other failure code fails the run even after a verified checkpoint with a complete result", () => {
   const failingCodes = failureCodeSchema.options.filter((code) => !recoverableCodes.has(code))
-  expect(failingCodes).toHaveLength(33)
+  expect(failingCodes).toHaveLength(32)
   for (const code of failingCodes) {
     const failure: Failure = { code, stage: "discovery", message: "stopped" }
     expectFailed(reduceTerminalReview({ execution, checkpoint: verifiedCheckpoint, result: keptResult, failure, pendingToolPages: 0 }))

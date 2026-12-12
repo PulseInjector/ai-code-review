@@ -132,6 +132,17 @@ with the report path on stderr. Exit `0` includes `complete`, `partial`, and
 `skipped`; inspect `result.status` and coverage before interpreting no findings.
 A failed review or failed history write exits `1`.
 
+Preview fixed-snapshot coverage without model credentials or a run directory:
+
+```sh
+bun run review -- --plan --base main
+bun run src/cli.ts review --plan --repository owner/repo --pr 17
+```
+
+Planning writes deterministic JSON with coverage decisions, rules, budgets,
+and secret-free model routes. It writes no history and rejects `--out`.
+Missing routes appear as `unconfigured`; supplied invalid routes fail.
+
 Read [ENVIRONMENT.md](ENVIRONMENT.md) for output files, limits, model setup,
 history permissions, and failure recovery. From another target repository,
 invoke the checkout's `src/cli.ts` with Bun and the same options, or pass
@@ -157,7 +168,7 @@ publish job has PR write permission and no model key. It validates the handoff,
 checks current PR freshness, and reconciles the canonical comment. A failed run
 preserves the last usable report when one exists.
 
-PR state lives in the comment's bounded `CommentState` v3 record. Handoff,
+PR state lives in the comment's bounded `CommentState` v4 record. Handoff,
 replay, and publication artifacts carry per-run evidence for seven days.
 Publication never reconstructs PR state from expired artifacts.
 
@@ -171,8 +182,13 @@ alternative; the command does not change their permissions.
 ```sh
 bun run history -- --limit 20
 bun run history -- --run <run-uuid>
+bun run history -- telemetry --since 2026-12-01
 bun run history -- prune
 ```
+
+Telemetry reads current frame version 2 without changing files. It retains unknown
+usage and incomplete tails and never estimates prices. `--since` accepts a valid
+ISO date (inclusive midnight UTC) or a timestamp with an explicit offset.
 
 History survives run-directory deletion. Pruning previews eligible review
 shards unless `--apply` is supplied. Evaluation journals remain pinned.

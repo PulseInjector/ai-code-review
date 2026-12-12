@@ -15,6 +15,18 @@ can send up to three requests per call. Only transient failures can retry.
 Retries wait 1,000 ms and 2,000 ms respectively, or longer if `Retry-After`
 requires it. Each wire attempt gets a fresh 60-second deadline bounded by its registered batch, stage, and analysis deadline. A send needs at least 15,000 ms before that deadline. Retry admission reserves its backoff plus the same 15,000 ms within the registered deadline. A stalled stream has no separate idle timer between chunks.
 
+One process-local circuit breaker is shared by sessions using the same validated
+provider, endpoint, and model. Three transport, timeout, or server failures in
+30 seconds open that route for 30 seconds. HTTP 429 retains retry pacing without
+counting toward the threshold. At cooldown expiry, one request probes the route;
+only settled success closes it. Open routes reject sends without consuming a
+wire attempt. Other CLI processes start with independent closed breakers.
+
+Validated structured output is saved at acceptance. A phase timeout can retain
+that output for remaining verification or a partial report. The session remains
+timed out, unsettled usage remains unknown, and no complete checkpoint advances.
+Conflicting output, invalid citations, and content-filter failures cannot salvage.
+
 The runtime blocks standalone `sessions.generate` before it contacts the
 provider. Review does not use it, and OpenCode 2.2.7 does not expose a retry
 hook for that call. If the prompt response is lost, the worker checks the
@@ -141,6 +153,40 @@ Run artifacts include:
 | `configuration.json`, `prompts.json`, `versions.json` | Non-secret model/settings, rendered discovery prompt and verification template, and source/config/prompt hashes. The verification template's marker is replaced with the discovery session's validated canonical JSON. |
 | `candidates.json`, `verifications.json`, `sessions.json` | Structured decisions, canonical phase JSON, and bounded accepted/rejected tool submissions with errors and explicit diagnostic truncation. |
 | `coverage.json`, `tool-trace.json`, `timing.json`, `usage.json`, `cleanup.json` | Unfinished work, tool reads and pending pages, phase timing, settled or unknown token usage, and host shutdown. |
+
+### Plan without model work
+
+```sh
+bun run review -- --plan --base main
+bun run src/cli.ts review --plan --repository owner/repo --pr 17
+```
+
+Planning resolves fixed SHAs and applies the same path, patch, and context limits
+as review. It emits one deterministic JSON object, with canonical array ordering,
+coverage decisions, matched force/noise rules, budget counts, policy diagnostics,
+and validated secret-free model routes. There is no UUID or timestamp. Missing
+route fields appear as `unconfigured`; model API keys are never required. Invalid
+supplied fields fail without echoing values. `--out` is invalid with `--plan`.
+No run directory or journal is created. PR planning requires read access and
+removes its disposable fixed repository on success or failure. Classification,
+including skip or incomplete material, exits 0. Input and transport errors exit 1.
+
+### Read history telemetry
+
+```sh
+bun run history -- telemetry
+bun run history -- telemetry --format text --since 2026-12-01
+```
+
+Telemetry scans all current frame-2 review journals without repair or pruning.
+JSON is the default. `--since` accepts an ISO calendar date (inclusive midnight
+UTC) or a timestamp with an explicit offset. The summary groups terminal states,
+exclusion/incomplete reasons, known token subtotals and missing-category counts,
+unknown usage sessions, observed steps, returned line spans, salvaged sessions,
+and breaker events. It retains evidence cap flags and estimates no prices.
+An absent store exits 0 with an empty summary and creates no files. Invalid dates,
+corrupt/conflicting frames, and unsupported versions exit 1. Incomplete tails
+remain diagnostics and cannot establish completed runs.
 
 ### Trace a failed or partial review
 

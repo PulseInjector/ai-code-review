@@ -3,7 +3,7 @@ import { deriveSkip } from "./coverage"
 import { writeFilesBefore } from "./budget"
 import type { PrReviewResult } from "./pr-contracts"
 import { join } from "node:path"
-import { canonicalizeCandidates, deriveReviewStatus, reviewResultSchema, type Candidate, type ReviewResult, type Verification } from "./contracts"
+import { canonicalizeCandidates, deriveKeepPublication, deriveReviewStatus, reviewResultSchema, type Candidate, type ReviewResult, type Verification } from "./contracts"
 import type { ContextManifest } from "./context"
 import type { DiscoveryVerificationResult } from "./discovery"
 import type { RuntimeResult } from "./runtime/contracts"
@@ -81,6 +81,7 @@ export function createRunArtifacts(options: {
   candidates?: Candidate[]
   verifications?: Verification[]
   promptVersions?: DiscoveryVerificationResult["versions"]
+  salvagedPartial?: boolean
   error?: { stage: ReviewResult["stageErrors"][number]["stage"]; message: string }
   programVersion: string
   sdkVersion: string
@@ -88,12 +89,13 @@ export function createRunArtifacts(options: {
 }): RunArtifacts {
   const { context, discovery, runId, durationMs } = options
   const runtime = discovery?.runtime ?? options.runtime
-  const issues = discovery?.issues ?? []
-  const acceptedKeepIds = new Set(discovery?.verifications
+  const retained = options.salvagedPartial ? deriveKeepPublication(options.candidates ?? [], options.verifications ?? []) : undefined
+  const issues = discovery?.issues ?? retained?.published ?? []
+  const acceptedKeepIds = new Set((discovery?.verifications ?? (options.salvagedPartial ? options.verifications : undefined) ?? [])
     .filter((verification) => verification.decision !== "unknown")
-    .map((verification) => verification.candidateId) ?? [])
+    .map((verification) => verification.candidateId))
   const unverifiedCandidateIds = discovery === undefined
-    ? (options.candidates ?? []).map(({ id }) => id)
+    ? (options.candidates ?? []).filter(({ id }) => !acceptedKeepIds.has(id)).map(({ id }) => id)
     : discovery.candidates.filter(({ id }) => !acceptedKeepIds.has(id)).map(({ id }) => id)
   const notes = [
     ...(context.status === "partial" ? ["Prepared snapshot has omitted paths."] : []),
@@ -117,7 +119,7 @@ export function createRunArtifacts(options: {
   if (runtime?.readBudget.exhausted || runtime?.readBudget.records.some(({ pending }) => pending) && incompletePaths.length === context.coverage.incompletePaths.length) incompletePaths.push({ path: "runtime/tool-pages", reason: "runtime-limit" })
   const excludedPaths = context.coverage.excludedPaths.filter(({ path }) => !incompletePaths.some((entry) => entry.path === path))
   const skip = options.error || discovery ? null : deriveSkip({ changedCount: context.changes.length, admittedCount: context.changes.filter(({ included }) => included).length, incompleteCount: incompletePaths.length })
-  const status: ReviewResult["status"] = options.error ? "failed" : skip ? "skipped"
+  const status: ReviewResult["status"] = options.salvagedPartial ? "partial" : options.error ? "failed" : skip ? "skipped"
     : deriveReviewStatus({ coverage: { incompletePaths, unverifiedCandidateIds, unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [] }, stageErrors }, runtime?.readBudget.records.filter(({ pending }) => pending).length ?? 0)
   const result = reviewResultSchema.parse({
     runId,
@@ -131,7 +133,7 @@ export function createRunArtifacts(options: {
       excludedPaths,
       incompletePaths,
       unverifiedCandidateIds,
-      unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? [],
+      unpublishedCandidateIds: discovery?.unreportedCandidateIds ?? retained?.unpublishedCandidateIds ?? [],
       notes: notes.map((note) => note.slice(0, 2_000)),
     },
     stageErrors,

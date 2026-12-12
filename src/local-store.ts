@@ -8,6 +8,7 @@ import { canonicalJson, hashJson } from "./canonical-json"
 import { historySessionsSchema, historyRuntimeEvidenceSchema, historyCandidateOccurrenceSchema, historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 import { redactFloor } from "./redact"
+import { aggregateUsage } from "./usage"
 
 const uuid = z.uuidv4()
 const repositorySchema = z.strictObject({ path: z.string().min(1) })
@@ -37,7 +38,7 @@ export type RunEvidence = z.infer<typeof runEvidenceSchema>
 export type JournalScope = { kind: "review" } | { kind: "eval"; batchId: string }
 export type StoreLocation = { readonly root: string; readonly forbiddenCheckouts: readonly string[] }
 export type Journal = { append(event: StoreEvent): Promise<{ digest: string; durability: "confirmed" }>; close(): Promise<void> }
-export type HistoryQuery = { kind: "runs"; limit?: number; runId?: string } | { kind: "batch"; batchId: string } | { kind: "batches"; suite?: "dev" | "acceptance"; limit?: number } | { kind: "acceptance" }
+export type HistoryQuery = { kind: "telemetry" } | { kind: "runs"; limit?: number; runId?: string } | { kind: "batch"; batchId: string } | { kind: "batches"; suite?: "dev" | "acceptance"; limit?: number } | { kind: "acceptance" }
 export type HistoryIssue = { path: string; code: "incomplete-tail" | "damaged-frame" | "unsupported-version" | "conflict"; line: number }
 export type HistorySnapshot = { records: StoreEvent[]; issues: HistoryIssue[]; redactions: { eventDigest: string; originalDigest: string }[]; digest: string; scannedShards: number }
 export type PruneOptions = { olderThanDays?: number; maxSizeBytes?: number; keepMin?: number; apply?: boolean }
@@ -245,9 +246,9 @@ export async function readHistory(input: { location: StoreLocation; query: Histo
   const journalRoot = join(location.root, "journals")
   await names(journalRoot)
   const paths: string[] = []
-  if (query.kind === "runs") {
-    if (query.runId !== undefined) uuid.parse(query.runId)
-    if (query.limit !== undefined) z.int().positive().parse(query.limit)
+  if (query.kind === "runs" || query.kind === "telemetry") {
+    if (query.kind === "runs" && query.runId !== undefined) uuid.parse(query.runId)
+    if (query.kind === "runs" && query.limit !== undefined) z.int().positive().parse(query.limit)
     const directory = join(journalRoot, "review")
     const inventory = await Promise.all((await names(directory)).filter((name) => shardName.test(name)).map(async (name) => ({ name, created: (await lstat(join(directory, name))).birthtimeMs })))
     inventory.sort((a, b) => b.name.slice(0, 16).localeCompare(a.name.slice(0, 16)) || b.created - a.created || b.name.localeCompare(a.name))
@@ -332,4 +333,42 @@ export async function pruneReviewHistory(input: { location: StoreLocation; optio
     if (result.deleted.length) await syncDirectory(directory)
   }
   return result
+}
+
+export function parseTelemetrySince(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const date = /^\d{4}-\d{2}-\d{2}$/u.test(value)
+  const parsed = (date ? z.iso.date() : z.iso.datetime({ offset: true })).safeParse(value)
+  if (!parsed.success) throw new Error("--since must be a valid ISO calendar date or timestamp with an explicit offset")
+  return Date.parse(date ? `${parsed.data}T00:00:00Z` : parsed.data)
+}
+
+export async function historyTelemetry(input: { location: StoreLocation; since?: string }) {
+  const since = parseTelemetrySince(input.since)
+  const snapshot = await readHistory({ location: input.location, query: { kind: "telemetry" } })
+  const events = snapshot.records.filter((event) => {
+    const at = event.kind === "run-started" ? event.at : event.kind === "run-finished" || event.kind === "run-failed-before-snapshot" ? event.evidence.at : undefined
+    return at !== undefined && (since === undefined || Date.parse(at) >= since)
+  })
+  const finished = events.flatMap((event) => event.kind === "run-finished" ? [event.evidence] : [])
+  const completedIds = new Set(snapshot.records.flatMap((event) => event.kind === "run-finished" || event.kind === "run-failed-before-snapshot" ? [event.evidence.runId] : []))
+  const countBy = (values: string[]) => Object.fromEntries([...new Set(values)].sort().map((key) => [key, values.filter((value) => value === key).length]))
+  const sessions = finished.flatMap(({ sessions }) => sessions)
+  const spans = finished.flatMap(({ runtimeEvidence }) => runtimeEvidence?.readBudget.records ?? [])
+  return {
+    runs: finished.length, terminalStates: countBy([...finished.map(({ result }) => result.status), ...events.flatMap((event) => event.kind === "run-failed-before-snapshot" ? ["failed-before-snapshot"] : [])]),
+    unfinishedRuns: events.filter((event) => event.kind === "run-started" && !completedIds.has(event.runId)).length,
+    exclusionReasons: countBy(finished.flatMap(({ result }) => result.coverage.excludedPaths.map(({ reason }) => reason))),
+    incompleteReasons: countBy(finished.flatMap(({ result }) => result.coverage.incompletePaths.map(({ reason }) => reason))),
+    usage: aggregateUsage(finished.map(({ result }) => result.usage)), unknownUsageSessions: sessions.filter(({ usage }) => usage.kind === "unknown").length,
+    steps: { known: sessions.reduce((sum, session) => sum + (session.steps?.count ?? 0), 0), unavailableSessions: sessions.filter((session) => session.steps?.count == null).length },
+    returnedLineSpans: { records: spans.filter(({ firstLine, lastLine }) => firstLine !== null && lastLine !== null).length,
+      lines: spans.reduce((sum, { firstLine, lastLine }) => sum + (firstLine !== null && lastLine !== null ? lastLine - firstLine + 1 : 0), 0),
+      unavailableRecords: spans.filter(({ firstLine }) => firstLine === null).length },
+    salvagedSessions: sessions.filter(({ salvage }) => salvage?.kind === "accepted").length,
+    breakerEvents: countBy(finished.flatMap(({ runtimeEvidence }) => runtimeEvidence?.breakerEvents.map(({ kind }) => kind) ?? [])),
+    cappedEvidence: { acceptedOutputs: finished.filter(({ runtimeEvidence }) => runtimeEvidence?.acceptedOutputsCapped).length,
+      breakerEvents: finished.filter(({ runtimeEvidence }) => runtimeEvidence?.breakerEventsCapped).length },
+    issues: snapshot.issues, scannedShards: snapshot.scannedShards,
+  }
 }

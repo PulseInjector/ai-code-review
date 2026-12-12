@@ -7,6 +7,7 @@ import { z } from "zod"
 import { prepareContext, type ScopePreparationOptions, type ContextManifest, type ReviewInput, type ReviewLimits } from "./context"
 import { buildDiscoveryPrompts, DiscoveryFailure, runDiscoveryAndVerification, validateSpecialistDiscovery, type DiscoveryVerificationResult, type DiscoveryWorker } from "./discovery"
 import type { Candidate, ReviewResult, Verification } from "./contracts"
+import { recoverableFailureCodes } from "./pr-contracts"
 import type { Failure, PhaseCheckpoint, PrReviewResult } from "./pr-contracts"
 import { BudgetExhaustedError, createBudget, systemClock, workerPhaseDeadlines, withinDeadline, writeFilesBefore, type ExecutionBudget } from "./budget"
 import type { ProgressEvent, ProgressSink } from "./progress"
@@ -210,6 +211,8 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       context,
       ...(discovery ? { discovery } : {}),
       runtime, candidates, promptVersions,
+      verifications: failureData?.verifications,
+      salvagedPartial: failureData !== undefined && recoverableFailureCodes.has(failureData.failure.code) && failureData.checkpoint.kind !== "none" && runtime?.sessions.some(({ salvage }) => salvage?.kind === "accepted"),
       runId,
       durationMs: Date.now() - started,
       ...(error ? { error } : {}),

@@ -435,7 +435,8 @@ test("verification batches receive occurrence IDs from the complete discovery se
       prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Batch candidates: {{PREVIOUS_PHASE_OUTPUT}}" }],
     })
     expect(result.status).toBe("complete")
-    expect(result).toMatchObject({ acceptedOutputs: [], acceptedOutputsCapped: false, breakerEvents: [], breakerEventsCapped: false })
+    expect(result).toMatchObject({ acceptedOutputsCapped: false, breakerEvents: [], breakerEventsCapped: false })
+    expect(result.acceptedOutputs).toHaveLength(3)
     expect(seen).toEqual([canonicalizeCandidates(candidates, snapshot).occurrences.slice(0, 4), canonicalizeCandidates(candidates, snapshot).occurrences.slice(4)])
     expect(seen[1]).toMatchObject([{ occurrenceId: expect.stringMatching(/-5$/u), modelId: "C-5" }])
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }

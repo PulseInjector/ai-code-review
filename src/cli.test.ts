@@ -101,7 +101,7 @@ test("help exits before reading credentials", async () => {
 test("local help marks repo, head, and output as optional", async () => {
   const result = await invoke("--help")
   expect(result.exitCode).toBe(0)
-  expect(result.stdout).toBe("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>]\n")
+  expect(result.stdout).toBe("usage: bun run src/cli.ts [--repo <path>] --base <revision> [--head <revision>] [--out <new-directory>] [--plan]\n")
 })
 
 test("invalid CLI input writes a sanitized error and no JSON summary", async () => {
@@ -236,3 +236,60 @@ for (const terminal of ["timed-out-review", "early-failure"] as const) {
     } finally { Date.now = now; await rm(scratch, { recursive: true, force: true }) }
   })
 }
+
+test("planning is deterministic, needs no model key, and creates no history or output", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-plan-"))
+  try {
+    const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "absent-store") }, outputs: string[] = []
+    const args = ["--plan", "--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha]
+    const deps = { env, stdout: (line: string) => outputs.push(line), stderr: () => {} }
+    expect(await dispatchCommand(args, deps)).toBe(0)
+    expect(await dispatchCommand(args, deps)).toBe(0)
+    expect(outputs[0]).toBe(outputs[1])
+    expect(JSON.parse(outputs[0]!)).toMatchObject({ snapshot: { baseSha: commits.baseSha, headSha: commits.defectSha }, models: { kind: "unconfigured", missing: ["REVIEW_MODEL_BASE_URL", "REVIEW_MODEL_ID"] }, skip: null })
+    expect(await readdir(scratch)).toEqual(["repo"])
+    expect(() => parseCommand([...args, "--out", join(scratch, "out")])).toThrow()
+    const errors: string[] = []
+    expect(await dispatchCommand(args, { ...deps, env: { REVIEW_MODEL_ID: "valid", REVIEW_MODEL_BASE_URL: "https://user:secret@provider.test" }, stderr: (line) => errors.push(line) })).toBe(1)
+    expect(errors.join()).not.toContain("secret")
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("telemetry validates dates and reads an empty store without creating it", async () => {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-telemetry-"))
+  try {
+    const outputs: string[] = [], errors: string[] = []
+    const deps = { env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "absent") }, stdout: (line: string) => outputs.push(line), stderr: (line: string) => errors.push(line) }
+    expect(await dispatchCommand(["history", "telemetry"], deps)).toBe(0)
+    expect(JSON.parse(outputs[0]!)).toMatchObject({ runs: 0, terminalStates: {}, unfinishedRuns: 0, salvagedSessions: 0, issues: [], usage: { kind: "known", evidence: "no-requests" } })
+    for (const value of ["2026-02-30", "2026-12-01T00:00:00", "yesterday", "2026-13-01"]) expect(await dispatchCommand(["history", "telemetry", "--since", value], deps)).toBe(1)
+    for (const value of ["2026-12-01", "2026-12-01T00:00:00-05:00"]) expect(await dispatchCommand(["history", "telemetry", "--format", "text", "--since", value], deps)).toBe(0)
+    expect(await readdir(scratch)).toEqual([])
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})
+
+test("PR planning disposes its fixed repository on success and analysis failure", async () => {
+  const { createBudget, systemClock } = await import("./budget")
+  const { planPullRequest } = await import("./planning")
+  const { createGitHubReader } = await import("./github")
+  const { gitShaSchema, digestSchema, repositoryNameSchema, repositoryIdSchema, prNumberSchema } = await import("./identity")
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-pr-plan-"))
+  try {
+    const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
+    let disposed = 0
+    const github = { ...createGitHubReader({ GITHUB_TOKEN: "injected-no-network" }),
+      capturePullRequest: async () => ({ identity: { repository: repositoryNameSchema.parse("o/r"), repositoryId: repositoryIdSchema.parse("1"), pr: prNumberSchema.parse(1) }, baseSha: gitShaSchema.parse(commits.baseSha), headSha: gitShaSchema.parse(commits.defectSha), observedAt: "2026-12-12T00:00:00Z", eligibility: { kind: "review" as const } }),
+      prepareFixedRepository: async () => ({ directory: repo, config: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 }, configSource: { kind: "product-default" as const, digest: digestSchema.parse("a".repeat(64)) }, dispose: async () => { disposed++ } }),
+    }
+    const command = parseCommand(["review", "--plan", "--repository", "o/r", "--pr", "1"])
+    expect(command.kind).toBe("plan-pr")
+    const outputs: string[] = []
+    expect(await dispatchCommand(["review", "--plan", "--repository", "o/r", "--pr", "1"], { env: {}, planDependencies: { github, budget: createBudget(systemClock, 600_000) }, stdout: (line) => outputs.push(line) })).toBe(0)
+    expect(disposed).toBe(1)
+    expect(JSON.parse(outputs[0]!)).toMatchObject({ snapshot: { headSha: commits.defectSha } })
+    await rm(repo, { recursive: true, force: true })
+    await expect(planPullRequest({ repository: "o/r", pr: 1, config: "review.config.json" }, { github, budget: createBudget(systemClock, 600_000) }, {})).rejects.toThrow()
+    expect(disposed).toBe(2)
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})

@@ -1,5 +1,7 @@
 -------------------- MODULE RequestPolicy --------------------
 EXTENDS Naturals, TLC
+\* Segment 6: CircuitBreaker.tla composes route admission/completion separately.
+\* These serial models retain the complete integer-second retry/deadline bounds.
 
 CONSTANTS MaxAttempts, ExpectedAttemptLimit, AdmissionSeconds, RequestSeconds,
           InitialRemaining, LaterRemaining, RetryAfterValues,

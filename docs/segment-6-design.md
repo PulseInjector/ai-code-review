@@ -1,8 +1,9 @@
 # Segment 6 design: review correctness, coverage, runtime reliability, and telemetry
 
-Status: C1 implemented on `feat/segment-6` with its required deterministic checks
-passing. C2 and full segment acceptance remain pending. This document defines
-the current implementation contracts.
+Status: C1 and C2 implementation are present on `feat/segment-6`. Local
+deterministic checks and separate provider-backed acceptance have passed. Hosted
+acceptance remains pending; Segment 7 is still gated on its review. This document
+defines the current implementation contracts.
 
 ## 1. Inherited baseline and proposed change
 
@@ -296,11 +297,12 @@ line does not prove that its complete source text reached the model. A line-limi
 record points to the first clipped line and stays pending until an untruncated
 read covers that same line; reading its successor cannot settle it.
 
-C1 reserves at most 24 `acceptedOutputs` and 256 `breakerEvents`, with explicit
-`acceptedOutputsCapped` and `breakerEventsCapped` flags (both false in C1).
+The runtime retains at most 24 `acceptedOutputs` (1 MiB of accepted text in
+aggregate) and 256 `breakerEvents`, with explicit `acceptedOutputsCapped` and
+`breakerEventsCapped` flags. Reaching the accepted-output cap disables salvage
+conservatively.
 Accepted salvage stores `textDigest`, referencing the accepted output instead of
-duplicating its text. Frame version 2 requires both flags. C2 implements the
-following acceptance and salvage behavior.
+duplicating its text. Frame version 2 requires both flags.
 
 Validated `review_submit_*` output is captured at acceptance and included in
 the next atomic progress record. On a phase deadline, salvage consumes only
@@ -441,6 +443,26 @@ Both `.agents/skills/verify-request-policy` and
 `scripts/check-request-policy-model.ts` must catch mutations that let 429 trip,
 allow two probes, count one failure twice, mix route keys, or bypass deadlines.
 Existing retry and deadline sensitivity checks remain.
+
+### Current acceptance status
+
+C2 implements the caller surface, accepted-output capture and timeout salvage,
+the shared route breaker, and current-frame telemetry without another schema
+version change. Local deterministic gates and provider-backed model/review smoke
+have separate evidence. Live fixed deletion and excluded-only reviews, a plan
+without model settings, and telemetry over live frame-2 records also passed.
+
+Hosted fixed-snapshot transport/cleanup, the hosted canonical version-4 comment
+round-trip, and the hosted review lifecycle have not been run for C2. They require
+the final product commit to be published and pinned by a caller workflow. A local
+commit does not satisfy S6-A2, S6-A4, or S6-A6's hosted evidence. Segment acceptance
+and the Segment 7 entry gate remain pending that evidence and its review.
+
+The original serial retry models retain their complete integer-second bounds.
+The added `CircuitBreaker.tla` checks a bounded two-failure prefix, three sessions,
+and two routes; real SDK and hook checks separately cover startup, classification,
+stream settlement, cancellation, retries, and deadline integration. Both skill
+paths expose the same canonical model directory through a relative symlink.
 
 ## 10. Rationale, rejected alternatives, and accepted tradeoffs
 

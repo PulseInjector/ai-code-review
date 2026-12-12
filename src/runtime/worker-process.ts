@@ -11,6 +11,7 @@ import {
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
 import { scaledRequestLimits, stageOffsets } from "../budget-policy"
+import { salvagePhase } from "./review-output"
 export { assertCleanSystemConfig } from "./isolation"
 
 export const RUNTIME_TIMEOUT_MS = 600_000
@@ -223,6 +224,19 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
         ...result,
         usage: unknownUsage("worker did not settle usage before the deadline"),
         cleanup: { ...result.cleanup, ...best?.cleanup, hostClosed: result.cleanup.hostClosed || best?.cleanup.hostClosed === true, forced: true },
+      }
+    }
+    if ((forced || analysisElapsed) && result.status === "timeout" && options.phaseValidation && !result.acceptedOutputsCapped) {
+      for (const receipt of result.acceptedOutputs ?? []) {
+        const submission = result.submissions.find(({ sessionId }) => sessionId === receipt.sessionId)
+        if (!submission || result.sessions.some(({ sessionID }) => sessionID === receipt.sessionId)) continue
+        const phase = submission.name === "discover" || specialistSessionNameSchema.safeParse(submission.name).success ? "discover"
+          : submission.name.startsWith("verify") ? "verify" : submission.name.startsWith("recheck-") ? "recheck" : undefined
+        if (phase !== receipt.phase) continue
+        result.sessions.push(salvagePhase({ name: submission.name, sessionID: receipt.sessionId, status: "timeout",
+          code: phase === "discover" ? "discovery-timeout" : "verification-timeout", error: "worker exceeded the phase deadline after accepted output",
+          usage: unknownUsage("worker did not settle this session before its deadline") }, result,
+        { promptDigest: receipt.promptDigest, snapshot: options.phaseValidation.snapshot, phase, candidateIds: receipt.candidateIds }))
       }
     }
     await withinDeadline(() => metadata, deadlines.finalEpochMs, clock)
