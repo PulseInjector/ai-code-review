@@ -79,6 +79,9 @@ nothing and removes that workspace after success or failure. `--out` is invalid
 with `--plan`. A plan exits `0` after successful classification, including
 `skipped` or explicitly incomplete material. Invalid inputs, an unresolvable
 snapshot, or a failed snapshot transport exit `1`.
+PR planning returns a zero-work skip for fork, closed, or draft PRs before any
+repository fetch. Eligible PR plans classify the full fixed snapshot without
+loading incremental checkpoints or due rechecks.
 
 ### 2.2 Review and history output
 
@@ -334,7 +337,8 @@ non-tripping. Other classes do not trip.
 An open breaker rejects new sends without consuming a wire attempt. Already
 admitted requests may settle. At cooldown expiry, one session atomically owns
 a half-open probe. A successfully settled probe closes the breaker. A qualifying
-probe failure reopens it. A non-tripping probe failure releases the probe and
+probe failure reopens it. Late failures from other sessions preserve an active
+probe and its ownership. A non-tripping probe failure releases the probe and
 retains a bounded cooldown without adding failure evidence. A cancelled probe
 cannot retain ownership. Every send still satisfies its own phase deadline,
 retry delay, and three-attempt cap. HTTP headers alone cannot close the breaker.
@@ -441,7 +445,9 @@ Both `.agents/skills/verify-request-policy` and
 `.claude/skills/verify-request-policy` receive the same `RequestPolicy.tla`,
 `ConcurrentSessions.tla`, configuration, and skill changes.
 `scripts/check-request-policy-model.ts` must catch mutations that let 429 trip,
-allow two probes, count one failure twice, mix route keys, or bypass deadlines.
+allow two probes, count one failure twice, mix route keys, bypass deadlines,
+or let a late non-probe failure evict an active probe. Each breaker mutation
+must report its specific violated safety field.
 Existing retry and deadline sensitivity checks remain.
 
 ### Current acceptance status

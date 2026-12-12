@@ -20,7 +20,8 @@ import {
 } from "./contracts"
 import { validateDiscoveryText, validateVerificationText } from "../phase-validation"
 import type { Candidate } from "../contracts"
-import { acceptedPhaseText, salvagePhase, collectReviewOutput, createReviewOutput, reviewOutputTool, type ReviewPhase } from "./review-output"
+import { acceptedPhaseText, salvagePhase, terminalRequestFailure, collectReviewOutput, createReviewOutput, reviewOutputTool, type ReviewPhase } from "./review-output"
+import { aggregateUsage } from "../usage"
 
 export type RuntimeHost = Pick<OpenCode.Interface, "sessions" | "message" | "events" | "model" | "close">
 export function resolvePhasePrompt(prompt: string, previousOutput?: string): string {
@@ -342,11 +343,18 @@ export async function runRuntime(
   let outcome: RuntimeResult | undefined
   let policy: RequestPolicy | undefined
   let reviewOutput: ReturnType<typeof createReviewOutput> | undefined
+  const metering = createMetering()
+  const activeSessions = new Set<string>()
+  let activePhases = 0
   const outputEvidence = () => reviewOutput?.evidence() ?? { acceptedOutputs: [], acceptedOutputsCapped: false }
   const emitProgress = () => {
     const checkpoint = { sessions: [...sessions], readBudget: budget, cleanup: { ...cleanup }, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, ...outputEvidence(), ...policy?.evidence(), phaseDeadlines: { ...echoedDeadlines } }
     if (outcome) onProgress({ kind: "terminal", record: { ...outcome, ...checkpoint } })
-    else onProgress({ kind: "running", record: { ...checkpoint, usage: unknownUsage("active session usage is not settled") } })
+    else {
+      const activeUsages = [...activeSessions].map((id) => metering.unsettledUsage(id, "active session usage is not settled"))
+      if (activePhases > activeSessions.size || activeUsages.length === 0) activeUsages.push(unknownUsage("active session usage is not settled"))
+      onProgress({ kind: "running", record: { ...checkpoint, usage: aggregateUsage([...sessions.map(({ usage }) => usage), ...activeUsages]) } })
+    }
   }
   let phaseActive = false
   const interruptDiscovery = () => discoveryController.abort("discovery-timeout")
@@ -367,7 +375,6 @@ export async function runRuntime(
   })
   try {
     if (!process.env.OPENAI_API_KEY?.trim()) throw new RuntimeClassifiedError("model-auth", "model API key must be nonempty")
-    const metering = createMetering()
     policy = createRequestPolicyPlugin({
       ledger,
       onChange: emitProgress,
@@ -432,54 +439,61 @@ export async function runRuntime(
         batch ? Date.now() + limits.batchMs : deadline)
       const phase: PhaseState = { phase: kind, deadlineEpochMs: activeDeadline }
       phaseState = phase
+      activePhases++
       emitProgress()
       phaseActive = true
       const phaseStarted = Date.now()
       let registeredSessionId: string | undefined
-      const attempted = await withinDeadline((deadlineSignal) => runSession({ host: host!, input, prompt, metering,
-        signal: AbortSignal.any([controller.signal, deadlineSignal, ...(kind === "discovery" ? [discoveryController.signal] : [])]), stopped: () => stopped,
-        phase, policy: policy!, reviewOutput: reviewOutput!, reviewPhase, eventBus: eventBus!, maxSteps: kind === "discovery" && input.discovery?.plan.kind === "monolithic" ? input.discovery.plan.maxSteps : 12,
-        registerSession: (sessionId) => { registeredSessionId = sessionId; submissions.push({ name: prompt.name, sessionId, submission: { kind: "not-submitted" } }); emitProgress() },
-        reportSubmission: (sessionId, value) => { const registration = submissions.find((item) => item.sessionId === sessionId); if (!registration) throw new Error("unregistered prompt submission"); registration.submission = value; emitProgress() } }), activeDeadline)
-      let result: PhaseResult = attempted.kind === "completed" ? attempted.value : {
-        name: prompt.name, status: "timeout", code: stageTimeoutCode(kind),
-        sessionID: registeredSessionId,
-        error: "the session exceeded its batch or stage deadline", usage: registeredSessionId === undefined ? unknownUsage("session did not settle before its deadline") : metering.unsettledUsage(registeredSessionId, "session did not settle before its deadline"),
-      }
-      if (result.status === "complete") {
-        const { text, ...phase } = result
-        try {
-          const checked = await withinDeadline(async () => {
-            if (reviewPhase?.name === "discover") { const candidates = await validateDiscoveryText(text, validation, input.materialDirectory); if (prompt.name === "discover") discovered = candidates }
-            if (reviewPhase?.name === "verify") await validateVerificationText(text, reviewPhase.candidates, validation, input.materialDirectory)
-            if (reviewPhase?.name === "recheck") await validateRecheckValue(JSON.parse(text), reviewPhase.due, reviewPhase.snapshot, validation, input.materialDirectory)
-          }, activeDeadline)
-          if (checked.kind === "timed-out" || Date.now() >= activeDeadline) result = { ...phase, status: "timeout", code: stageTimeoutCode(kind), error: "result validation exceeded its deadline" }
-        } catch (error) {
-          const message = boundedErrorText(error)
-          result = { ...phase, status: "failed", code: validationFailureCode(message), error: message, rawText: text }
+      try {
+        const attempted = await withinDeadline((deadlineSignal) => runSession({ host: host!, input, prompt, metering,
+          signal: AbortSignal.any([controller.signal, deadlineSignal, ...(kind === "discovery" ? [discoveryController.signal] : [])]), stopped: () => stopped,
+          phase, policy: policy!, reviewOutput: reviewOutput!, reviewPhase, eventBus: eventBus!, maxSteps: kind === "discovery" && input.discovery?.plan.kind === "monolithic" ? input.discovery.plan.maxSteps : 12,
+          registerSession: (sessionId) => { registeredSessionId = sessionId; activeSessions.add(sessionId); submissions.push({ name: prompt.name, sessionId, submission: { kind: "not-submitted" } }); emitProgress() },
+          reportSubmission: (sessionId, value) => { const registration = submissions.find((item) => item.sessionId === sessionId); if (!registration) throw new Error("unregistered prompt submission"); registration.submission = value; emitProgress() } }), activeDeadline)
+        let result: PhaseResult = attempted.kind === "completed" ? attempted.value : {
+          name: prompt.name, status: "timeout", code: stageTimeoutCode(kind),
+          sessionID: registeredSessionId,
+          error: "the session exceeded its batch or stage deadline", usage: registeredSessionId === undefined ? unknownUsage("session did not settle before its deadline") : metering.unsettledUsage(registeredSessionId, "session did not settle before its deadline"),
         }
-      }
-      if (reviewPhase) {
-        const rejection = result.sessionID && reviewOutput!.failures.get(result.sessionID)
-        if (rejection && (result.status === "timeout" || result.status === "complete")) {
-          const { text: _text, ...evidence } = result.status === "complete" ? result : { ...result, text: undefined }
-          result = { ...evidence, status: "failed", code: validationFailureCode(rejection), error: rejection }
+        if (result.status === "complete") {
+          const { text, ...phase } = result
+          try {
+            const checked = await withinDeadline(async () => {
+              if (reviewPhase?.name === "discover") { const candidates = await validateDiscoveryText(text, validation, input.materialDirectory); if (prompt.name === "discover") discovered = candidates }
+              if (reviewPhase?.name === "verify") await validateVerificationText(text, reviewPhase.candidates, validation, input.materialDirectory)
+              if (reviewPhase?.name === "recheck") await validateRecheckValue(JSON.parse(text), reviewPhase.due, reviewPhase.snapshot, validation, input.materialDirectory)
+            }, activeDeadline)
+            if (checked.kind === "timed-out" || Date.now() >= activeDeadline) result = { ...phase, status: "timeout", code: stageTimeoutCode(kind), error: "result validation exceeded its deadline" }
+          } catch (error) {
+            const message = boundedErrorText(error)
+            result = { ...phase, status: "failed", code: validationFailureCode(message), error: message, rawText: text }
+          }
         }
-        result = salvagePhase(result, { ...outputEvidence(), submissions }, { promptDigest: hashText(prompt.text), snapshot: validation.snapshot,
-          phase: reviewPhase.name, candidateIds: reviewPhase.name === "verify" ? reviewPhase.candidates.map(({ id }) => id)
-            : reviewPhase.name === "recheck" ? reviewPhase.due.map(({ id }) => id) : [] })
-        const text = acceptedPhaseText(result, outputEvidence())
-        if (text && reviewPhase.name === "discover" && prompt.name === "discover") discovered = discoveryOutputSchema.parse(JSON.parse(text)).candidates
+        if (reviewPhase) {
+          const rejection = result.sessionID && reviewOutput!.failures.get(result.sessionID)
+          const terminalCode = result.sessionID ? terminalRequestFailure(result.sessionID, ledger.records) : undefined
+          if ((rejection || terminalCode) && (result.status === "timeout" || result.status === "complete")) {
+            const { text: _text, ...evidence } = result.status === "complete" ? result : { ...result, text: undefined }
+            result = { ...evidence, status: "failed", code: terminalCode ?? validationFailureCode(rejection!), error: rejection ?? "the model request recorded a terminal failure" }
+          }
+          result = salvagePhase(result, { ...outputEvidence(), submissions }, { promptDigest: hashText(prompt.text), snapshot: validation.snapshot,
+            phase: reviewPhase.name, candidateIds: reviewPhase.name === "verify" ? reviewPhase.candidates.map(({ id }) => id)
+              : reviewPhase.name === "recheck" ? reviewPhase.due.map(({ id }) => id) : [] })
+          const text = acceptedPhaseText(result, outputEvidence())
+          if (text && reviewPhase.name === "discover" && prompt.name === "discover") discovered = discoveryOutputSchema.parse(JSON.parse(text)).candidates
+        }
+        if (result.status !== "complete" && (!specialistSessionNameSchema.safeParse(prompt.name).success ? !recoverableFailureCodes.has(result.code) : ["model-auth", "model-config", "model-refusal"].includes(result.code))) {
+          fatal = true
+          discoveryController.abort("fatal-discovery")
+        }
+        sessions.push({ ...result, steps: result.steps ?? { count: null, source: "unavailable" }, salvage: result.salvage ?? { kind: "none" }, modelId: input.routing[kind === "discovery" ? "discovery" : "verification"].id, sessionRole: prompt.name, durationMs: Date.now() - phaseStarted })
+        return result
+      } finally {
+        activePhases--
+        phaseActive = activePhases > 0
+        if (registeredSessionId) activeSessions.delete(registeredSessionId)
+        emitProgress()
       }
-      phaseActive = false
-      if (result.status !== "complete" && (!specialistSessionNameSchema.safeParse(prompt.name).success ? !recoverableFailureCodes.has(result.code) : ["model-auth", "model-config", "model-refusal"].includes(result.code))) {
-        fatal = true
-        discoveryController.abort("fatal-discovery")
-      }
-      sessions.push({ ...result, steps: result.steps ?? { count: null, source: "unavailable" }, salvage: result.salvage ?? { kind: "none" }, modelId: input.routing[kind === "discovery" ? "discovery" : "verification"].id, sessionRole: prompt.name, durationMs: Date.now() - phaseStarted })
-      emitProgress()
-      return result
     }
     const oldBatches = batchesOfFour(input.recheck?.due ?? [])
     let oldIndex = 0
@@ -553,7 +567,7 @@ export async function runRuntime(
         status: timedOut ? "timeout" : stopped,
         error: timedOut ? "the analysis stop was reached before every phase could run" : "runtime stopped before all sessions completed",
         code: timedOut ? discoveryUnavailable ? "discovery-timeout" : "verification-timeout" : budget.exhausted ? "read-budget" : "run-interrupted",
-        sessions, usage: unknownUsage("remaining sessions were not run"), readBudget: budget, cleanup,
+        sessions, usage: sumUsage(sessions), readBudget: budget, cleanup,
         checkpointSequence: ++checkpointSequence, submissions, requests: ledger, ...outputEvidence(), ...policy?.evidence(), phaseDeadlines: echoedDeadlines,
       }
     }

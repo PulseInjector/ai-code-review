@@ -142,6 +142,8 @@ bun run src/cli.ts review --plan --repository owner/repo --pr 17
 Planning writes deterministic JSON with coverage decisions, rules, budgets,
 and secret-free model routes. It writes no history and rejects `--out`.
 Missing routes appear as `unconfigured`; supplied invalid routes fail.
+PR plans skip fork, closed, and draft PRs before fetching material. Eligible PR
+plans classify the full fixed snapshot without incremental checkpoints or due rechecks.
 
 Read [ENVIRONMENT.md](ENVIRONMENT.md) for output files, limits, model setup,
 history permissions, and failure recovery. From another target repository,

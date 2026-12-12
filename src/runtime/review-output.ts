@@ -9,7 +9,8 @@ import { recheckOutputSchema, validateRecheckValue } from "../rechecks"
 import type { Finding } from "../finding"
 import type { Snapshot } from "../contracts"
 import { hashText } from "../canonical-json"
-import type { PhaseResult, RuntimeResult } from "./contracts"
+import type { PhaseResult, RuntimeResult, RequestRecord } from "./contracts"
+import type { Failure } from "../pr-contracts"
 
 const definitions = {
   discover: { name: "review_submit_discovery", schema: discoveryOutputSchema },
@@ -126,8 +127,11 @@ export function salvagePhase(result: PhaseResult, runtime: Pick<RuntimeResult, "
   const { salvage: _prior, ...base } = result
   result = base
   if (!result.sessionID || runtime.acceptedOutputsCapped) return result
-  const registration = runtime.submissions.find(({ sessionId }) => sessionId === result.sessionID)?.submission
-  if (!registration || registration.kind === "not-submitted" || registration.promptDigest !== expected.promptDigest) return result
+  const registrations = runtime.submissions.filter(({ sessionId }) => sessionId === result.sessionID)
+  const registration = registrations[0]
+  if (registrations.length !== 1 || !registration || registration.name !== result.name ||
+    (registration.submission.kind !== "submitting" && registration.submission.kind !== "accepted") ||
+    registration.submission.sessionId !== result.sessionID || registration.submission.promptDigest !== expected.promptDigest) return result
   const records = (runtime.acceptedOutputs ?? []).filter(({ sessionId }) => sessionId === result.sessionID)
   if (!records.length || records.some((record) => record.promptDigest !== expected.promptDigest || record.phase !== expected.phase ||
     JSON.stringify(record.snapshot) !== JSON.stringify(expected.snapshot) || JSON.stringify(record.candidateIds) !== JSON.stringify(expected.candidateIds))) return result
@@ -137,6 +141,45 @@ export function salvagePhase(result: PhaseResult, runtime: Pick<RuntimeResult, "
   const text = records[0]!.text
   return { ...result, salvage: { kind: "accepted", sessionId: result.sessionID, promptDigest: expected.promptDigest,
     snapshot: expected.snapshot, candidateIds: expected.candidateIds, callIds: records.map(({ callId }) => callId), textDigest: hashText(text) } }
+}
+
+export function terminalRequestFailure(sessionId: string, records: RequestRecord[]): Failure["code"] | undefined {
+  for (const record of records) {
+    if (record.sessionId !== sessionId) continue
+    if (record.failureClass === "content-filter") return "model-refusal"
+    if (record.failureClass === "auth" || record.failureClass === "quota") return "model-auth"
+    if (record.failureClass === "invalid-request") return "model-format"
+  }
+  return undefined
+}
+
+// The parent verifies the worker's existing receipt; it never creates a new
+// receipt from untrusted accepted-output text.
+export function verifySalvagedPhase(session: PhaseResult, runtime: Pick<RuntimeResult, "acceptedOutputs" | "acceptedOutputsCapped" | "submissions" | "requests">,
+  expected: Parameters<typeof salvagePhase>[2]): string | undefined {
+  if (session.status === "complete") return session.text
+  if (session.status !== "timeout" || session.salvage?.kind !== "accepted") return undefined
+  const salvage = session.salvage
+  const registrations = runtime.submissions.filter(({ sessionId }) => sessionId === session.sessionID)
+  const registration = registrations[0]
+  const records = (runtime.acceptedOutputs ?? []).filter(({ sessionId }) => sessionId === session.sessionID)
+  if (!session.sessionID || session.sessionID !== salvage.sessionId || runtime.acceptedOutputsCapped ||
+    registrations.length !== 1 || !registration || registration.name !== session.name ||
+    (registration.submission.kind !== "submitting" && registration.submission.kind !== "accepted") ||
+    registration.submission.sessionId !== session.sessionID || registration.submission.promptDigest !== expected.promptDigest ||
+    terminalRequestFailure(salvage.sessionId, runtime.requests.records) ||
+    salvage.promptDigest !== expected.promptDigest ||
+    JSON.stringify(salvage.snapshot) !== JSON.stringify(expected.snapshot) ||
+    JSON.stringify(salvage.candidateIds) !== JSON.stringify(expected.candidateIds) ||
+    !salvage.callIds.length || new Set(salvage.callIds).size !== salvage.callIds.length ||
+    records.length !== salvage.callIds.length || new Set(records.map(({ callId }) => callId)).size !== records.length ||
+    new Set(records.map(({ text }) => text)).size !== 1 || records.some((record) => !salvage.callIds.includes(record.callId) ||
+      record.promptDigest !== expected.promptDigest || record.phase !== expected.phase ||
+      JSON.stringify(record.snapshot) !== JSON.stringify(expected.snapshot) ||
+      JSON.stringify(record.candidateIds) !== JSON.stringify(expected.candidateIds) || hashText(record.text) !== salvage.textDigest)) {
+    throw new Error("accepted salvage receipt failed integrity verification")
+  }
+  return records[0]!.text
 }
 
 export function acceptedPhaseText(session: PhaseResult | undefined, runtime: Pick<RuntimeResult, "acceptedOutputs">): string | undefined {

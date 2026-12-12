@@ -82,6 +82,7 @@ export function createRunArtifacts(options: {
   verifications?: Verification[]
   promptVersions?: DiscoveryVerificationResult["versions"]
   salvagedPartial?: boolean
+  merge?: DiscoveryVerificationResult["merge"]
   error?: { stage: ReviewResult["stageErrors"][number]["stage"]; message: string }
   programVersion: string
   sdkVersion: string
@@ -89,6 +90,7 @@ export function createRunArtifacts(options: {
 }): RunArtifacts {
   const { context, discovery, runId, durationMs } = options
   const runtime = discovery?.runtime ?? options.runtime
+  const merge = discovery?.merge ?? options.merge
   const retained = options.salvagedPartial ? deriveKeepPublication(options.candidates ?? [], options.verifications ?? []) : undefined
   const issues = discovery?.issues ?? retained?.published ?? []
   const acceptedKeepIds = new Set((discovery?.verifications ?? (options.salvagedPartial ? options.verifications : undefined) ?? [])
@@ -102,8 +104,8 @@ export function createRunArtifacts(options: {
     ...context.coverage.incompletePaths.map(({ path, reason }) => `${path}: ${reason}.`),
     ...(discovery?.unknownCandidateIds.length ? [`Verification was inconclusive for: ${discovery.unknownCandidateIds.join(", ")}.`] : []),
     ...(discovery?.unreportedCandidateIds.length ? [`Verified findings exceeded the publication limit: ${discovery.unreportedCandidateIds.join(", ")}.`] : []),
-    ...(discovery?.merge?.incompleteRoles.map(({ role, cause }) => `Specialist ${role} was incomplete: ${cause}.`) ?? []),
-    ...(discovery?.merge?.dispositions.some(({ kind }) => kind === "candidate-cap") ? ["Specialist discovery exceeded the eight-candidate admission cap."] : []),
+    ...(merge?.incompleteRoles.map(({ role, cause }) => `Specialist ${role} was incomplete: ${cause}.`) ?? []),
+    ...(merge?.dispositions.some(({ kind }) => kind === "candidate-cap") ? ["Specialist discovery exceeded the eight-candidate admission cap."] : []),
     ...(runtime?.readBudget.records.filter((record) => record.pending).map((record) => `Uncovered tool request: ${record.tool} ${record.path}${record.nextOffset ? `; next offset ${record.nextOffset}` : ""}.`) ?? []),
     ...(runtime?.readBudget.exhausted ? ["The tool read budget was exhausted."] : []),
   ]
@@ -115,7 +117,7 @@ export function createRunArtifacts(options: {
     const path = context.files.find((file) => record.path.endsWith(`/${file.side}/${file.path}`))?.path
     if (path && !incompletePaths.some((entry) => entry.path === path)) incompletePaths.push({ path, reason: "runtime-limit" })
   }
-  if (discovery?.merge?.incompleteRoles.length || discovery?.merge?.dispositions.some(({ kind }) => kind === "candidate-cap")) incompletePaths.push({ path: "runtime/discovery", reason: "unfinished" })
+  if (merge?.incompleteRoles.length || merge?.dispositions.some(({ kind }) => kind === "candidate-cap")) incompletePaths.push({ path: "runtime/discovery", reason: "unfinished" })
   if (runtime?.readBudget.exhausted || runtime?.readBudget.records.some(({ pending }) => pending) && incompletePaths.length === context.coverage.incompletePaths.length) incompletePaths.push({ path: "runtime/tool-pages", reason: "runtime-limit" })
   const excludedPaths = context.coverage.excludedPaths.filter(({ path }) => !incompletePaths.some((entry) => entry.path === path))
   const skip = options.error || discovery ? null : deriveSkip({ changedCount: context.changes.length, admittedCount: context.changes.filter(({ included }) => included).length, incompleteCount: incompletePaths.length })
@@ -151,7 +153,7 @@ export function createRunArtifacts(options: {
 }
 
 export async function writeRunArtifacts(runDirectory: string, result: ReviewResult | PrReviewResult, options: {
-  discovery?: DiscoveryVerificationResult; runtime?: RuntimeResult; candidates?: Candidate[]; verifications?: Verification[];
+  discovery?: DiscoveryVerificationResult; runtime?: RuntimeResult; candidates?: Candidate[]; verifications?: Verification[]; merge?: DiscoveryVerificationResult["merge"];
   timing: { startedAt: string; deadline: string; preparationMs: number; analysisMs: number; attemptStartedAt?: string }
   finalDeadline: number
   files: Array<[string, string]>
@@ -172,9 +174,9 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     ["coverage.json", `${JSON.stringify(result.coverage, null, 2)}\n`],
     ["timing.json", `${JSON.stringify({ ...options.timing, durationMs: result.durationMs, wallMs: result.durationMs, sessionWorkMs: runtime?.sessions.reduce((sum, session) => sum + (session.durationMs ?? 0), 0) ?? 0, phases: runtime?.sessions.map(({ name, durationMs }) => ({ name, durationMs: durationMs ?? null })) ?? [] }, null, 2)}\n`],
     ["versions.json", `${JSON.stringify(result.versions, null, 2)}\n`],
-    ["discovery-merge.json", `${JSON.stringify(options.discovery?.merge ?? null, null, 2)}\n`],
+    ["discovery-merge.json", `${JSON.stringify(options.discovery?.merge ?? options.merge ?? null, null, 2)}\n`],
     ["candidates.json", `${JSON.stringify(options.discovery?.candidates ?? options.candidates ?? [], null, 2)}\n`],
-    ["candidate-identities.json", `${JSON.stringify(canonicalizeCandidates(options.discovery?.merge?.rawCandidates ?? options.discovery?.candidates ?? options.candidates ?? [], result.snapshot).occurrences, null, 2)}\n`],
+    ["candidate-identities.json", `${JSON.stringify(canonicalizeCandidates((options.discovery?.merge ?? options.merge)?.rawCandidates ?? options.discovery?.candidates ?? options.candidates ?? [], result.snapshot).occurrences, null, 2)}\n`],
     ["verifications.json", `${JSON.stringify(options.discovery?.verifications ?? options.verifications ?? [], null, 2)}\n`],
     ["tool-trace.json", `${JSON.stringify({ ...(runtime?.readBudget ?? { records: [], unavailable: true }), discoveryReadBytes, verificationReadBytes, ...requestEvidence }, null, 2)}\n`],
     // The request ledger is trace evidence: no request that reached the policy hooks is dropped,

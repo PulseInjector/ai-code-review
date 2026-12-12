@@ -366,3 +366,23 @@ test("Control B freezes and executes three policies with separate physical runs 
     expect(restored.byArm.monolithic.recall.denominator).toBe(3)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
+
+test("verification timeout preserves specialist merge and candidate-cap evidence in evaluation history", async () => {
+  const { specialistTimeoutWorker } = await import("./fixtures/specialist-timeout")
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-failed-merge-"))
+  try {
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "merge-key" }
+    const out = join(scratch, "batch")
+    const summary = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out, selection: { kind: "case", id: "dev-null:defect" } }, { env, review: (input, options) => runReview(input, { ...options, discovery: { kind: "forced-specialists" }, runWorker: specialistTimeoutWorker }) })
+    await rm(out, { recursive: true })
+    const data = await readEvaluation(summary.batchId, await resolveStoreLocation({ env, forbiddenCheckouts: [] }))
+    expect(data.observations).toHaveLength(3)
+    for (const observation of data.observations) {
+      expect(observation.status).toBe("budget-truncated")
+      expect(observation.candidateCap).toHaveLength(2)
+      expect(observation.candidates).toHaveLength(8)
+      const evidence = z.object({ "discovery-merge.json": z.object({ rawCandidates: z.array(z.unknown()) }) }).parse(observation.evidence)
+      expect(evidence["discovery-merge.json"].rawCandidates).toHaveLength(18)
+    }
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+}, 30_000)

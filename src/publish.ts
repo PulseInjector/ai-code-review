@@ -13,7 +13,7 @@ import { assertCommentCapacity, canRebuildOwnedComment, CommentCapacityError, ca
 import { GitHubError, type CommentObservation, type GitHubPublisher, type ProductComment, type PullRequestCapture } from "./github"
 import { admitHandoff, type AdmittedRun, type Admission, type ExpectedPublication } from "./handoff"
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha, type Sha256 } from "./identity"
-import { actionsExecutionSchema, identitySchema, recoverableFailureCodes, type ActionsExecution, type Failure } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, isRedPartialFailureCode, type ActionsExecution, type Failure } from "./pr-contracts"
 import type { ProgressSink } from "./progress"
 import { parseFeedback } from "./feedback"
 
@@ -515,7 +515,7 @@ export async function publishReview(command: PublishCommand, deps: PublishDepend
   }
   if (publication.kind === "failed" || publication.kind === "rejected") publication = { ...publication, failure: { ...publication.failure, message: sanitizePublicationText(publication.failure.message).slice(0, 2_000) } }
   let exitCode: 0 | 1 = publication.kind === "rejected" || publication.kind === "failed" || admission?.kind === "missing" ? 1 : 0
-  if (admission?.kind === "valid" && (admission.run.outcome.kind === "failed" || admission.run.outcome.kind === "reviewed" && admission.run.outcome.result.stageErrors.some((error) => recoverableFailureCodes.has(error.code) && error.code !== "read-budget" && error.code !== "request-budget"))) exitCode = 1
+  if (admission?.kind === "valid" && (admission.run.outcome.kind === "failed" || admission.run.outcome.kind === "reviewed" && admission.run.outcome.result.stageErrors.some((error) => isRedPartialFailureCode(error.code)))) exitCode = 1
   if (publication.kind === "retained") exitCode = 0
   const result: PublishCommandOutcome = { publication, runUrl: execution.runUrl, commentId: publication.kind === "published" ? publication.commentId : evidence.observedCommentId, evidenceDirectory, exitCode }
   const json = sanitizeEvidence({ ...evidence, publication, runUrl: execution.runUrl })

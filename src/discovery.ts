@@ -1,6 +1,6 @@
 import { hashText } from "./canonical-json"
 import { resolvePhasePrompt } from "./runtime/opencode-v227"
-import { acceptedPhaseText, salvagePhase } from "./runtime/review-output"
+import { verifySalvagedPhase } from "./runtime/review-output"
 import { planDiscovery, mergeDiscovery, SPECIALISTS, specialistSessionName, type DiscoveryPolicy, type DiscoveryMerge, type SpecialistObservation } from "./orchestration"
 import { hashPromptTemplates, hashSpecialistRegistry } from "./product-identity"
 import { createHash } from "node:crypto"
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url"
 import type { ContextManifest } from "./context"
 import { canonicalizeCandidates, deriveKeepPublication, type Candidate, type Verification } from "./contracts"
 import type { Failure } from "./pr-contracts"
-import { phaseCheckpointSchema, type PhaseCheckpoint } from "./pr-contracts"
+import { phaseCheckpointSchema, recoverableFailureCodes, type PhaseCheckpoint } from "./pr-contracts"
 import { withinDeadline } from "./budget"
 import { loadModelConfiguration, runIsolatedWorker, RUNTIME_TIMEOUT_MS, type WorkerOptions } from "./runtime/worker-process"
 import { defaultReadLimits, runtimeResultSchema, type PhaseDeadlines, type PhaseValidation, type RuntimeResult } from "./runtime/contracts"
@@ -21,11 +21,7 @@ const discoverPromptPath = fileURLToPath(new URL("../prompts/discover.md", impor
 const verifyPromptPath = fileURLToPath(new URL("../prompts/verify.md", import.meta.url))
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex")
 
-function acceptedText(session: Parameters<typeof salvagePhase>[0], runtime: RuntimeResult, expected: Parameters<typeof salvagePhase>[2]) {
-  const checked = salvagePhase(session, runtime, expected)
-  if (session.status === "timeout" && checked.status === "failed") throw new Error(checked.error)
-  return acceptedPhaseText(checked, runtime)
-}
+const acceptedText = verifySalvagedPhase
 
 export type VerifiedIssue = { candidate: Candidate; verification: Extract<Verification, { decision: "keep" }> }
 export type DiscoveryVerificationResult = {
@@ -57,6 +53,7 @@ export class DiscoveryFailure extends Error {
     readonly failure: Failure,
     readonly checkpoint: PhaseCheckpoint,
     readonly rechecks: ValidatedRecheck[] = [],
+    readonly merge?: DiscoveryMerge,
   ) {
     super(message)
   }
@@ -259,33 +256,39 @@ export async function runDiscoveryAndVerification(options: {
       for (const identity of identities) remaining.set(identity.modelId, [...remaining.get(identity.modelId) ?? [], identity])
       const batchIdentities = candidateBatches.map((batch) => batch.map(({ id }) => remaining.get(id)?.shift()))
       let acceptedVerificationBatches = 0
+      let nonRecoverableVerification: Failure | undefined
       for (const session of verifySessions) {
         const index = session.name === "verify" ? 0 : Number(session.name.slice("verify-".length))
         const batch = candidateBatches[index]
         if (!Number.isInteger(index) || !batch) throw new Error("unexpected verification batch")
         const text = acceptedText(session, workerResult, { promptDigest: hashText(resolvePhasePrompt(preparedPrompts.verify.text, JSON.stringify({ candidates: batch, identities: batchIdentities[index] }))), snapshot: options.context.snapshot, phase: "verify", candidateIds: batch.map(({ id }) => id) })
         if (text) { verifications.push(...await validateVerificationText(text, batch, preparedPrompts.phaseValidation, options.materialDirectory)); acceptedVerificationBatches++ }
+        else if (session.status !== "complete" && !recoverableFailureCodes.has(session.code)) {
+          nonRecoverableVerification = { code: session.code, stage: "verification", message: session.error.slice(0, 2_000) }
+        }
       }
       if (acceptedVerificationBatches > 0 && verifications.length < candidates.length) {
         verifications.push(...candidates.filter(({ id }) => !verifications.some(({ candidateId }) => candidateId === id)).map(({ id }) => ({
           candidateId: id, decision: "unknown" as const, reason: "The verification batch did not complete before its deadline.", evidence: [],
         })))
       }
-      if (discoveryComplete && verifications.length === candidates.length && verifySessions.length > 0 && acceptedVerificationBatches === verifySessions.length) {
+      if (discoveryComplete && acceptedVerificationBatches > 0 && verifications.length === candidates.length && !nonRecoverableVerification) {
         checkpoint = phaseCheckpointSchema.parse({ kind: "verified", discovery: { candidates }, verification: { verifications } })
       }
       signal.throwIfAborted()
       const salvagedTimeout = workerResult.sessions.find((session) => session.status === "timeout" && session.salvage?.kind === "accepted")
-      if (workerResult.status !== "complete" || checkpoint.kind !== "verified" || salvagedTimeout) {
-        const failure = workerResult.status !== "complete" ? runtimeFailureFromResult(workerResult)
-          : salvagedTimeout && salvagedTimeout.status !== "complete" ? { code: salvagedTimeout.code, stage, message: salvagedTimeout.error }
+      if (workerResult.status !== "complete" || checkpoint.kind !== "verified" || salvagedTimeout || nonRecoverableVerification) {
+        const failure = nonRecoverableVerification ?? (workerResult.status !== "complete" && !recoverableFailureCodes.has(workerResult.code) ? runtimeFailureFromResult(workerResult)
+          : salvagedTimeout && salvagedTimeout.status !== "complete" ? { code: salvagedTimeout.code, stage: salvagedTimeout.name.startsWith("discover") ? "discovery" as const : "verification" as const, message: salvagedTimeout.error }
+          : workerResult.status !== "complete" ? runtimeFailureFromResult(workerResult)
           : classifiedFailure("missing phase output", stage)
+        )
         throw new DiscoveryFailure(`review sessions did not complete: ${workerResult.status}`, stage, workerResult,
-          candidates, verifications, prompts!.versions, failure, checkpoint, rechecks)
+          candidates, verifications, prompts!.versions, failure, checkpoint, rechecks, merge)
       }
       if (!workerResult.cleanup.hostClosed || workerResult.cleanup.forced) {
         throw new DiscoveryFailure("runtime did not close its SDK host cleanly", "verification", workerResult, candidates, verifications,
-          prompts!.versions, { code: "cleanup-failed", stage: "cleanup", message: "the runtime did not close its SDK host cleanly" }, checkpoint, rechecks)
+          prompts!.versions, { code: "cleanup-failed", stage: "cleanup", message: "the runtime did not close its SDK host cleanly" }, checkpoint, rechecks, merge)
       }
     }
     const validated = await withinDeadline(validateRuntimeOutput, finalDeadline)
@@ -295,7 +298,7 @@ export async function runDiscoveryAndVerification(options: {
         code: stage === "discovery" ? "discovery-timeout" : "verification-timeout",
         stage,
         message,
-      }, checkpoint)
+      }, checkpoint, rechecks, merge)
     }
 
     const { published: issues, unpublishedCandidateIds: unreportedCandidateIds, duplicateCandidateIds } = deriveKeepPublication(candidates, verifications)
@@ -318,7 +321,7 @@ export async function runDiscoveryAndVerification(options: {
     // recoverable stop, so invalid model output never becomes a publishable partial.
     throw new DiscoveryFailure(
       error instanceof Error ? error.message : String(error),
-      stage, runtime, candidates, verifications, prompts.versions, classifiedFailure(error, stage), checkpoint, rechecks,
+      stage, runtime, candidates, verifications, prompts.versions, classifiedFailure(error, stage), checkpoint, rechecks, merge,
     )
   }
 }

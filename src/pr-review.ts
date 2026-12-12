@@ -14,7 +14,7 @@ import { loadModelConfiguration } from "./runtime/worker-process"
 import type { DiscoveryWorker } from "./discovery"
 import { BudgetExhaustedError, withinDeadline, withinStage } from "./budget"
 import {
-  prOutcomeSchema, phaseCheckpointSchema, prReviewResultSchema, recoverableFailureCodes, reduceTerminalReview,
+  prOutcomeSchema, phaseCheckpointSchema, prReviewResultSchema, isRedPartialFailureCode, recoverableFailureCodes, reduceTerminalReview,
   type Execution, type Failure, type PhaseCheckpoint, type PrOutcome, type PrReviewResult, type PullRequestIdentity,
 } from "./pr-contracts"
 import { deriveReviewStatus, deriveKeepPublication, type Candidate, type ReviewResult, type Verification } from "./contracts"
@@ -154,15 +154,10 @@ async function readPreviousReportBackup(input: { identity: PullRequestIdentity; 
 
 // A stage interruption or cleanup failure leaves the job red even when its partial report is
 // usable, while a read or request cap alone is advisory coverage.
-const redJobFailureCodes = new Set<Failure["code"]>([
-  "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
-  "run-interrupted", "cleanup-failed",
-])
-
 function exitCodeFor(outcome: PrOutcome): 0 | 1 {
   if (outcome.kind === "failed") return 1
   if (outcome.kind === "skipped") return 0
-  return outcome.result.stageErrors.some((error) => redJobFailureCodes.has(error.code)) ? 1 : 0
+  return outcome.result.stageErrors.some((error) => isRedPartialFailureCode(error.code)) ? 1 : 0
 }
 
 export function boundCoverageForPublication(coverage: ReviewResult["coverage"]): { coverage: PrReviewResult["coverage"]; truncated: boolean } {
@@ -611,7 +606,7 @@ function reducePrRun(run: ReviewRun, execution: Execution, disposeFailure: Failu
   let outcome: PrOutcome
   if (result.status === "skipped") {
     outcome = { kind: "skipped", reason: result.skip?.reason ?? "no-changes", snapshot: result.snapshot }
-  } else if (result.status === "failed") {
+  } else if (result.status === "failed" || run.failure !== undefined) {
     const runtimeFailureData = run.failure
     // The recoverable gate reads the validated checkpoint, not array lengths: a verified
     // checkpoint with zero candidates is still completed work worth a partial, while kind none

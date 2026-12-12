@@ -39,6 +39,12 @@ export async function planPullRequest(command: { repository: string; pr: number;
   deps: { github: GitHubReader; budget: ExecutionBudget }, env: NodeJS.ProcessEnv) {
   const models = planRouting(env)
   const captured = await deps.github.capturePullRequest({ repository: command.repository, pr: command.pr, budget: deps.budget })
+  if (captured.eligibility.kind === "skip") return {
+    snapshot: null, changedPaths: [], includedPaths: [], excludedPaths: [], incompletePaths: [], diagnostics: [],
+    patchBudget: { limitBytes: 0, admittedBytes: 0 },
+    contextBudget: { limitBytes: 0, maxChangedFiles: 0, admittedBytes: 0 },
+    models, skip: { reason: captured.eligibility.reason },
+  }
   const fixed = await deps.github.prepareFixedRepository({ captured, configPath: command.config, budget: deps.budget })
   try {
     const { manifest } = await analyzeContext({ repo: fixed.directory, base: captured.baseSha, head: captured.headSha }, fixed.config,

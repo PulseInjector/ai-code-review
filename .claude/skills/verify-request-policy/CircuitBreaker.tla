@@ -16,7 +16,7 @@ Init ==
  /\ state = [i \in Sessions |-> [phase |-> "ready", attempts |-> 0, current |-> 0]]
  /\ breakers = [r \in Routes |-> [mode |-> "closed", failures |-> IF r = 1 THEN <<[wire |-> 1, at |-> 0], [wire |-> 2, at |-> 0]>> ELSE <<>>, until |-> 0, probe |-> 0]]
  /\ now = 0 /\ ledger = <<[session |-> 1, route |-> 1, deadline |-> 120, at |-> 0], [session |-> 1, route |-> 1, deadline |-> 120, at |-> 0]>>
- /\ seen = {1,2} /\ evidence = <<[wire |-> 1, class |-> "transport", route |-> 1], [wire |-> 2, class |-> "transport", route |-> 1]>> /\ safe = TRUE
+ /\ seen = {1,2} /\ evidence = <<[wire |-> 1, class |-> "transport", route |-> 1], [wire |-> 2, class |-> "transport", route |-> 1]>> /\ safe = [routeSafe |-> TRUE, deadlineSafe |-> TRUE, probeSafe |-> TRUE, dedupSafe |-> TRUE, rateSafe |-> TRUE, ownershipSafe |-> TRUE]
 Admit(i) ==
  /\ state[i].phase = "ready" /\ state[i].attempts < 2 /\ Len(ledger) < 5
  /\ now + AdmissionSeconds <= Deadline(i)
@@ -26,7 +26,7 @@ Admit(i) ==
     /\ state' = [state EXCEPT ![i].phase = "flight", ![i].attempts = @ + 1, ![i].current = Len(ledger) + 1]
     /\ breakers' = IF breakers[r].mode = "closed" THEN breakers ELSE
          [breakers EXCEPT ![r].mode = "half-open", ![r].probe = Len(ledger) + 1]
-    /\ safe' = (safe /\ r = Route(i) /\ now + AdmissionSeconds <= Deadline(i) /\ breakers[r].mode # "half-open")
+    /\ safe' = [safe EXCEPT !.routeSafe = @ /\ r = Route(i), !.deadlineSafe = @ /\ now + AdmissionSeconds <= Deadline(i), !.probeSafe = @ /\ breakers[r].mode # "half-open"]
  /\ UNCHANGED <<now, seen, evidence>>
 Failure(i, c) ==
  /\ state[i].phase \in {"flight", "failed"} /\ c \in Classes
@@ -34,7 +34,7 @@ Failure(i, c) ==
         fresh == n \notin seen
         qualifying == Qualifies(c)
         failures == Append(SelectSeq(breakers[r].failures, LAMBDA f : now - f.at <= FailureWindow), [wire |-> n, at |-> now])
-        trip == fresh /\ qualifying /\ (Len(failures) >= FailureThreshold \/ breakers[r].probe = n)
+        trip == fresh /\ qualifying /\ (breakers[r].probe = n \/ (breakers[r].mode = "closed" /\ Len(failures) >= FailureThreshold))
     IN
     /\ seen' = seen \cup {n}
     /\ evidence' = IF fresh /\ qualifying THEN Append(evidence, [wire |-> n, class |-> c, route |-> r]) ELSE evidence
@@ -42,7 +42,11 @@ Failure(i, c) ==
         ELSE IF fresh /\ qualifying THEN [breakers EXCEPT ![r].failures = failures]
         ELSE IF breakers[r].probe = n THEN [breakers EXCEPT ![r].mode = "open", ![r].until = now + Cooldown, ![r].probe = 0]
         ELSE breakers
-    /\ safe' = (safe /\ (~fresh => evidence' = evidence) /\ (c = "rate-limit" => evidence' = evidence))
+    /\ safe' = [safe EXCEPT
+         !.dedupSafe = @ /\ (n \in seen => evidence' = evidence),
+         !.rateSafe = @ /\ (c = "rate-limit" => evidence' = evidence),
+         !.ownershipSafe = @ /\ ((breakers[r].probe # 0 /\ breakers[r].probe # n) =>
+           (breakers'[r].probe = breakers[r].probe /\ breakers'[r].mode = "half-open"))]
  /\ state' = [state EXCEPT ![i].phase = "failed"]
  /\ UNCHANGED <<now, ledger>>
 Settle(i) ==
@@ -65,7 +69,7 @@ Tick == \E t \in Clock : t > now /\ now' = t /\ UNCHANGED <<state, breakers, led
 Next == Tick \/ (\E i \in Sessions : Admit(i) \/ Settle(i) \/ Cancel(i) \/ Again(i) \/ (\E c \in Classes : Failure(i,c)))
 Spec == Init /\ [][Next]_vars
 PolicyInvariant ==
- /\ safe
+ /\ \A key \in DOMAIN safe : safe[key]
  /\ \A n \in 1..Len(evidence) : evidence[n].class # "rate-limit" /\ Qualifies(evidence[n].class) /\ evidence[n].route = ledger[evidence[n].wire].route
  /\ Cardinality({evidence[n].wire : n \in 1..Len(evidence)}) = Len(evidence)
  /\ \A r \in Routes : breakers[r].probe # 0 =>

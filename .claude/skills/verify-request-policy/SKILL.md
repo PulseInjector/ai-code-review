@@ -26,9 +26,9 @@ Use this check after changing the request policy, its deadline inputs, or SDK ho
 The runner downloads the official TLA+ Tools `1.7.4` jar when needed, checks its published SHA-1 checksum, and caches it outside the repository. TLC uses one worker. The runner checks that the model's 15-second admission and 60-second request constants match production defaults before running either normal configuration.
 
 Require both serial configurations, the concurrent-session configuration, and
-the breaker configuration to pass. Require eleven model mutations to violate
+the breaker configuration to pass. Require twelve model mutations to violate
 `PolicyInvariant` with their expected evidence. Require the original
-request-policy tests to pass and eight disposable product mutations to fail
+request-policy tests to pass and nine disposable product mutations to fail
 their named real-hook tests. A nonzero exit from an expected mutation is evidence that the check detects that defect. The runner exits nonzero if any result differs from its expectation.
 
 The printed evidence directory retains `summary.json`, all `.out` files, the exact model inputs, and the disposable source copies. The runner never edits the product checkout. Read a counterexample as a sequence of hooks, error returns, clock ticks, and backoff completion. Replay an unexpected counterexample against the real code before calling it a product bug. Fix an impossible model step instead of weakening the property.
@@ -125,7 +125,7 @@ Mutation replacements require exactly one source match. If a refactor breaks a r
 
 Move the sync commit only after comparing every covered change with the model and completing the checks above. Leave it unchanged if a check is blocked.
 
-Segment 6 C2 source, models, real hooks, eleven model mutations, and eight
+Segment 6 C2 source, models, real hooks, twelve model mutations, and nine
 product mutations pass in the current checkpoint. The historical Segment 5
 sync commit above remains the parent reference until this C2 checkpoint is
 committed. Hosted acceptance is separate from this formal verification.
@@ -141,6 +141,8 @@ Each wire record contributes at most once. An open route rejects admission
 without adding a wire record. One expired-cooldown request owns the probe.
 Body EOF plus successful session settlement closes it; headers do not.
 Cancellation or a non-tripping probe failure releases ownership with cooldown.
+Late failures from other sessions preserve an active half-open probe. Each breaker
+mutation must show its specific false safety field in the counterexample.
 
 The runner checks `CircuitBreaker.tla` in addition to both unchanged serial
 bounds and the concurrent deadline model. The new model has three sessions,
@@ -155,10 +157,11 @@ breaker model allows at most two additional sends per session. Concrete hooks
 prove empty-start threshold counting, window expiry, all failure classes,
 response-body ordering, the full route tuple, and production limits.
 
-The five breaker model mutations must violate `PolicyInvariant`: let 429 count,
+The six breaker model mutations must violate `PolicyInvariant`: let 429 count,
 admit two probes, count an attempt twice, mix route keys, or bypass its phase
-deadline. Four additional disposable product mutations must fail their named
-real-hook tests for the first four defects. The existing four product and six
+deadline, or let a late non-probe failure evict an active probe. Five additional
+disposable product mutations must fail their named real-hook tests for the first
+four defects and probe eviction. The existing four product and six
 model sensitivity checks remain required. Mutation setup failure is never a pass.
 
 The `.agents/skills/verify-request-policy` directory is a relative symlink to

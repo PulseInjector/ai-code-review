@@ -146,6 +146,10 @@ export const recoverableFailureCodes = new Set<Failure["code"]>([
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
 
+export function isRedPartialFailureCode(code: Failure["code"]): boolean {
+  return recoverableFailureCodes.has(code) && code !== "read-budget" && code !== "request-budget"
+}
+
 type VerifiedCheckpoint = Extract<PhaseCheckpoint, { kind: "verified" }>
 
 export type TerminalReview =

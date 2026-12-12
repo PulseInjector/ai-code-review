@@ -170,6 +170,9 @@ supplied fields fail without echoing values. `--out` is invalid with `--plan`.
 No run directory or journal is created. PR planning requires read access and
 removes its disposable fixed repository on success or failure. Classification,
 including skip or incomplete material, exits 0. Input and transport errors exit 1.
+PR planning skips fork, closed, and draft PRs before fetching repository material.
+For eligible PRs it previews full fixed-snapshot classification without loading
+incremental checkpoints or due rechecks.
 
 ### Read history telemetry
 

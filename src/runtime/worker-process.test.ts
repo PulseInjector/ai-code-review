@@ -754,3 +754,98 @@ test("the supervisor recovers only accepted output from an atomic progress file 
     expect(result.requests.records).toHaveLength(0)
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 8_000)
+
+for (const scenario of ["valid", "corrupt-progress", "oversized-progress", "corrupt-output", "oversized-output", "content-filter", "auth", "quota", "invalid-request", "revoked", "settled-session", "settled-response"] as const) {
+  test(`forced-kill recovery fails closed and preserves settled evidence: ${scenario}`, async () => {
+    const { hashText } = await import("../canonical-json")
+    const root = await mkdtemp(join(tmpdir(), "supervisor-final-evidence-")), material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
+    const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+    let now = started
+    const timers = new Map<() => void, number>()
+    const clock = { now: () => now, schedule(ms: number, callback: () => void) { timers.set(callback, now + ms); return () => { timers.delete(callback) } } }
+    const advance = (offset: number) => {
+      now = started + offset
+      for (const [callback, deadline] of [...timers].sort((a, b) => a[1] - b[1])) if (deadline <= now && timers.delete(callback)) callback()
+    }
+    const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
+    const prompt = "Discovery phase", promptDigest = hashText(prompt), usage = { ...knownUsage(11, 7), cacheRead: 2, cacheWrite: 3, reasoningOutput: 5 }
+    const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
+      submissions: [{ name: "discover", sessionId: "s", submission: { kind: "submitting", sessionId: "s", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }],
+      acceptedOutputs: [{ sessionId: "s", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
+    if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) progress.requests.records.push({ sequence: 1, sessionId: "s", phase: "discovery", kind: "primary", attempt: 1, startedAt: "2026-12-12T00:00:00Z", finishedAt: "2026-12-12T00:00:01Z", status: 400, outcome: "unknown", failureClass: scenario === "content-filter" ? "content-filter" : scenario === "quota" ? "quota" : scenario === "auth" ? "auth" : "invalid-request" })
+    if (scenario === "settled-session") progress.sessions.push({ name: "discover", sessionID: "s", status: "complete", text: '{"candidates":[]}', usage })
+    if (scenario === "settled-response") progress.usage = { kind: "unknown", reason: "active request", settled: usage }
+    let pending: ReturnType<typeof runIsolatedWorker> | undefined
+    try {
+      await mkdir(material)
+      await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nwriteFileSync(${JSON.stringify(ready)}, "ready");\nsetInterval(() => {}, 1000);\n`)
+      pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "forced-evidence-key", phaseDeadlines,
+        routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }),
+        phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+      }, { clock, workerPath: script })
+      for (let index = 0; index < 80 && !await Bun.file(ready).exists(); index++) await Bun.sleep(10)
+      expect(await Bun.file(ready).exists()).toBe(true)
+      advance(250)
+      for (let index = 0; index < 80 && ![...timers.values()].includes(now + 250); index++) await Bun.sleep(10)
+      expect([...timers.values()]).toContain(now + 250)
+      const outputPath = join(root, "runtime/result.json")
+      if (scenario.startsWith("corrupt") || scenario.startsWith("oversized")) await writeFile(outputPath + (scenario.endsWith("progress") ? ".progress.json" : ""), scenario.startsWith("oversized") ? "x".repeat(4 * 1024 * 1024 + 1) : "{corrupt")
+      if (scenario === "revoked") await writeFile(outputPath + ".progress.json", JSON.stringify(runningRecord({ ...progress, checkpointSequence: 2, acceptedOutputs: [] })))
+      advance(570_000); advance(590_000)
+      const result = await pending
+      expect(result.cleanup.forced).toBe(true)
+      if (scenario === "valid" || scenario === "settled-response") expect(result.sessions[0]?.salvage?.kind).toBe("accepted")
+      else expect(result.sessions.some(({ salvage }) => salvage?.kind === "accepted")).toBe(false)
+      if (scenario.startsWith("corrupt") || scenario.startsWith("oversized")) expect(result).toMatchObject({ status: "failed", code: "model-format", acceptedOutputs: [] })
+      if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) expect(result).toMatchObject({ status: "failed", code: scenario === "content-filter" ? "model-refusal" : scenario === "invalid-request" ? "model-format" : "model-auth", sessions: [{ status: "failed" }] })
+      expect(result.usage.kind).toBe("unknown")
+      if (result.usage.kind !== "unknown") throw new Error("forced usage must remain unknown")
+      if (scenario === "settled-session" || scenario === "settled-response") expect(result.usage.settled).toMatchObject({ uncachedInput: 11, cacheRead: 2, cacheWrite: 3, visibleOutput: 7, reasoningOutput: 5 })
+      else expect(result.usage.settled).toBeUndefined()
+    } finally { advance(590_000); await pending?.catch(() => undefined); await rm(root, { recursive: true, force: true }) }
+  })
+}
+
+test("forced-kill scopes invalid-request to the failing specialist without blocking peer salvage", async () => {
+  const { hashText } = await import("../canonical-json")
+  const root = await mkdtemp(join(tmpdir(), "supervisor-specialist-isolation-")), material = join(root, "material"), script = join(root, "worker.ts"), ready = join(root, "ready")
+  const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  let now = started
+  const timers = new Map<() => void, number>()
+  const clock = { now: () => now, schedule(ms: number, callback: () => void) { timers.set(callback, now + ms); return () => { timers.delete(callback) } } }
+  const advance = (offset: number) => {
+    now = started + offset
+    for (const [callback, deadline] of [...timers].sort((a, b) => a[1] - b[1])) if (deadline <= now && timers.delete(callback)) callback()
+  }
+  const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
+  const prompt = "Discovery phase", promptDigest = hashText(prompt)
+  const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
+    submissions: [
+      { name: "discover-boundary", sessionId: "s-bad", submission: { kind: "submitting", sessionId: "s-bad", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } },
+      { name: "discover-logic", sessionId: "s-good", submission: { kind: "submitting", sessionId: "s-good", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } },
+    ],
+    acceptedOutputs: [
+      { sessionId: "s-bad", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "c1", text: '{"candidates":[]}' },
+      { sessionId: "s-good", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "c2", text: '{"candidates":[]}' },
+    ],
+    requests: { capped: false, records: [{ sequence: 1, sessionId: "s-bad", phase: "discovery", kind: "primary", attempt: 1, startedAt: "2026-12-12T00:00:00Z", finishedAt: "2026-12-12T00:00:01Z", status: 400, outcome: "unknown", failureClass: "invalid-request" }] } }
+  let pending: ReturnType<typeof runIsolatedWorker> | undefined
+  try {
+    await mkdir(material)
+    await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nwriteFileSync(${JSON.stringify(ready)}, "ready");\nsetInterval(() => {}, 1000);\n`)
+    pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "specialist-isolation-key", phaseDeadlines,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }),
+      phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
+    }, { clock, workerPath: script })
+    for (let index = 0; index < 80 && !await Bun.file(ready).exists(); index++) await Bun.sleep(10)
+    expect(await Bun.file(ready).exists()).toBe(true)
+    advance(250)
+    for (let index = 0; index < 80 && ![...timers.values()].includes(now + 250); index++) await Bun.sleep(10)
+    advance(570_000); advance(590_000)
+    const result = await pending
+    expect(result.status).toBe("timeout")
+    expect(result.acceptedOutputs?.map(({ sessionId }) => sessionId)).toEqual(["s-good"])
+    expect(result.sessions.find(({ name }) => name === "discover-boundary")).toMatchObject({ status: "failed", code: "model-format" })
+    expect(result.sessions.find(({ name }) => name === "discover-logic")).toMatchObject({ status: "timeout", salvage: { kind: "accepted", callIds: ["c2"] } })
+  } finally { advance(590_000); await pending?.catch(() => undefined); await rm(root, { recursive: true, force: true }) }
+})

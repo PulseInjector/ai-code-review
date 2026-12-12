@@ -36,6 +36,7 @@ export type ReviewRun = {
     verifications: Verification[]
     checkpoint: PhaseCheckpoint
     rechecks: ValidatedRecheck[]
+    merge?: DiscoveryVerificationResult["merge"]
   }
   runDirectory: string
 }
@@ -182,7 +183,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       if (cause instanceof DiscoveryFailure) {
         runtime = cause.runtime
         candidates = cause.candidates
-        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint, rechecks: cause.rechecks }
+        failureData = { failure: cause.failure, runtime: cause.runtime, candidates: cause.candidates, verifications: cause.verifications, checkpoint: cause.checkpoint, rechecks: cause.rechecks, merge: cause.merge }
       }
       error = { stage: cause instanceof DiscoveryFailure ? cause.stage : cause instanceof BudgetExhaustedError ? "preparation" : "discovery", message: cause instanceof Error ? cause.message : String(cause) }
     }
@@ -210,9 +211,10 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   const artifacts = createRunArtifacts({
       context,
       ...(discovery ? { discovery } : {}),
-      runtime, candidates, promptVersions,
+      runtime, candidates, promptVersions, merge: failureData?.merge,
       verifications: failureData?.verifications,
-      salvagedPartial: failureData !== undefined && recoverableFailureCodes.has(failureData.failure.code) && failureData.checkpoint.kind !== "none" && runtime?.sessions.some(({ salvage }) => salvage?.kind === "accepted"),
+      salvagedPartial: failureData !== undefined && recoverableFailureCodes.has(failureData.failure.code) && failureData.checkpoint.kind !== "none" &&
+        (runtime?.sessions.some(({ salvage }) => salvage?.kind === "accepted") || failureData.checkpoint.kind === "verified" && failureData.verifications.some(({ decision }) => decision !== "unknown")),
       runId,
       durationMs: Date.now() - started,
       ...(error ? { error } : {}),
@@ -229,7 +231,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
     result = finalized.value
   }
   const written = await writeRunArtifacts(runDirectory, result, {
-      discovery, runtime, candidates,
+      discovery, runtime, candidates, merge: failureData?.merge,
       ...(failureData?.verifications.length ? { verifications: failureData.verifications } : {}),
       timing: {
         startedAt: new Date(started).toISOString(),

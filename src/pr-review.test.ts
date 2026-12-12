@@ -1816,3 +1816,80 @@ test("follow-up coverage additions remain publishable when incompleteness alread
   expect(coverage.incompletePaths.at(-1)).toMatchObject({ path: "publication/incompletePaths/3-entries-in-replay", reason: "runtime-limit" })
   expect(prOutcomeSchema.safeParse({ kind: "reviewed", result: { runId: "gh-100-1", snapshot, scope: scopeFixture(snapshot, digest), status: "partial", skip: null, issues: [], coverage, stageErrors: [], usage: knownUsage(0, 0), versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 1 } }).success).toBe(true)
 })
+
+async function partialPublicationJourney(label: string, runWorker: NonNullable<Parameters<typeof runPrReview>[1]["runWorker"]>) {
+  const execution = scopeExecution("6000"), out = join(root, `s6-partial-${label}`)
+  let comments: ProductComment[] = []
+  const api: FetchLike = async (input) => {
+    const url = String(input)
+    if (url === REPO_URL) return jsonResponse({ id: 123456789, full_name: REPOSITORY })
+    if (url === PULLS_URL) return jsonResponse(pullFixture(commits.baseSha, commits.defectSha))
+    if (url === COMMENTS_URL) return jsonResponse(comments.map((comment) => ({ id: Number(comment.id), body: comment.body, created_at: comment.createdAt, updated_at: comment.updatedAt, user: botUser })))
+    throw new Error(`unexpected partial journey request: ${url}`)
+  }
+  const reader = createGitHubReader({ GITHUB_TOKEN: "injected-partial-key" }, { fetch: api, gitRemoteUrl: () => origin })
+  const github: GitHubPublisher = { ...reader,
+    async readWorkflow() { return { repositoryId: identitySchema.parse({ repositoryId: "123456789", repository: REPOSITORY, pr: 17 }).repositoryId, runId: execution.workflowRunId, currentAttempt: execution.attempt, createdAt: execution.triggeredAt, attemptStartedAt: execution.startedAt, status: "in_progress", event: "workflow_dispatch" } },
+    async readArtifactReceipt() { return { id: "1", name: `ai-code-review-handoff-${execution.workflowRunId}-${execution.attempt}`, workflowRunId: execution.workflowRunId, bytes: 1, expired: false, digest: null } },
+    async writeComment(input) {
+      const saved: ProductComment = { id: commentIdSchema.parse(input.existingId ?? "901"), authorId: String(botUser.id), authorLogin: botUser.login, body: input.body, createdAt: execution.startedAt, updatedAt: execution.startedAt }
+      comments = [saved]
+      return { kind: "confirmed", comment: saved }
+    },
+  }
+  const review = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, { github, execution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget: createBudget(systemClock, 600_000), runWorker })
+  const handoff = await readHandoff(out)
+  expect(handoff.result.outcome).toEqual(review.outcome)
+  expect(handoff.result.proposal?.kind).toBe("blocked")
+  const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: review.exitCode ? "failure" : "success" }, { github, execution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources() })
+  expect(publication.publication.kind).toBe("published")
+  expect(parseStateBlock(comments[0]!.body).lastCompleteSnapshot).toBeNull()
+  await rm(publication.evidenceDirectory, { recursive: true, force: true })
+  return { review, publication, handoff }
+}
+
+test.each(["verify", "discovery-complete-verification", "discovery-incomplete-verification"] as const)("salvaged %s survives full PR reduction, handoff and publication", async (scenario) => {
+  const { hashText } = await import("./canonical-json")
+  const { salvagePhase } = await import("./runtime/review-output")
+  const { canonicalizeCandidates } = await import("./contracts")
+  const { resolvePhasePrompt } = await import("./runtime/opencode-v227")
+  const { review, publication } = await partialPublicationJourney(`salvage-${scenario}`, async (input) => {
+    const runtime = completed([candidate], [keep]), snapshot = input.phaseValidation!.snapshot
+    const verify = scenario === "verify", name = verify ? "verify" : "discover"
+    const text = JSON.stringify(verify ? { verifications: [keep] } : { candidates: [candidate] })
+    const prompt = verify ? resolvePhasePrompt(input.prompts[1]!.text, JSON.stringify({ candidates: [candidate], identities: canonicalizeCandidates([candidate], snapshot).occurrences })) : input.prompts[0]!.text
+    const promptDigest = hashText(prompt), code = verify ? "verification-timeout" : "discovery-timeout"
+    runtime.acceptedOutputs = [{ sessionId: "salvaged", promptDigest, snapshot, phase: name, candidateIds: verify ? [candidate.id] : [], callId: "call", text }]
+    runtime.submissions = [{ name, sessionId: "salvaged", submission: { kind: "submitting", sessionId: "salvaged", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }]
+    runtime.sessions[verify ? 1 : 0] = salvagePhase({ name, sessionID: "salvaged", status: "timeout", code, error: "accepted phase deadline", usage: { kind: "unknown", reason: "deadline" } }, runtime, { promptDigest, snapshot, phase: name, candidateIds: verify ? [candidate.id] : [] })
+    if (scenario === "discovery-incomplete-verification") runtime.sessions.splice(1)
+    return { ...runtime, status: "timeout", code, error: "accepted phase deadline" }
+  })
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code: scenario === "verify" ? "verification-timeout" : "discovery-timeout", stage: scenario === "verify" ? "verification" : "discovery", message: "accepted phase deadline" }] } })
+  if (review.outcome.kind !== "reviewed") throw new Error("expected usable partial")
+  expect(review.outcome.result.issues.map(({ candidate }) => candidate.id)).toEqual(scenario === "discovery-incomplete-verification" ? [] : [candidate.id])
+  expect(review.outcome.result.coverage.unverifiedCandidateIds).toEqual(scenario === "discovery-incomplete-verification" ? [candidate.id] : [])
+  expect(review.exitCode).toBe(1)
+  expect(publication.exitCode).toBe(1)
+})
+
+test.each(["verification-timeout", "breaker-open"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
+  const { review, publication } = await partialPublicationJourney(`multi-batch-${code}`, async () => ({ ...completed(candidates, []), status: "timeout", code, error: "second batch stopped",
+    sessions: [completed(candidates, []).sessions[0]!, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.slice(0, 4).map(({ id }) => ({ ...keep, candidateId: id })) }), usage: knownUsage(7, 3) }, { name: "verify-1", status: "timeout", code, error: "second batch stopped", usage: { kind: "unknown", reason: "deadline" } }] }))
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", coverage: { unverifiedCandidateIds: ["C-5"] }, stageErrors: [{ code }] } })
+  if (review.outcome.kind !== "reviewed") throw new Error("expected usable partial")
+  expect(review.outcome.result.issues.map(({ candidate }) => candidate.id)).toEqual(["C-1", "C-2", "C-3", "C-4"])
+  expect(publication.exitCode).toBe(review.exitCode)
+})
+
+test("review and publish agree on every recoverable partial exit code", async () => {
+  const { recoverableFailureCodes } = await import("./pr-contracts")
+  for (const code of recoverableFailureCodes) {
+    const { review, publication } = await partialPublicationJourney(`exit-${code}`, async () => failedSessionRuntime({ code, discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
+    expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
+    const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
+    expect(review.exitCode).toBe(expected)
+    expect(publication.exitCode).toBe(expected)
+  }
+})

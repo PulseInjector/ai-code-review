@@ -560,3 +560,67 @@ test("salvage requires accepted receipts with matching prompt, snapshot, candida
   expect(acceptedPhaseText(salvaged, { acceptedOutputs: [{ ...runtime.acceptedOutputs[0]!, text: "tampered" }] })).toBeUndefined()
   expect(salvagePhase(phase, { ...runtime, acceptedOutputs: [...runtime.acceptedOutputs, { ...runtime.acceptedOutputs[0]!, callId: "other", text: "conflict" }] }, expected)).toMatchObject({ status: "failed", code: "model-format" })
 })
+
+test("salvage binds both submission identities and allows an in-flight submitting turn", async () => {
+  const { salvagePhase, verifySalvagedPhase } = await import("./review-output")
+  const { hashText } = await import("../canonical-json")
+  const { runtimeFailure } = await import("./contracts")
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, promptDigest = hashText("prompt")
+  const phase = { name: "discover", sessionID: "s", status: "timeout" as const, error: "deadline", code: "discovery-timeout" as const, usage: { kind: "unknown" as const, reason: "deadline" } }
+  const expected = { promptDigest, snapshot, phase: "discover" as const, candidateIds: [] }
+  const runtime = { ...runtimeFailure("deadline", "timeout", false, "discovery-timeout"),
+    submissions: [{ name: "discover", sessionId: "s", submission: { kind: "submitting" as const, sessionId: "s", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }],
+    acceptedOutputs: [{ sessionId: "s", promptDigest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
+  const accepted = salvagePhase(phase, runtime, expected)
+  expect(accepted.salvage?.kind).toBe("accepted")
+  expect(verifySalvagedPhase(accepted, runtime, expected)).toBe('{"candidates":[]}')
+  const variants = [
+    { name: "discover", sessionId: "s", submission: { kind: "not-submitted" as const } },
+    { name: "discover", sessionId: "s", submission: { kind: "acceptance-unknown" as const, sessionId: "s", promptDigest } },
+    { ...runtime.submissions[0]!, name: "verify" },
+    { ...runtime.submissions[0]!, submission: { ...runtime.submissions[0]!.submission, sessionId: "other" } },
+  ]
+  for (const submission of variants) {
+    const changed = { ...runtime, submissions: [submission] }
+    expect(salvagePhase(phase, changed, expected).salvage).toBeUndefined()
+    expect(() => verifySalvagedPhase(accepted, changed, expected)).toThrow("integrity")
+  }
+  expect(verifySalvagedPhase({ ...phase, salvage: { kind: "none" } }, runtime, expected)).toBeUndefined()
+})
+
+test("an unstarted verification batch preserves discovery usage and running response subtotals", async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises")
+  const { join } = await import("node:path"), { tmpdir } = await import("node:os")
+  const { resultToolResponse } = await import("./test-provider")
+  const root = await mkdtemp(join(tmpdir(), "unstarted-usage-")), materialDirectory = join(root, "material"), configDirectory = join(root, "config")
+  const reference = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" }
+  const candidates = [{ id: "C-1", changeLocation: reference, citations: [reference], trigger: "trigger", rootCause: "cause", consequence: "effect" }]
+  let requests = 0
+  const providerUsage = { prompt_tokens: 16, prompt_tokens_details: { cached_tokens: 2, cache_write_tokens: 3 }, completion_tokens: 12, completion_tokens_details: { reasoning_tokens: 5 } }
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
+    requests++
+    const response = requests === 1 ? resultToolResponse("review_submit_discovery", JSON.stringify({ candidates })) : new Response(`data: ${JSON.stringify({ id: "ack", object: "chat.completion.chunk", created: 0, model: "model", choices: [{ index: 0, delta: { content: "Done" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
+    return new Response((await response.text()).replace("data: [DONE]", `data: ${JSON.stringify({ choices: [], usage: providerUsage })}\n\ndata: [DONE]`), { headers: response.headers })
+  } })
+  const originalNow = Date.now, previousKey = process.env.OPENAI_API_KEY
+  const progress: WorkerProgress[] = []
+  try {
+    await mkdir(join(materialDirectory, "head"), { recursive: true }); await mkdir(configDirectory)
+    await writeFile(join(materialDirectory, "head/change.txt"), "change\n")
+    process.env.OPENAI_API_KEY = "unstarted-usage-key"
+    const deadlines = workerPhaseDeadlines(createBudget(systemClock, 60_000))
+    const input = workerInputSchema.parse({ ...JSON.parse(serializeWorkerInput({ ...config, runDirectory: root, materialDirectory, routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "model" } }), phaseValidation: { snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, deletedAnchors: [], changedHeadPaths: [reference.path], includedFiles: [{ side: "head", path: reference.path }] }, prompts: [{ name: "discover", text: "Discover" }, { name: "verify", text: "Verify {{PREVIOUS_PHASE_OUTPUT}}" }] }, deadlines)), configDirectory })
+    const result = await runRuntime(input, new AbortController().signal, (record) => {
+      progress.push(structuredClone(record))
+      if (record.kind === "running" && record.record.sessions.some(({ name }) => name === "discover")) Date.now = () => deadlines.analysisStopEpochMs - 1
+    })
+    expect(result).toMatchObject({ status: "timeout", code: "verification-timeout", sessions: [{ name: "discover", status: "complete" }], usage: { kind: "known", uncachedInput: 22, cacheRead: 4, cacheWrite: 6, visibleOutput: 14, reasoningOutput: 10 } })
+    expect(requests).toBe(2)
+    expect(progress.some(({ kind, record }) => kind === "running" && record.sessions.length === 0 && record.usage.kind === "unknown" && record.usage.settled?.uncachedInput === 11)).toBe(true)
+    expect(progress[0]?.record.usage).toEqual({ kind: "unknown", reason: "active session usage is not settled" })
+  } finally {
+    Date.now = originalNow
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previousKey
+    await server.stop(true); await rm(root, { recursive: true, force: true })
+  }
+}, 15_000)

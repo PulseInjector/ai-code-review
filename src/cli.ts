@@ -296,7 +296,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
             const json = async (name: string) => z.json().parse(JSON.parse(await readFile(join(run.runDirectory, name), "utf8")))
             const [configuration, timing, sessionValues] = await Promise.all([json("configuration.json"), json("timing.json"), json("sessions.json")])
             const sessions = historySessionsSchema.parse(sessionValues)
-            const rawCandidates = run.discovery?.merge?.rawCandidates ?? run.discovery?.candidates ?? run.failure?.candidates ?? []
+            const rawCandidates = (run.discovery?.merge ?? run.failure?.merge)?.rawCandidates ?? run.discovery?.candidates ?? run.failure?.candidates ?? []
             const identified = canonicalizeCandidates(rawCandidates, run.context.snapshot)
             const candidateOccurrences = identified.occurrences.map((occurrence, index) => ({ ...occurrence, candidate: identified.candidates[index]! }))
             const runtime = run.discovery?.runtime ?? run.failure?.runtime

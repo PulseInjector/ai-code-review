@@ -7,11 +7,12 @@ import { recoverableFailureCodes } from "../pr-contracts"
 import { assertCleanSystemConfig, assertSeparateDirectories, validateMaterialDirectory } from "./isolation"
 import {
   defaultReadLimits, phaseDeadlinesSchema, runtimeFailure, runtimeResultSchema,
-  workerInputSchema, workerInputBaseSchema, workerProgressSchema, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
+  workerInputSchema, workerInputBaseSchema, workerProgressSchema, sumUsage, unknownUsage, type PhaseDeadlines, type RuntimeResult, type WorkerProgress,
 } from "./contracts"
 import { deadlineClock, WORKER_KILL_RESERVE_MS, withinDeadline, writeFilesBefore, type DeadlineClock } from "../budget"
 import { scaledRequestLimits, stageOffsets } from "../budget-policy"
-import { salvagePhase } from "./review-output"
+import { salvagePhase, terminalRequestFailure } from "./review-output"
+import { tokenCategories, type Usage } from "../usage"
 export { assertCleanSystemConfig } from "./isolation"
 
 export const RUNTIME_TIMEOUT_MS = 600_000
@@ -97,11 +98,29 @@ export function buildWorkerEnvironment(options: Pick<WorkerOptions, "runDirector
   }
 }
 
-async function readRecord<T>(path: string, signal: AbortSignal, schema: z.ZodType<T>): Promise<T | undefined> {
+type RecordRead<T> = { kind: "missing" } | { kind: "valid"; value: T } | { kind: "invalid" }
+async function readRecord<T>(path: string, signal: AbortSignal, schema: z.ZodType<T>): Promise<RecordRead<T>> {
   try {
-    if ((await stat(path)).size > 4 * 1024 * 1024) return undefined
-    return schema.parse(JSON.parse(await readFile(path, { encoding: "utf8", signal })))
-  } catch { return undefined }
+    if ((await stat(path)).size > 4 * 1024 * 1024) return { kind: "invalid" }
+    return { kind: "valid", value: schema.parse(JSON.parse(await readFile(path, { encoding: "utf8", signal }))) }
+  } catch (error) { return error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT" ? { kind: "missing" } : { kind: "invalid" } }
+}
+
+function forcedUsage(result: RuntimeResult): Usage {
+  const settled = (usage: Usage) => usage.kind === "unknown" ? usage.settled : usage.evidence === "no-requests" ? undefined : usage
+  const run = settled(result.usage), sessions = settled(sumUsage(result.sessions))
+  const reason = "worker did not settle usage before the deadline"
+  const evidence = run ?? sessions
+  if (!evidence) return unknownUsage(reason)
+  const subtotal = { ...evidence, missing: { ...evidence.missing } }
+  if (run && sessions) {
+    subtotal.evidence = "aggregate"
+    for (const key of tokenCategories) {
+      subtotal[key] = run[key] === null ? sessions[key] : sessions[key] === null ? run[key] : Math.max(run[key], sessions[key])
+      subtotal.missing[key] = Math.max(run.missing[key], sessions.missing[key])
+    }
+  }
+  return { kind: "unknown", reason, settled: subtotal }
 }
 
 const progressSchema = workerProgressSchema
@@ -192,8 +211,9 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
       const onStop = () => cancelPoll()
       stopped.addEventListener("abort", onStop, { once: true })
       const observe = async () => {
-        const observed = await readRecord(progressPath, stopped, progressSchema)
+        const read = await readRecord(progressPath, stopped, progressSchema)
         if (stopped.aborted) return
+        const observed = read.kind === "valid" ? read.value : undefined
         if (observed !== undefined) retain(observed)
         const discovery = observed?.record.phaseDeadlines?.discoveryEpochMs
         if (!discoveryArmed && observed?.kind === "running" && discovery != null && discovery < deadlines.analysisStopEpochMs && !discoverySettled(observed.record)) {
@@ -206,13 +226,22 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
       try { await worker.exited }
       finally { poll.abort() }
     }, deadlines.finalEpochMs, clock)
-    await withinDeadline((signal) => Promise.all([
-      readRecord(progressPath, signal, progressSchema).then((progress) => { if (progress && !signal.aborted) retain(progress) }),
-      readRecord(outputPath, signal, runtimeResultSchema).then((saved) => { if (saved && !signal.aborted) retain({ kind: "terminal", record: saved }) }),
+    let invalidFinalRecord = false
+    const finalRead = await withinDeadline((signal) => Promise.all([
+      readRecord(progressPath, signal, progressSchema).then((progress) => {
+        if (progress.kind === "invalid") invalidFinalRecord = true
+        if (progress.kind === "valid" && !signal.aborted) retain(progress.value)
+      }),
+      readRecord(outputPath, signal, runtimeResultSchema).then((saved) => {
+        if (saved.kind === "invalid") invalidFinalRecord = true
+        if (saved.kind === "valid" && !signal.aborted) retain({ kind: "terminal", record: saved.value })
+      }),
     ]), deadlines.finalEpochMs, clock)
+    invalidFinalRecord ||= finalRead.kind === "timed-out"
     const best = latest
     const settled = terminal
-    if (settled) result = settled
+    if (invalidFinalRecord) result = { ...runtimeFailure("worker final evidence is invalid", "failed", forced, "model-format"), usage: best?.usage ?? unknownUsage("worker final evidence is invalid") }
+    else if (settled) result = settled
     else if (forced || analysisElapsed) {
       const discoveryPending = best?.phaseDeadlines?.discoveryEpochMs != null && !discoverySettled(best)
       const code = discoveryPending ? "discovery-timeout" : "verification-timeout"
@@ -222,11 +251,28 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
     if (forced) {
       result = {
         ...result,
-        usage: unknownUsage("worker did not settle usage before the deadline"),
+        usage: forcedUsage(result),
         cleanup: { ...result.cleanup, ...best?.cleanup, hostClosed: result.cleanup.hostClosed || best?.cleanup.hostClosed === true, forced: true },
       }
     }
-    if ((forced || analysisElapsed) && result.status === "timeout" && options.phaseValidation && !result.acceptedOutputsCapped) {
+    if (!invalidFinalRecord && (forced || analysisElapsed)) {
+      for (const submission of result.submissions) {
+        const code = terminalRequestFailure(submission.sessionId, result.requests.records)
+        if (!code) continue
+        const error = "the model request recorded a terminal failure before worker exit"
+        const session = result.sessions.find(({ sessionID }) => sessionID === submission.sessionId)
+        const sessions = !session || session.status !== "failed" || recoverableFailureCodes.has(session.code)
+          ? [...result.sessions.filter(({ sessionID }) => sessionID !== submission.sessionId), {
+              name: submission.name, sessionID: submission.sessionId, status: "failed" as const, code, error, usage: session?.usage ?? unknownUsage("worker did not settle this session before its deadline"),
+            }]
+          : result.sessions
+        const fatalSession = !specialistSessionNameSchema.safeParse(submission.name).success || ["model-auth", "model-config", "model-refusal"].includes(code)
+        const promoteRun = fatalSession && (result.status === "complete" ? true : recoverableFailureCodes.has(result.code))
+        const acceptedOutputs = result.acceptedOutputs?.filter(({ sessionId }) => sessionId !== submission.sessionId)
+        result = promoteRun ? { ...result, status: "failed", code, error, acceptedOutputs, sessions } : { ...result, acceptedOutputs, sessions }
+      }
+    }
+    if (!invalidFinalRecord && (forced || analysisElapsed) && result.status === "timeout" && options.phaseValidation && !result.acceptedOutputsCapped) {
       for (const receipt of result.acceptedOutputs ?? []) {
         const submission = result.submissions.find(({ sessionId }) => sessionId === receipt.sessionId)
         if (!submission || result.sessions.some(({ sessionID }) => sessionID === receipt.sessionId)) continue

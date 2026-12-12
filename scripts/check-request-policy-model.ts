@@ -115,12 +115,13 @@ try {
   }
   await checkModel("circuit-breaker", breakerConfig, breakerModel, [], "CircuitBreaker")
   for (const mutation of [
-    { name: "breaker-429-trips", before: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error"}', after: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error", "rate-limit"}' },
-    { name: "breaker-two-probes", before: 'breakers[r].mode = "closed" \\/ (breakers[r].mode = "open" /\\ now >= breakers[r].until)', after: 'breakers[r].mode = "closed" \\/ now >= breakers[r].until' },
-    { name: "breaker-double-failure", before: 'fresh == n \\notin seen', after: 'fresh == TRUE' },
-    { name: "breaker-mixed-route", before: 'RouteKey(i) == Route(i)', after: 'RouteKey(i) == 1' },
-    { name: "breaker-deadline", before: '/\\ now + AdmissionSeconds <= Deadline(i)\n', after: '/\\ TRUE\n' },
-  ]) await checkModel(mutation.name, breakerConfig, replaceOnce(breakerModel, mutation.before, mutation.after), ["evidence ="], "CircuitBreaker")
+    { name: "breaker-429-trips", before: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error"}', after: 'Qualifies(c) == c \\in {"transport", "timeout", "server-error", "rate-limit"}', marker: 'rateSafe |-> FALSE' },
+    { name: "breaker-two-probes", before: 'breakers[r].mode = "closed" \\/ (breakers[r].mode = "open" /\\ now >= breakers[r].until)', after: 'breakers[r].mode = "closed" \\/ now >= breakers[r].until', marker: 'probeSafe |-> FALSE' },
+    { name: "breaker-double-failure", before: 'fresh == n \\notin seen', after: 'fresh == TRUE', marker: 'dedupSafe |-> FALSE' },
+    { name: "breaker-mixed-route", before: 'RouteKey(i) == Route(i)', after: 'RouteKey(i) == 1', marker: 'routeSafe |-> FALSE' },
+    { name: "breaker-deadline", before: '/\\ now + AdmissionSeconds <= Deadline(i)\n', after: '/\\ TRUE\n', marker: 'deadlineSafe |-> FALSE' },
+    { name: "breaker-late-failure-evicts-probe", before: 'breakers[r].mode = "closed" /\\ Len(failures)', after: 'Len(failures)', marker: 'ownershipSafe |-> FALSE' },
+  ]) await checkModel(mutation.name, breakerConfig, replaceOnce(breakerModel, mutation.before, mutation.after), [mutation.marker], "CircuitBreaker")
 
   const tests = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], repositoryDirectory)
   await writeFile(join(evidenceDirectory, "product-tests.out"), tests.output)
@@ -155,6 +156,9 @@ try {
       failure: "(fail) shared route breaker > three distinct failures" },
     { name: "product-breaker-double-failure", source: replaceOnce(source, 'if (counted.has(record)) return', 'if (false) return'),
       failure: "(fail) shared route breaker > three distinct failures" },
+    { name: "product-breaker-late-failure-evicts-probe", source: replaceOnce(source,
+      'breaker.state === "closed" && breaker.failures.length', 'breaker.failures.length'),
+      failure: "(fail) shared route breaker > a late qualifying failure preserves the active half-open probe" },
     { name: "product-breaker-mixed-route", source: replaceOnce(source,
       'JSON.stringify([route.providerId, route.endpoint, route.id])', 'JSON.stringify([route.providerId, route.endpoint])'),
       failure: "(fail) shared route breaker > three distinct failures" },

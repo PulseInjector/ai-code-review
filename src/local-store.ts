@@ -5,10 +5,10 @@ import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { z } from "zod"
 import { canonicalJson, hashJson } from "./canonical-json"
-import { historySessionsSchema, historyRuntimeEvidenceSchema, historyCandidateOccurrenceSchema, historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
+import { validHistorySalvage, historySessionsSchema, historyRuntimeEvidenceSchema, historyCandidateOccurrenceSchema, historyCandidateSchema, historyReviewResultSchema, historyVerificationSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 import { redactFloor } from "./redact"
-import { aggregateUsage } from "./usage"
+import { emptyUsage, tokenCategories, type Usage } from "./usage"
 
 const uuid = z.uuidv4()
 const repositorySchema = z.strictObject({ path: z.string().min(1) })
@@ -19,6 +19,7 @@ const runEvidenceSchema = z.strictObject({
   candidateOccurrences: z.array(historyCandidateOccurrenceSchema).default([]), runtimeEvidence: historyRuntimeEvidenceSchema.nullable().default(null),
   terminalFailure: z.enum(["none", "budget-truncated", "run-failed"]),
 }).refine((value) => value.runId === value.result.runId, "run identity mismatch")
+  .refine((value) => validHistorySalvage(value, false), "invalid salvage evidence bindings")
 const earlyFailureSchema = z.strictObject({ runId: uuid, at: instantSchema, repository: repositorySchema, code: z.string(), message: z.string() })
 const eventSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("run-started"), runId: uuid, at: instantSchema, repository: repositorySchema, versions: z.json() }),
@@ -148,6 +149,7 @@ export async function openJournal(input: { location: StoreLocation; scope: Journ
   async function append(event: StoreEvent): Promise<{ digest: string; durability: "confirmed" }> {
     if (Date.now() >= input.deadlineEpochMs) throw new Error("history deadline exceeded")
     const original = eventSchema.parse(event)
+    if (original.kind === "run-finished" && !validHistorySalvage(original.evidence, true)) throw new Error("invalid salvage text digest")
     if (Buffer.byteLength(canonicalJson(original)) > FRAME_CAP) throw new Error("history frame exceeds 4 MiB")
     const cleaned = scrub(z.json().parse(original), input.secrets)
     const parsed = eventSchema.safeParse(cleaned)
@@ -203,35 +205,66 @@ async function names(directory: string): Promise<string[]> {
   return (await readdir(directory)).sort().reverse()
 }
 
-async function readShard(path: string): Promise<{ records: StoreEvent[]; integrity: { originalDigest: string; redacted: boolean }[]; issues: HistoryIssue[]; bytes: number; mtime: number; created: number }> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+type FrameIntegrity = { originalDigest: string; redacted: boolean }
+async function scanShard(path: string, accept: (event: StoreEvent, integrity: FrameIntegrity) => void) {
+  const before = await lstat(path)
+  const safe = (stat: typeof before) => !stat.isSymbolicLink() && stat.isFile() && (stat.mode & 0o077) === 0 && stat.nlink === 1
+  if (!safe(before)) throw new Error("history shards must be private regular files")
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await file.stat()
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.nlink !== 1) throw new Error("history shards must be private regular files")
-    const text = await file.readFile("utf8")
-    const lines = text.split("\n")
-    const fragment = lines.pop()
-    const issues: HistoryIssue[] = fragment ? [{ path, code: "incomplete-tail", line: lines.length + 1 }] : []
-    const records: StoreEvent[] = []
-    const integrity: { originalDigest: string; redacted: boolean }[] = []
-    let writer: string | undefined
-    let consumed = 0
-    for (const [sequence, line] of lines.entries()) {
+    if (!safe(stat) || stat.dev !== before.dev || stat.ino !== before.ino) throw new Error("history shard changed during admission")
+    const issues: HistoryIssue[] = []
+    let writer: string | undefined, sequence = 0, consumed = 0, sealed = false
+    const chunk = Buffer.alloc(64 * 1024)
+    let pending: Buffer[] = [], length = 0
+    const line = () => {
       try {
-        const json: unknown = JSON.parse(line)
-        if (json && typeof json === "object" && "version" in json && json.version !== 2) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); break }
+        const json: unknown = JSON.parse(Buffer.concat(pending, length).toString("utf8"))
+        if (json && typeof json === "object" && "version" in json && json.version !== 2) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); return false }
         const frame = frameSchema.parse(json)
         const { digest, ...base } = frame
         writer ??= frame.writerId
-        if (Buffer.byteLength(line) + 1 > FRAME_CAP || hashJson(base) !== digest || frame.sequence !== sequence || frame.writerId !== writer || records.at(-1)?.kind === "shard-sealed") throw new Error("invalid frame")
+        if (hashJson(base) !== digest || frame.sequence !== sequence || frame.writerId !== writer || sealed ||
+          !frame.redacted && frame.originalDigest !== hashJson(frame.event) ||
+          frame.event.kind === "run-finished" && !frame.redacted && !validHistorySalvage(frame.event.evidence, true)) throw new Error("invalid frame")
         if (frame.event.kind === "shard-sealed" && (frame.event.writerId !== writer || frame.event.sequence !== sequence || frame.event.frames !== sequence || frame.event.bytes !== consumed)) throw new Error("invalid seal")
-        records.push(frame.event)
-        integrity.push({ originalDigest: frame.originalDigest, redacted: frame.redacted })
-        consumed += Buffer.byteLength(line) + 1
-      } catch { issues.push({ path, code: "damaged-frame", line: sequence + 1 }); break }
+        sealed = frame.event.kind === "shard-sealed"
+        accept(frame.event, { originalDigest: frame.originalDigest, redacted: frame.redacted })
+        consumed += length + 1
+        sequence++
+        return true
+      } catch { issues.push({ path, code: "damaged-frame", line: sequence + 1 }); return false }
     }
-    return { records, integrity, issues, bytes: stat.size, mtime: stat.mtimeMs, created: stat.birthtimeMs }
+    scan: while (true) {
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, null)
+      if (!bytesRead) {
+        if (length) issues.push({ path, code: "incomplete-tail", line: sequence + 1 })
+        break
+      }
+      let offset = 0
+      while (offset < bytesRead) {
+        const next = chunk.indexOf(10, offset)
+        const newline = next >= 0 && next < bytesRead ? next : bytesRead
+        const size = newline - offset
+        if (length + size + 1 > FRAME_CAP) { issues.push({ path, code: "damaged-frame", line: sequence + 1 }); break scan }
+        if (size) pending.push(Buffer.from(chunk.subarray(offset, newline)))
+        length += size
+        if (newline < bytesRead) {
+          if (!line()) break scan
+          pending = []; length = 0
+        }
+        offset = newline + 1
+      }
+    }
+    return { issues, bytes: stat.size, mtime: stat.mtimeMs, created: stat.birthtimeMs }
   } finally { await file.close() }
+}
+
+async function readShard(path: string) {
+  const records: StoreEvent[] = [], integrity: FrameIntegrity[] = []
+  const metadata = await scanShard(path, (event, receipt) => { records.push(event); integrity.push(receipt) })
+  return { ...metadata, records, integrity }
 }
 
 function semanticKey(event: StoreEvent): string {
@@ -344,31 +377,71 @@ export function parseTelemetrySince(value: string | undefined): number | undefin
 }
 
 export async function historyTelemetry(input: { location: StoreLocation; since?: string }) {
-  const since = parseTelemetrySince(input.since)
-  const snapshot = await readHistory({ location: input.location, query: { kind: "telemetry" } })
-  const events = snapshot.records.filter((event) => {
-    const at = event.kind === "run-started" ? event.at : event.kind === "run-finished" || event.kind === "run-failed-before-snapshot" ? event.evidence.at : undefined
-    return at !== undefined && (since === undefined || Date.parse(at) >= since)
-  })
-  const finished = events.flatMap((event) => event.kind === "run-finished" ? [event.evidence] : [])
-  const completedIds = new Set(snapshot.records.flatMap((event) => event.kind === "run-finished" || event.kind === "run-failed-before-snapshot" ? [event.evidence.runId] : []))
-  const countBy = (values: string[]) => Object.fromEntries([...new Set(values)].sort().map((key) => [key, values.filter((value) => value === key).length]))
-  const sessions = finished.flatMap(({ sessions }) => sessions)
-  const spans = finished.flatMap(({ runtimeEvidence }) => runtimeEvidence?.readBudget.records ?? [])
+  const since = parseTelemetrySince(input.since), { location } = input
+  await admit(location.root, location.forbiddenCheckouts)
+  await names(join(location.root, "journals"))
+  const directory = join(location.root, "journals", "review")
+  const seen = new Map<string, { eventDigest: string; originalDigest: string }>()
+  const started = new Set<string>(), completed = new Set<string>(), issues: HistoryIssue[] = []
+  const terminalStates = new Map<string, number>(), exclusionReasons = new Map<string, number>(), incompleteReasons = new Map<string, number>(), breakerEvents = new Map<string, number>()
+  const increment = (counts: Map<string, number>, key: string) => counts.set(key, (counts.get(key) ?? 0) + 1)
+  const sorted = (counts: Map<string, number>) => Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b)))
+  let runs = 0, scannedShards = 0, unknownUsageSessions = 0, salvagedSessions = 0
+  const subtotal = emptyUsage(), availableCategories = new Set<typeof tokenCategories[number]>()
+  let unknownReason: string | undefined, settledRuns = 0
+  const steps = { known: 0, unavailableSessions: 0 }, returnedLineSpans = { records: 0, lines: 0, unavailableRecords: 0 }
+  const cappedEvidence = { acceptedOutputs: 0, breakerEvents: 0 }
+  for (const name of (await names(directory)).filter((name) => shardName.test(name))) {
+    const path = join(directory, name)
+    const shard = await scanShard(path, (event, integrity) => {
+      if (event.kind === "shard-sealed") return
+      const key = semanticKey(event), eventDigest = hashJson(event), previous = seen.get(key)
+      if (previous) {
+        if (previous.eventDigest !== eventDigest || previous.originalDigest !== integrity.originalDigest) issues.push({ path, code: "conflict", line: 0 })
+        return
+      }
+      seen.set(key, { eventDigest, originalDigest: integrity.originalDigest })
+      if (event.kind === "run-finished" || event.kind === "run-failed-before-snapshot") completed.add(event.evidence.runId)
+      const at = event.kind === "run-started" ? event.at : event.kind === "run-finished" || event.kind === "run-failed-before-snapshot" ? event.evidence.at : undefined
+      if (at === undefined || since !== undefined && Date.parse(at) < since) return
+      if (event.kind === "run-started") { started.add(event.runId); return }
+      if (event.kind === "run-failed-before-snapshot") { increment(terminalStates, "failed-before-snapshot"); return }
+      if (event.kind !== "run-finished") return
+      const { result, sessions, runtimeEvidence } = event.evidence
+      runs++
+      increment(terminalStates, result.status)
+      for (const { reason } of result.coverage.excludedPaths) increment(exclusionReasons, reason)
+      for (const { reason } of result.coverage.incompletePaths) increment(incompleteReasons, reason)
+      const settled = result.usage.kind === "known" ? result.usage : result.usage.settled
+      if (result.usage.kind === "unknown") unknownReason ??= result.usage.reason
+      if (settled) settledRuns++
+      for (const key of tokenCategories) {
+        subtotal.missing[key] += settled?.missing[key] ?? 1
+        if (settled?.[key] != null) { subtotal[key] = (subtotal[key] ?? 0) + settled[key]; availableCategories.add(key) }
+      }
+      for (const session of sessions) {
+        if (session.usage.kind === "unknown") unknownUsageSessions++
+        if (session.salvage?.kind === "accepted") salvagedSessions++
+        steps.known += session.steps?.count ?? 0
+        if (session.steps?.count == null) steps.unavailableSessions++
+      }
+      for (const { firstLine, lastLine } of runtimeEvidence?.readBudget.records ?? []) {
+        if (firstLine !== null && lastLine !== null) { returnedLineSpans.records++; returnedLineSpans.lines += lastLine - firstLine + 1 }
+        if (firstLine === null) returnedLineSpans.unavailableRecords++
+      }
+      for (const { kind } of runtimeEvidence?.breakerEvents ?? []) increment(breakerEvents, kind)
+      if (runtimeEvidence?.acceptedOutputsCapped) cappedEvidence.acceptedOutputs++
+      if (runtimeEvidence?.breakerEventsCapped) cappedEvidence.breakerEvents++
+    })
+    scannedShards++
+    issues.push(...shard.issues)
+  }
+  subtotal.evidence = runs ? "aggregate" : "no-requests"
+  for (const key of tokenCategories) if (runs && !availableCategories.has(key)) subtotal[key] = null
+  const usage: Usage = unknownReason === undefined ? subtotal : { kind: "unknown", reason: unknownReason, ...(settledRuns ? { settled: subtotal } : {}) }
   return {
-    runs: finished.length, terminalStates: countBy([...finished.map(({ result }) => result.status), ...events.flatMap((event) => event.kind === "run-failed-before-snapshot" ? ["failed-before-snapshot"] : [])]),
-    unfinishedRuns: events.filter((event) => event.kind === "run-started" && !completedIds.has(event.runId)).length,
-    exclusionReasons: countBy(finished.flatMap(({ result }) => result.coverage.excludedPaths.map(({ reason }) => reason))),
-    incompleteReasons: countBy(finished.flatMap(({ result }) => result.coverage.incompletePaths.map(({ reason }) => reason))),
-    usage: aggregateUsage(finished.map(({ result }) => result.usage)), unknownUsageSessions: sessions.filter(({ usage }) => usage.kind === "unknown").length,
-    steps: { known: sessions.reduce((sum, session) => sum + (session.steps?.count ?? 0), 0), unavailableSessions: sessions.filter((session) => session.steps?.count == null).length },
-    returnedLineSpans: { records: spans.filter(({ firstLine, lastLine }) => firstLine !== null && lastLine !== null).length,
-      lines: spans.reduce((sum, { firstLine, lastLine }) => sum + (firstLine !== null && lastLine !== null ? lastLine - firstLine + 1 : 0), 0),
-      unavailableRecords: spans.filter(({ firstLine }) => firstLine === null).length },
-    salvagedSessions: sessions.filter(({ salvage }) => salvage?.kind === "accepted").length,
-    breakerEvents: countBy(finished.flatMap(({ runtimeEvidence }) => runtimeEvidence?.breakerEvents.map(({ kind }) => kind) ?? [])),
-    cappedEvidence: { acceptedOutputs: finished.filter(({ runtimeEvidence }) => runtimeEvidence?.acceptedOutputsCapped).length,
-      breakerEvents: finished.filter(({ runtimeEvidence }) => runtimeEvidence?.breakerEventsCapped).length },
-    issues: snapshot.issues, scannedShards: snapshot.scannedShards,
+    runs, terminalStates: sorted(terminalStates), unfinishedRuns: [...started].filter((id) => !completed.has(id)).length,
+    exclusionReasons: sorted(exclusionReasons), incompleteReasons: sorted(incompleteReasons), usage, unknownUsageSessions,
+    steps, returnedLineSpans, salvagedSessions, breakerEvents: sorted(breakerEvents), cappedEvidence, issues, scannedShards,
   }
 }

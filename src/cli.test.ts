@@ -293,3 +293,43 @@ test("PR planning disposes its fixed repository on success and analysis failure"
     expect(disposed).toBe(2)
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
+
+test.each(["fork", "closed", "draft"] as const)("PR planning skips %s before fetching fixed material", async (reason) => {
+  const { createBudget, systemClock } = await import("./budget")
+  const { createGitHubReader } = await import("./github")
+  const { gitShaSchema, repositoryNameSchema, repositoryIdSchema, prNumberSchema } = await import("./identity")
+  let prepares = 0
+  const github = { ...createGitHubReader({ GITHUB_TOKEN: "injected-no-network" }),
+    capturePullRequest: async () => ({ identity: { repository: repositoryNameSchema.parse("o/r"), repositoryId: repositoryIdSchema.parse("1"), pr: prNumberSchema.parse(1) }, baseSha: gitShaSchema.parse("a".repeat(40)), headSha: gitShaSchema.parse("b".repeat(40)), observedAt: "2026-12-12T00:00:00Z", eligibility: { kind: "skip" as const, reason } }),
+    prepareFixedRepository: async (): Promise<never> => { prepares++; throw new Error("ineligible PR must not fetch") },
+  }
+  const outputs: string[] = []
+  const command = ["review", "--plan", "--repository", "o/r", "--pr", "1"]
+  for (let index = 0; index < 2; index++) expect(await dispatchCommand(command, { env: {}, planDependencies: { github, budget: createBudget(systemClock, 600_000) }, stdout: (line) => outputs.push(line) })).toBe(0)
+  expect(prepares).toBe(0)
+  expect(outputs[0]).toBe(outputs[1])
+  expect(JSON.parse(outputs[0]!)).toEqual({ snapshot: null, changedPaths: [], includedPaths: [], excludedPaths: [], incompletePaths: [], diagnostics: [], patchBudget: { limitBytes: 0, admittedBytes: 0 }, contextBudget: { limitBytes: 0, maxChangedFiles: 0, admittedBytes: 0 }, models: { kind: "unconfigured", missing: ["REVIEW_MODEL_BASE_URL", "REVIEW_MODEL_ID"] }, skip: { reason } })
+})
+
+test("specialist verification failure preserves merge artifacts and raw occurrences in history", async () => {
+  const { specialistTimeoutWorker } = await import("./fixtures/specialist-timeout")
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "cli-failed-merge-"))
+  try {
+    const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo), stdout: string[] = []
+    const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "merge-key" }
+    const exit = await dispatchCommand(["--repo", repo, "--base", commits.baseSha, "--head", commits.defectSha, "--out", join(scratch, "run")], { env, stdout: (line) => stdout.push(line), stderr: () => {}, localReview: (input, options) => runReview(input, { ...options, discovery: { kind: "forced-specialists" }, runWorker: specialistTimeoutWorker }) })
+    expect(exit).toBe(1)
+    expect(JSON.parse(stdout[0]!).history.kind).toBe("committed")
+    const merge = JSON.parse(await readFile(join(scratch, "run/discovery-merge.json"), "utf8"))
+    expect(merge.rawCandidates).toHaveLength(18)
+    expect(merge.candidates).toHaveLength(8)
+    expect(merge.dispositions.filter((item: { kind: string }) => item.kind === "candidate-cap")).toHaveLength(2)
+    expect(JSON.parse(await readFile(join(scratch, "run/candidate-identities.json"), "utf8"))).toHaveLength(18)
+    const history = await readHistory({ location: await resolveStoreLocation({ env, forbiddenCheckouts: [] }), query: { kind: "runs" } })
+    expect(history.issues).toEqual([])
+    const finished = history.records.find(({ kind }) => kind === "run-finished")
+    if (finished?.kind !== "run-finished") throw new Error("expected persisted failure")
+    expect(finished.evidence.candidateOccurrences).toHaveLength(18)
+    expect(finished.evidence.result.coverage.notes).toContain("Specialist discovery exceeded the eight-candidate admission cap.")
+  } finally { await rm(scratch, { recursive: true, force: true }) }
+})

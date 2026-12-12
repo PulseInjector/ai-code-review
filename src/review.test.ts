@@ -196,3 +196,15 @@ test("accepted verification at its deadline produces a partial local report with
   expect(run.failure?.runtime?.sessions[1]).toMatchObject({ status: "timeout", salvage: { kind: "accepted" } })
   expect(run.artifacts.result.stageErrors).not.toHaveLength(0)
 })
+
+test("a timed-out second verification batch retains the first batch's keeps in a local partial", async () => {
+  const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
+  const run = await runReview(input("second-batch-timeout"), { model: () => configuration, runWorker: async () => {
+    const runtime = completed(candidates, candidates.slice(0, 4).map(({ id }) => ({ ...keep, candidateId: id })))
+    runtime.sessions.push({ name: "verify-1", status: "timeout", code: "verification-timeout", error: "deadline", usage: { kind: "unknown", reason: "deadline" } })
+    return { ...runtime, status: "timeout", code: "verification-timeout", error: "deadline" }
+  } })
+  expect(run.artifacts.result).toMatchObject({ status: "partial", coverage: { unverifiedCandidateIds: ["C-5"] } })
+  expect(run.artifacts.result.issues.map(({ candidate }) => candidate.id)).toEqual(["C-1", "C-2", "C-3", "C-4"])
+  expect(run.failure?.checkpoint.kind).toBe("verified")
+})

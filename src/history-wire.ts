@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { hashText } from "./canonical-json"
 
 const exclusionSchema = z.strictObject({
   path: z.string().min(1), reason: z.enum(["security-policy", "generated", "vendored", "noise"]),
@@ -175,3 +176,30 @@ export const historyRuntimeEvidenceSchema = z.strictObject({
   breakerEvents: z.array(z.strictObject({ route: z.strictObject({ provider: z.string(), endpoint: z.string(), model: z.string() }), at: z.iso.datetime({ offset: true }), kind: z.enum(["failure", "opened", "denied", "probe", "closed", "probe-released"]), sessionId: z.string(), requestSequence: z.int().positive().nullable(), failureClass: z.enum(["rate-limit", "timeout", "transport", "server-error", "auth", "quota", "invalid-request", "content-filter", "other"]).nullable(), cooldownUntil: z.int().nonnegative().nullable() })).max(256),
 })
 export const historyCandidateOccurrenceSchema = z.strictObject({ occurrenceId: identifierSchema, canonicalId: identifierSchema, modelId: identifierSchema, candidate: historyCandidateSchema })
+
+export function validHistorySalvage(input: {
+  result: { snapshot: z.infer<typeof snapshotSchema> }; sessions: z.infer<typeof historySessionsSchema>;
+  runtimeEvidence: z.infer<typeof historyRuntimeEvidenceSchema> | null;
+}, verifyText: boolean): boolean {
+  for (const session of input.sessions) {
+    if (session.salvage?.kind !== "accepted") continue
+    const expectedPhase = session.name === "discover" || session.name.startsWith("discover-") ? "discover"
+      : session.name.startsWith("verify") ? "verify"
+      : session.name.startsWith("recheck-") ? "recheck" : undefined
+    const salvage = session.salvage, runtime = input.runtimeEvidence
+    if (!expectedPhase || session.status !== "timeout" || session.sessionID !== salvage.sessionId || !runtime || runtime.acceptedOutputsCapped ||
+      JSON.stringify(salvage.snapshot) !== JSON.stringify(input.result.snapshot) ||
+      !salvage.callIds.length || new Set(salvage.callIds).size !== salvage.callIds.length) return false
+    const records = runtime.acceptedOutputs.filter(({ sessionId }) => sessionId === salvage.sessionId)
+    if (!records.length || records.length !== salvage.callIds.length || new Set(records.map(({ text }) => text)).size !== 1 ||
+      new Set(records.map(({ callId }) => callId)).size !== records.length) return false
+    for (const callId of salvage.callIds) {
+      const record = records.find((record) => record.callId === callId)
+      if (!record || record.phase !== expectedPhase || record.promptDigest !== salvage.promptDigest ||
+        JSON.stringify(record.snapshot) !== JSON.stringify(salvage.snapshot) ||
+        JSON.stringify(record.candidateIds) !== JSON.stringify(salvage.candidateIds) ||
+        verifyText && hashText(record.text) !== salvage.textDigest) return false
+    }
+  }
+  return true
+}
