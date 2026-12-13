@@ -420,10 +420,6 @@ export function proposalDigest(proposal: StateProposal): Sha256 {
   return hashJson(proposal)
 }
 
-export function findingCandidateDigest(issue: PublishedIssue): Sha256 {
-  return hashJson(issue)
-}
-
 export function primaryFinding(state: StateCore, id: z.infer<typeof findingIdSchema>): Finding {
   const validated = stateCoreSchema.parse(state)
   const found = validated.findings.find((finding) => finding.id === id)

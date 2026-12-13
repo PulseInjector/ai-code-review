@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import pkg from "../../package.json"
+import { actionCompositeTimeoutMs, verificationTestTimeoutMs } from "./action-cli"
 
 const root = join(import.meta.dir, "../..")
 const areas = ["cli", "snapshot", "runtime", "github", "java", "history", "eval", "orchestration"] as const
@@ -74,6 +75,51 @@ async function doctor(live: boolean): Promise<boolean> {
 
 type Check = { name: string; run: () => Promise<void> }
 
+const areaTests: Record<Area, string[]> = {
+  cli: ["src/cli.test.ts", "src/verification/cli.test.ts"],
+  snapshot: ["src/git-blobs.test.ts", "src/coverage.test.ts", "src/context.test.ts", "src/report.test.ts", "src/fixtures/java-eval.test.ts"],
+  runtime: ["src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts", "src/runtime/specialists.test.ts", "src/runtime/metering.test.ts"],
+  github: ["src/action.test.ts", "src/action-entry.test.ts", "src/cli.test.ts", "src/pr-review.test.ts", "src/handoff.test.ts", "src/github.test.ts", "src/publish.test.ts", "src/churn-guard.test.ts", "src/feedback.test.ts", "scripts/workflows.test.ts", "src/state.test.ts", "src/comment.test.ts"],
+  java: ["src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts", "src/fixtures/java-eval.test.ts"],
+  history: ["src/redact.test.ts", "src/local-store.test.ts"],
+  eval: ["scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval-external.test.ts", "src/eval-locator.test.ts", "src/eval.test.ts"],
+  orchestration: ["src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"],
+}
+
+function commandCheck(drive: Drive, name: string, argv: string[], overrides?: NodeJS.ProcessEnv): Check {
+  return { name, run: async () => {
+    const result = await drive(name, argv, overrides)
+    if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}; see ${name}.stderr.txt and ${name}.stdout.txt`)
+  } }
+}
+
+export function localChecks({ selectedAreas, drive, scratch, evidence }: {
+  selectedAreas?: Area[]; drive: Drive; scratch: string; evidence: string
+}): Check[] {
+  const command = (name: string, argv: string[], overrides?: NodeJS.ProcessEnv) => commandCheck(drive, name, argv, overrides)
+  const cli = (area: "cli" | "snapshot"): Check => ({ name: area, run: async () => {
+    const { verifyReviewCli } = await import("./review-cli")
+    await verifyReviewCli({ area, drive, scratch, evidence })
+  } })
+  const history: Check = { name: "history journey", run: async () => {
+    const { verifyHistoryCli } = await import("./history-cli")
+    await verifyHistoryCli({ drive, scratch, evidence })
+  } }
+  const sdk = command("sdk", run("smoke:sdk"))
+  const java = command("java", run("smoke:java"))
+  if (!selectedAreas) return [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), history]
+
+  const files = [...new Set(selectedAreas.flatMap((area) => areaTests[area]))]
+  const checks = [command(selectedAreas.length === 1 ? `${selectedAreas[0]}-tests` : "area-tests", test(...files))]
+  if (selectedAreas.includes("runtime")) checks.push(sdk)
+  if (selectedAreas.includes("java")) checks.push(java)
+  if (selectedAreas.includes("cli")) checks.push(cli("cli"))
+  if (selectedAreas.includes("snapshot")) checks.push(cli("snapshot"))
+  if (selectedAreas.includes("history")) checks.push(history)
+  if (selectedAreas.includes("github")) checks.push(command("github-action-composite", run("src/verification/action-cli.ts"), { REVIEW_VERIFICATION_EVIDENCE_DIRECTORY: evidence }))
+  return checks
+}
+
 async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<boolean> {
   const live = mode.kind === "live"
   const apiKey = live ? await configuredModel().then(({ apiKey }) => apiKey, () => {
@@ -92,7 +138,10 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
   const commands: { name: string; argv: string[]; exitCode: number; durationMs: number; stdout: string; stderr: string }[] = []
   const drive: Drive = async (name, argv, overrides, cwd) => {
     const started = Date.now()
-    const result = await execute(argv, { ...env, ...overrides }, live ? 1_000_000 : ["tests", "runtime-tests"].includes(name) ? 300_000 : 120_000, cwd)
+    const timeout = live ? 1_000_000 : name === "github-action-composite" ? actionCompositeTimeoutMs
+      : name === "tests" || name === "area-tests" ? 2 * verificationTestTimeoutMs
+      : name.endsWith("-tests") ? verificationTestTimeoutMs : 120_000
+    const result = await execute(argv, { ...env, ...overrides }, timeout, cwd)
       .catch((error: unknown) => ({ exitCode: 1, stdout: "", stderr: String(error) }))
     const stdout = `${name}.stdout.txt`
     const stderr = `${name}.stderr.txt`
@@ -100,35 +149,8 @@ async function verify(mode: Extract<Mode, { kind: "local" | "live" }>): Promise<
     commands.push({ name, argv, exitCode: result.exitCode, durationMs: Date.now() - started, stdout, stderr })
     return result
   }
-  const command = (name: string, argv: string[]): Check => ({ name, run: async () => {
-    const result = await drive(name, argv)
-    if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}; see ${name}.stderr.txt and ${name}.stdout.txt`)
-  } })
-
-  const cli = (area: "cli" | "snapshot"): Check => ({ name: area, run: async () => {
-    const { verifyReviewCli } = await import("./review-cli")
-    await verifyReviewCli({ area, drive, scratch, evidence })
-  } })
-  const sdk = command("sdk", run("smoke:sdk"))
-  const java = command("java", run("smoke:java"))
-  const local: Record<Area, Check[]> = {
-    cli: [cli("cli")],
-    snapshot: [cli("snapshot"), command("snapshot-tests", test("src/git-blobs.test.ts", "src/coverage.test.ts", "src/context.test.ts", "src/report.test.ts", "src/fixtures/java-eval.test.ts"))],
-    runtime: [sdk, command("runtime-tests", test("src/model-routing.test.ts", "src/rechecks.test.ts", "src/budget.test.ts", "src/runtime/runtime.test.ts", "src/runtime/worker-process.test.ts", "src/runtime/request-policy.test.ts", "src/runtime/scripted-provider.test.ts", "src/runtime/specialists.test.ts"))],
-    github: [{ name: "github journeys", run: async () => {
-      const { verifyGithubCli } = await import("./github-cli")
-      await verifyGithubCli(drive)
-    } }],
-    java: [java, command("java-fixtures", test("src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts", "src/fixtures/java-eval.test.ts"))],
-    history: [command("history-tests", test("src/redact.test.ts", "src/local-store.test.ts")), { name: "history journey", run: async () => {
-      const { verifyHistoryCli } = await import("./history-cli")
-      await verifyHistoryCli({ drive, scratch, evidence })
-    } }],
-    orchestration: [command("orchestration-tests", test("src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"))],
-    eval: [command("eval-tests", test("scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval-external.test.ts", "src/eval-locator.test.ts", "src/eval.test.ts"))],
-  }
-  const checks = live ? [command("model", run("smoke:model")), command("acceptance", run("smoke:review"))]
-    : mode.areas ? mode.areas.flatMap((area) => local[area]) : [command("typecheck", run("typecheck")), command("tests", run("test")), sdk, java, cli("cli"), cli("snapshot"), ...local.history]
+  const checks = mode.kind === "live" ? [commandCheck(drive, "model", run("smoke:model")), commandCheck(drive, "acceptance", run("smoke:review"))]
+    : localChecks({ selectedAreas: mode.areas, drive, scratch, evidence })
   const results: { name: string; status: "pass" | "fail" | "skipped"; reason?: string }[] = []
   let removedScratch = false
   try {

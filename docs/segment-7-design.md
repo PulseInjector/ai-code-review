@@ -92,8 +92,8 @@ A report contains `metrics.json`, per-case evidence, and `summary.md`.
 Comparison emits `comparison.json` with the structured verdict and gate results.
 All generated files remain outside the repository.
 
-Multi-arm batches require an explicit arm selection. The proposed comparison
-flags are `--baseline-arm <arm>` and `--candidate-arm <arm>`. A comparison with
+Multi-arm batches require an explicit arm selection. The comparison flags are
+`--baseline-arm <arm>` and `--candidate-arm <arm>`. A comparison with
 multiple arms and no selection fails. It never pools arms into a single verdict.
 `report` can show separate arm reports without a pooled promotion claim.
 
@@ -113,15 +113,15 @@ one JSON summary. Progress and sanitized errors use standard error.
 | `src/eval-metrics.ts` | Pure scoring, exact rational aggregation, all comparison gates, and deterministic rendering data. It accepts validated normalized records only. |
 | `src/eval-contracts.ts` | Current strict schemas, normalized types, metric applicability, sealed bundles, and report schemas. It has no side effects. |
 | `src/eval-internal.ts` | Internal schedule normalization, adjudication DAG resolution, truth binding, and follow-up records. Untrusted journals become validated normalized cases here. |
-| Proposed `src/eval-external.ts` | Dataset parsing, leakage removal, archive admission, fixed snapshot reconstruction, and locator normalization. External fields never bypass validation. |
-| Proposed `src/eval-locator.ts` | Pure maximum-cardinality, minimum-distance matching with deterministic tie-breaking. It emits proxy outcomes, not human truth. |
+| `src/eval-external.ts` | Dataset parsing, leakage removal, archive admission, fixed snapshot reconstruction, and locator normalization. External fields never bypass validation. |
+| `src/eval-locator.ts` | Pure maximum-cardinality, minimum-distance matching with deterministic tie-breaking. It emits proxy outcomes, not human truth. |
 | `src/eval-follow-up.ts` | Loads fixed prior cards and independently recorded later-snapshot classes. Only the prior finding enters model requests. |
 | `src/fixtures/java-eval.ts` | Internal fixture commits, tri-state case truth, severity labels, and family separation. |
 | `src/product-identity.ts` | Separate product-source identity and committed evaluation registry identity. |
 | `src/model-routing.ts` | Price table version 2 and secret-free route identity. |
 | `src/history-wire.ts`, `src/local-store.ts` | Existing frame 2 integrity and physical-run evidence. Evaluation payload validation belongs to the eval boundary. |
 
-These proposed modules replace responsibilities, not duplicate engines.
+These modules replace responsibilities, not duplicate engines.
 `src/eval-metrics.ts` remains the public core entry. Runtime code cannot import
 eval adapters or labels. Only the CLI and eval controller access local history,
 subject to `scripts/check-boundaries.ts`. That checker expands its controller
@@ -580,7 +580,7 @@ rows, and source manifests contain no secrets or authentication headers.
 
 | Invariant | Owner | Proof |
 | --- | --- | --- |
-| One validated normalized contract feeds one zero-I/O core. | Proposed contracts and adapters, `src/eval-metrics.ts` | Boundary checks and pure fixture scoring without filesystem or model dependencies. |
+| One validated normalized contract feeds one zero-I/O core. | Contracts and adapters, `src/eval-metrics.ts` | Boundary checks and pure fixture scoring without filesystem or model dependencies. |
 | Every displayed card and frozen root is accounted for once. | Core ledger and loss assignment | Matrix B1, B2, C4, and D2. |
 | Attribution and physical accounting cannot accept fabricated inputs. | Seal constructor, registry, `src/product-identity.ts` | Matrix A1 through A8. |
 | Pending evidence cannot erase a proven regression. | Comparison Stage 1 | Matrix B8 and C8, including all possible completions of bounded fixtures. |
@@ -588,7 +588,7 @@ rows, and source manifests contain no secrets or authentication headers.
 | Unsupported capabilities never receive perfect scores. | Typed applicability and registry | Matrix B4, B5, B6, and D7. |
 | Recheck observations are real and blind. | Internal adapter and controller | Matrix B7 plus `src/eval.test.ts` scripted runtime observations. |
 | Exclusions and failed external slots remain in denominators. | External adapter and core | Matrix D1, D2, and external fixture tests. |
-| Truth cannot enter model material. | Adapter snapshot preparation | Leakage-canary tests in `src/eval.test.ts` and proposed `src/eval-external.test.ts`. |
+| Truth cannot enter model material. | Adapter snapshot preparation | Leakage-canary tests in `src/eval.test.ts` and `src/eval-external.test.ts`. |
 | Old eval schemas cannot be interpreted as current data. | Current eval parsers | Version rejection in `src/eval.test.ts` and `src/fixtures/java-eval.test.ts`. |
 
 ## 9. Verification for plan acceptance rows
@@ -644,7 +644,7 @@ proof and do not replace these rows.
 | S7-A1: Normalized core and schema cutover | `bun test src/eval-metrics.test.ts src/eval.test.ts src/fixtures/java-eval.test.ts src/model-routing.test.ts`. Current-version parsers reject every old format. | No model evidence is needed to prove schema rejection. A later live batch confirms that current writers produce readable records. |
 | S7-A2: Four axes and comparison protocol | All 34 matrix rows, `verificationFalseKillRate` non-inferiority fixtures, exact boundary fixtures, pure replay, and import-boundary checks. | Preregistered internal dev comparisons report all axes, repeat counts, applicability, and provisional scope. |
 | S7-A3: Blind incremental follow-up | Scripted persists, addressed, invalid citation, and unknown cases in `src/eval.test.ts` and `src/rechecks.test.ts`. | Real follow-up sessions on fixed persist and fix snapshots, with independent human adjudication and populated observations. |
-| S7-A4: External adapters and locator matching | Proposed `src/eval-external.test.ts` and `src/eval-locator.test.ts` cover source fields, leakage, archives, unresolved locations, assignment ties, and failed slots. | One pinned pilot per source records import revision, license, coverage, failures, and proxy metric names. These pilots make no leaderboard-equivalence claim. |
+| S7-A4: External adapters and locator matching | `src/eval-external.test.ts` and `src/eval-locator.test.ts` cover source fields, leakage, archives, unresolved locations, assignment ties, and failed slots. | One pinned pilot per source records import revision, license, coverage, failures, and proxy metric names. These pilots make no leaderboard-equivalence claim. |
 | S7-A5: Statistical scope and measurement | Matrix A8, C5 through C10, and D3 through D6. Exact inference tests include a computation-limit refusal. | A confirmed verdict requires a new blind suite with at least 20 independent families and first-observation truth. If absent, the report explicitly stops at provisional evidence. |
 | S7-A6: Integrated acceptance | `bun run verify doctor`, `bun run typecheck`, `bun test`, and `bun run verify`. Pure report replay is byte-identical after canonical export. | `bun run smoke:model`, `bun run smoke:review`, internal dev and follow-up batches, and both external pilots. Run failures remain in published denominators. |
 
@@ -693,15 +693,11 @@ stub recheck schedules, and parallel decoders.
 | C1: Pure core, internal schema cutover, and blind follow-up | Separate product and evaluation provenance, implement the normalized zero-I/O Claim Ledger, four axes, and five-stage veto-first comparator, delete the old scoring engine, and cut over every internal eval schema once (`evalConfigSchema` 3, `frozenBatchSchema` 4, `observationSchema` 2, `metrics-v4`, `comparisonSchemaVersion` 1, `priceTableSchema` 2, `caseCatalogSchema` 2, and `truthSchema` 2). Route the controller through the internal adapter and populate real blind follow-up rechecks. | Segment 6 final acceptance and `bun test src/eval-metrics.test.ts src/eval.test.ts`. | `bun run typecheck`, full `bun test` (including all 34 red-team matrix rows, `verificationFalseKillRate` fixtures, old-version rejection, and scripted blind rechecks in `src/rechecks.test.ts`), and `bun run verify --area cli --area java --area runtime --area orchestration`. |
 | C2: External adapters, pilots, and segment acceptance | Add isolated SWR-Bench and AACR-Bench v2 adapters, `externalSnapshotSchema` version 2, and deterministic locator matching while retaining C1 schemas except the two corrected external adapter tags. Run preregistered dev, follow-up, and external pilots, align documentation, and record all `S7-A1` through `S7-A6` evidence separately. | C1 checks pass. | `bun test src/eval-external.test.ts src/eval-locator.test.ts`, every command in `S7-A6`, canonical report replay, and separate live and pilot records stating evidence class and maximum justified tier. |
 
-Only C1 permits scoped temporary type and fixture failures during its uncommitted
-cutover. Its affected set is evaluation contracts, controller calls,
-configurations, price fixtures, case catalog, truth, blind recheck integration,
-and dependent tests. C1 closes with full tests green and real recheck execution
-in place, leaving no stub intermediate checkpoint. C2 adds
-`externalSnapshotSchema` version 2 and external pilot evidence without modifying
-the C1 internal wire structures. The batch adapter enum replaces only the two
-external tags with `swr-bench-v2` and `aacr-bench-v2-v2`; `internal-v2` stays
-unchanged. No legacy decoder is introduced.
+C1 was the only checkpoint allowed to carry temporary type or fixture failures,
+and it closed with full tests green and real recheck execution. C2 added the
+external contracts without changing the C1 internal wire structures. Only the
+two external batch tags became `swr-bench-v2` and `aacr-bench-v2-v2`. The
+`internal-v2` tag is unchanged, and no legacy decoder exists.
 
 
 ## 12. C1 checkpoint record
@@ -731,8 +727,9 @@ contract, atomic acceptance claims, exact four-repeat bootstrap reference,
 non-cloned family confirmation, multi-root pending capacity, paired latency,
 registry exclusions, per-run provenance drift, blind packets, all five replayed
 exports, and isolated rechecks. The verification record below separates these
-deterministic checks from live evidence. C2 remains pending; C1 makes no new live model or
-external benchmark claim.
+deterministic checks from live evidence. C2 was pending at this checkpoint.
+Section 13 records its closure. C1 makes no new live model or external benchmark
+claim.
 
 The corrective pass keeps the established C1 schema targets and Segment 6
 `CommentState` v4 and history frame v2. New persist commits preserve all earlier
@@ -940,7 +937,8 @@ C2-R5 requires doctor, typecheck, boundary checks, the complete Bun suite, full
 verification journeys, and diff whitespace validation. Registry freezing uses
 replacement mode with .env.local loaded so local and active live routes are
 registered together. Final working-tree deterministic verification on 2026-12-13
-passed; the implementation remains uncommitted for independent review.
+passed on the C2-R5 tree that became commit `f224ad6`. The clean-HEAD C2-R6
+record follows below.
 
 | Required deterministic check | Final result |
 | --- | --- |
@@ -983,7 +981,7 @@ external pilot outcomes, and replay proofs are recorded below.
 | Preregistered `eval compare` | Exit 0; Stage 0 `comparability: passed` (`changedFactors: ["discovery-policy"]`), Stage 1 gates passed, Stage 2 `cleanQuietRate-non-inferiority` failed (bound `-1/21 < 0/1`). Verdict: `keep-baseline`, `promotionTier: none`, `inferenceScope: fixed-corpus`, `reasonCodes: ["cleanQuietRate-regression"]`. Per S7-A5, confirmed promotion cannot be claimed without a new >=20-family blind suite. |
 | Official SWR-Bench pilot (`8a63d116-1c31-40f0-928a-313dd6b1fe37`, limit 3) | Exit 1; `dirtyWorktree: false`, `official-authenticated` (3 receipts), `mappingCoverage: 1/1`, `material-incomplete: 0`. Retained failed slots 3/3 in End-to-End denominators (`completionRate: 0/1`, `locatorRecall: 0/1`, `defectPrUnmatchedRate: 1/1`, `cleanPrFpRate: 0/1`, `locatorValidityStrict/Tolerant: unavailable (no-claims)`): `psf/requests#2072` finished discovery (`1` candidate) before `claude-haiku-5-5` verification hit step 13 (HTTP 400 assistant-prefill error); the other two PRs reached the untouched 12-step discovery cap. |
 | Official AACR-Bench v2 pilot (`fc780c70-ee1e-40cf-a2c2-25903281a0ad`, limit 2) | Exit 1; `dirtyWorktree: false`, `official-authenticated` (2 receipts), `mappingCoverage: 1/1`, `material-incomplete: 0`. Retained failed slots 2/2 in End-to-End denominators (`completionRate: 0/1`, `locatorRecall: 0/1`, `defectPrUnmatchedRate: 1/1`, `cleanPrFpRate: not-applicable (no-clean-cases)`, `locatorValidityStrict/Tolerant: unavailable (no-claims)`): both PRs reached the untouched 12-step discovery cap. Live positive-match proxy precision/recall under the untouched 12-step cap remains unobserved. |
-| Journal-only canonical replay | Passed 4/4 after moving all 4 original run directories and both `/private/tmp/s7-c2-final/{swr,aacr}-import` directories away from their paths: exact filename sets and byte-for-byte SHA-256 parity across 5/5 canonical internal files (`dev-baseline`, `dev-tiered`) and 8/8 canonical external files including 0-byte `judgements.jsonl` (`swr-pilot`, `aacr-pilot`). |
+| Journal-only canonical replay | Passed 4/4 after moving all 4 original run directories and both import output directories away from their recorded paths: exact filename sets and byte-for-byte SHA-256 parity across 5/5 canonical internal files (`dev-baseline`, `dev-tiered`) and 8/8 canonical external files including 0-byte `judgements.jsonl` (`swr-pilot`, `aacr-pilot`). |
 
 Retained pre-correction dirty-worktree pilots (`065b47c`) remain historical
 diagnostics only and cannot establish authenticated current-schema acceptance,

@@ -121,9 +121,6 @@ export type Failure = z.infer<typeof failureSchema>
 export type PrOutcome = z.infer<typeof prOutcomeSchema>
 export type JobResult = z.infer<typeof jobResultSchema>
 
-// The worker IPC gains this checkpoint shape in checkpoint 3. The local schema here composes the
-// existing discovery and verification output schemas so the reducer has a validated input type
-// before any IPC change.
 export const phaseCheckpointSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("none") }),
   z.strictObject({ kind: z.literal("discovered"), output: discoveryOutputSchema }),

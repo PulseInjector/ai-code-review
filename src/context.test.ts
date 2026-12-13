@@ -245,8 +245,6 @@ test("incremental patches cite the checkpoint while snapshot trees and old-findi
     const missing = await prepareContext({ repo, base, head, out: join(root, "missing") }, undefined, undefined, scopeOptions(checkpoint, ["Missing.java"]))
     expect(missing.status).toBe("partial")
     expect(missing.coverage.incompletePaths.map(({ path }) => path)).toContain("Missing.java")
-    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
-    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-material.json"), `${JSON.stringify({ base, firstHead, head, checkpoint, manifest, patch, same, missing }, null, 2)}\n`)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -262,11 +260,8 @@ test("real Git scope fallback handles missing objects, force pushes, base change
     const checkpoint = contextCheckpoint(first)
     await writeFile(join(repo, "changed.txt"), "next\n")
     const head = commit(repo, "next")
-    const records: Awaited<ReturnType<typeof prepareContext>>[] = []
     const run = async (label: string, options = scopeOptions(checkpoint), selectedBase = base, selectedHead = head) => {
-      const manifest = await prepareContext({ repo, base: selectedBase, head: selectedHead, out: join(root, label) }, undefined, undefined, options)
-      records.push(manifest)
-      return manifest
+      return await prepareContext({ repo, base: selectedBase, head: selectedHead, out: join(root, label) }, undefined, undefined, options)
     }
     expect((await run("missing", scopeOptions({ ...checkpoint, snapshot: { ...checkpoint.snapshot, headSha: "e".repeat(40) }, postcheck: { ...checkpoint.postcheck, headSha: gitShaSchema.parse("e".repeat(40)) } }))).scope)
       .toMatchObject({ kind: "full", fallbackReason: "history-missing", fromSha: base })
@@ -285,8 +280,6 @@ test("real Git scope fallback handles missing objects, force pushes, base change
     const rules = await run("rules", scopeOptions(checkpoint), rulesBase, rulesBase)
     expect(rules.scope).toMatchObject({ fallbackReason: "config-changed" })
     expect(rules.instructions?.sourceSha).toBe(rulesBase)
-    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
-    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-fallbacks.json"), `${JSON.stringify({ base, firstHead, head, forcedHead, records }, null, 2)}\n`)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

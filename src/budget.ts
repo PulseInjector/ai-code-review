@@ -29,9 +29,6 @@ export class BudgetExhaustedError extends Error {
   }
 }
 
-export const PREPARE_INIT_STAGE_MS = 60_000
-export const DISCOVERY_STAGE_MS = 240_000
-export const ANALYSIS_STOP_RESERVE_MS = 30_000
 export const WORKER_KILL_RESERVE_MS = 10_000
 
 export function createBudget(clock: Clock, timeoutMs: number, elapsedMs = 0): ExecutionBudget {

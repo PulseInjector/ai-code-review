@@ -282,8 +282,6 @@ test("PR planning disposes its fixed repository on success and analysis failure"
       capturePullRequest: async () => ({ identity: { repository: repositoryNameSchema.parse("o/r"), repositoryId: repositoryIdSchema.parse("1"), pr: prNumberSchema.parse(1) }, baseSha: gitShaSchema.parse(commits.baseSha), headSha: gitShaSchema.parse(commits.defectSha), observedAt: "2026-12-12T00:00:00Z", eligibility: { kind: "review" as const } }),
       prepareFixedRepository: async () => ({ directory: repo, config: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 }, configSource: { kind: "product-default" as const, digest: digestSchema.parse("a".repeat(64)) }, dispose: async () => { disposed++ } }),
     }
-    const command = parseCommand(["review", "--plan", "--repository", "o/r", "--pr", "1"])
-    expect(command.kind).toBe("plan-pr")
     const outputs: string[] = []
     expect(await dispatchCommand(["review", "--plan", "--repository", "o/r", "--pr", "1"], { env: {}, planDependencies: { github, budget: createBudget(systemClock, 600_000) }, stdout: (line) => outputs.push(line) })).toBe(0)
     expect(disposed).toBe(1)

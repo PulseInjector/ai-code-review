@@ -47,12 +47,11 @@ export const modelRoutingSchema = z
       [r.verification, r.recheck].every(
         (route) => route.providerId === r.discovery.providerId && route.endpoint === r.discovery.endpoint
       ),
-    "Segment 4 requires one provider and endpoint for every phase"
+    "every phase requires the same provider and endpoint"
   )
   .refine((r) => r.recheck.id === r.verification.id, "rechecks must use the verification model")
 export type ModelRouteTarget = z.infer<typeof modelRouteTargetSchema>
 export type ModelRouting = z.infer<typeof modelRoutingSchema>
-export type ModelConnection = { routing: ModelRouting; apiKey: string }
 
 export function resolveModelRouting({ env }: { env: Readonly<Record<string, string | undefined>> }): ModelRouting {
   for (const phase of ["VERIFICATION", "RECHECK"]) {

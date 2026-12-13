@@ -83,7 +83,6 @@ test("production worker independently rechecks five IDs in two batches before di
     expect(calls).toEqual(["recheck-4", "recheck-1", "discover"])
     expect(run.discovery?.runtime.status).toBe("complete")
     expect(run.discovery?.runtime.sessions.map(({ name }) => name)).toEqual(["recheck-0", "recheck-1", "discover"])
-    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-sdk-batches.json"), JSON.stringify({ calls, runtime: run.discovery?.runtime, rechecks: run.discovery?.rechecks }, null, 2))
     expect(run.discovery?.runtime.sessions.filter(({ name }) => name.startsWith("recheck")).every(({ durationMs }) => durationMs! <= requestLimits.batchMs)).toBe(true)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)

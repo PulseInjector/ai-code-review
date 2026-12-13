@@ -35,7 +35,6 @@ const eventSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("shard-sealed"), writerId: uuid, sequence: z.int().nonnegative(), frames: z.int().nonnegative(), bytes: z.int().nonnegative(), firstAt: instantSchema.nullable(), lastAt: instantSchema.nullable() }),
 ])
 export type StoreEvent = z.infer<typeof eventSchema>
-export type RunEvidence = z.infer<typeof runEvidenceSchema>
 export type JournalScope = { kind: "review" } | { kind: "eval"; batchId: string }
 export type StoreLocation = { readonly root: string; readonly forbiddenCheckouts: readonly string[] }
 export type Journal = { append(event: StoreEvent): Promise<{ digest: string; durability: "confirmed" }>; close(): Promise<void> }

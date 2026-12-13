@@ -29,7 +29,7 @@ test("the quality catalog has eight isolated families, four categories per split
 })
 
 for (const family of catalog.families) {
-  test(`${family.familyId}: fixed commits, source walkthrough, four external oracles and label-free snapshots`, async () => {
+  test(`${family.familyId}: fixed commits, source walkthrough, five external oracles and label-free snapshots`, async () => {
     const directory = join(scratch, family.familyId)
     const commits = await createJavaEvalRepository({ directory, family })
     expect(commits).toEqual(family.commits)

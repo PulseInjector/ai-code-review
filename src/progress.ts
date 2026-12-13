@@ -1,6 +1,3 @@
-// Type-only module for the shared progress contract. Checkpoint 4 adds the sanitized Actions
-// logging and the job-summary writer behind these types; the shapes are fixed by the design so
-// review orchestration can emit through them now.
 export type ProgressEvent = {
   runId: string
   sequence: number

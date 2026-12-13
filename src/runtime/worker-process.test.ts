@@ -653,7 +653,6 @@ setInterval(() => {}, 1_000)
     }
     expect(() => process.kill(reported.pid, 0)).toThrow()
     expect(() => process.kill(reported.child, 0)).toThrow()
-    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, "checkpoint-3-process-cleanup.json"), JSON.stringify({ reported, phaseDeadlines, result, leaderGone: true, childGone: true }, null, 2))
     expect(() => process.kill(-reported.pid, 0)).toThrow()
   } finally {
     advanceTo(600_000)

@@ -27,7 +27,6 @@ export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(2), o
   return true
 }, "family identities and leakage groups cannot cross suites")
 export type EvalFamily = z.infer<typeof familySchema>
-export type EvalCase = EvalFamily["cases"][number]
 
 export const truthSchema = z.strictObject({
   schemaVersion: z.literal(2), familyId: nameSchema, suite: suiteSchema,

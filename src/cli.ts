@@ -4,6 +4,7 @@ import type { ReviewInput } from "./context"
 import type { ReviewResult } from "./contracts"
 import { relativePathSchema } from "./contracts"
 import { createBudget, systemClock, type ExecutionBudget } from "./budget"
+import { PUBLISH_TIMEOUT_MS } from "./budget-policy"
 import { createGitHubReader, createGitHubPublisher, readExecutionContext } from "./github"
 import { resolveModelRouting } from "./model-routing"
 import { canonicalPrInputSchema, repositoryNameSchema } from "./identity"
@@ -346,7 +347,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         return outcome.exitCode
       }
       case "publish": {
-        const budget = createBudget(systemClock, 120_000)
+        const budget = createBudget(systemClock, PUBLISH_TIMEOUT_MS)
         const publishDeps = await (deps.publishDependencies === undefined
           ? productionPublishDependencies(command, budget, env, stderr)
           : deps.publishDependencies(command, budget))

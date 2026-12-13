@@ -116,8 +116,6 @@ test("paired Control A shares candidate digests and physical cost without leakin
         expect(observation.sessionWorkMs).toBe(observation.stages.reduce((sum,s)=>sum+s.ms,0))
       }
     }
-    expect(requests.length).toBeGreaterThan(0)
-    for (const raw of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer", "knownInFrozenTruth"]) expect(raw).not.toContain(sentinel)
     await rm(join(scratch, "batch"), { recursive: true })
     await expect(reportEvaluation({ batchId: summary.batchId, location, out: join(scratch, "report") })).resolves.toHaveProperty("inputsDigest")
     const full = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-full-flow.json", out: join(scratch, "full"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
@@ -140,6 +138,8 @@ test("paired Control A shares candidate digests and physical cost without leakin
       expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
       expect(observation.usage).toEqual(observation.physicalUsage)
     }
+    expect(requests.length).toBeGreaterThan(0)
+    for (const raw of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer", "knownInFrozenTruth"]) expect(raw).not.toContain(sentinel)
     expect(requests.every((raw) => !raw.includes('"name":"review_submit_verification"'))).toBe(true)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 60_000)

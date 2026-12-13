@@ -16,7 +16,7 @@ Review and approve the design before implementation. When behavior changes durin
 
 ## Make and check the change
 
-Keep code, tests, and documentation consistent with the behavior changed. Run the checks relevant to the change. Record the commands that ran, their results, and any relevant command that did not run:
+Keep code, tests, and documentation consistent with the behavior changed. Keep README and operator guides limited to current usage. Put historical decisions, phase identifiers, and evidence in `PLAN.md`, the segment designs, or the results documents in `docs/`, not on user-facing pages. Run the checks relevant to the change. Record the commands that ran, their results, and any relevant command that did not run:
 
 - `bun run verify` for the default local suite and CLI journeys, or `bun run verify --area <name>` for a targeted group. See [Verification CLI](ENVIRONMENT.md#verification-cli) for scopes and evidence.
 - `bun run typecheck` for TypeScript changes.

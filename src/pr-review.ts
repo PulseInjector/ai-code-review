@@ -38,9 +38,6 @@ const boundedMessage = (error: unknown): string => {
   return message === "" ? "the failure carried no message" : message
 }
 
-// Checkpoint 2 maps a failed local result onto the closed PR failure enum from its stage error
-// text. Checkpoint 3's runtime terminal error classifier owns the authoritative mapping through
-// typed worker checkpoints, so these ordered patterns stay conservative.
 function classifyStageError(stage: string, message: string): Failure {
   const prStage: Failure["stage"] = stage === "input" ? "input"
     : stage === "preparation" ? "preparation"
