@@ -5,12 +5,15 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { adjudicateEvaluation, compareEvaluations, executeEvalCommand, pendingEvaluation, preflightEvaluation, reportEvaluation, runEvaluation } from "./eval"
 import { openJournal, readHistory, resolveStoreLocation } from "./local-store"
-import { vector } from "./eval-metrics.test"
+import { vector } from "./fixtures/eval"
 import { z } from "zod"
 import { resultToolResponse } from "./runtime/test-provider"
 import { readEvaluation } from "./eval"
 import { runReview } from "./review"
-import { hashJson } from "./canonical-json"
+import { canonicalJson, hashJson } from "./canonical-json"
+import { executeReview } from "./review-engine"
+import { claimAcceptance, reserveAcceptance } from "./eval-acceptance"
+import { evaluationMetricsExportSchema, validateBatchFrameSize, projectedBatchFrameBytes, frozenSlot } from "./eval-contracts"
 import { emptyReadBudget } from "./runtime/contracts"
 
 test("frozen failed slots survive scratch deletion and reports recompute identical digests", async () => {
@@ -18,18 +21,22 @@ test("frozen failed slots survive scratch deletion and reports recompute identic
   try {
     const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store"), REVIEW_MODEL_PROVIDER_ID: "local", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:1/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "synthetic-eval-secret" }
     const out = join(scratch, "batch")
-    const batch = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out, selection: { kind: "case", id: "dev-null:defect" } }, { env, review: async () => { throw new Error("deliberate execution failure") } })
+    const batch = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out, selection: { kind: "case", id: "dev-null:defect" } }, { env, review: async () => { throw new Error("deliberate execution failure") }, recheck: async()=>{throw new Error("scripted recheck not run")} })
     expect(batch.failed).toBe(3); expect(batch.exitCode).toBe(1)
     const before = JSON.parse(await readFile(join(out, "metrics.json"), "utf8"))
+    const names=["batch.json","cases.jsonl","judgements.jsonl","metrics.json","summary.md"]
+    const bytes=await Promise.all(names.map(name=>readFile(join(out,name),"utf8")))
+    evaluationMetricsExportSchema.parse(JSON.parse(bytes[3]!))
     await rm(out, { recursive: true })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     const report = await reportEvaluation({ batchId: batch.batchId, out: join(scratch, "report"), location })
+    expect(await Promise.all(names.map(name=>readFile(join(scratch,"report",name),"utf8")))).toEqual(bytes)
     expect(report.inputsDigest).toBe(before.inputsDigest)
     const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
-    expect(restored.recall.denominator).toBe(3); expect(restored.recall.numerator).toBe(0)
+    expect(restored.endToEnd.rootLosses.length).toBe(3); expect(restored.endToEnd.capture.value).toEqual({numerator:"0",denominator:"1"})
     const compared = await compareEvaluations({ baseline: batch.batchId, candidate: batch.batchId, out: join(scratch, "comparison"), location })
-    const frozen = await readEvaluation(batch.batchId, location)
-    expect(compared.decision).toBe(frozen.batch.provenance.dirtyWorktree ? "not-comparable" : "inconclusive")
+    expect(compared.verdict).toBe("not-comparable")
+    expect(compared.reasonCodes.join(",")).toContain("required-clean-absent")
     expect(compared.changedFactors).toEqual([])
     expect(await readFile(join(compared.out, "summary.md"), "utf8")).toContain("Changed factors: none.")
   } finally { await rm(scratch, { recursive: true, force: true }) }
@@ -63,15 +70,14 @@ test("a paired execution failure is one physical observation and never retries i
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
 
-test("acceptance is stamped durably before model configuration fails", async () => {
+test("failed local preflight never burns acceptance exposure", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "eval-acceptance-"))
   try {
     const env = { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }
     await expect(runEvaluation({ suite: "acceptance", configPath: "evals/configs/baseline.json", out: join(scratch, "batch"), selection: { kind: "family", id: "acc-null" } }, { env })).rejects.toThrow()
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     const history = await readHistory({ location, query: { kind: "acceptance" } })
-    expect(history.records).toHaveLength(1)
-    expect(history.records[0]?.kind).toBe("acceptance-observed")
+    expect(history.records).toHaveLength(0)
   } finally { await rm(scratch, { recursive: true, force: true }) }
 })
 
@@ -82,6 +88,7 @@ test("paired Control A shares candidate digests and physical cost without leakin
     const raw = await request.text(); requests.push(raw)
     const parsed = z.object({ tool_choice: z.unknown().optional(), tools: z.array(z.object({ function: z.object({ name: z.string() }) })).optional() }).parse(JSON.parse(raw))
     if (parsed.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    if(parsed.tools?.some(({function:tool})=>tool.name==="review_submit_rechecks"))return resultToolResponse("review_submit_rechecks", '{"results":[]}')
     const verify = parsed.tools?.some(({ function: tool }) => tool.name === "review_submit_verification")
     return resultToolResponse(verify ? "review_submit_verification" : "review_submit_discovery", verify ? '{"verifications":[]}' : '{"candidates":[]}')
   } })
@@ -98,19 +105,17 @@ test("paired Control A shares candidate digests and physical cost without leakin
       expect(pair[0]?.candidateDigest).toBe(pair[1]?.candidateDigest)
       expect(pair[0]?.physicalRunId).toBe(pair[1]?.physicalRunId)
       expect(pair[0]?.candidateDigest).toBe(hashJson([]))
-      expect(pair[0]?.wallMs).toBe(pair[1]?.wallMs)
-      expect(pair[0]?.sessionWorkMs).toBe(pair[1]?.sessionWorkMs)
-      expect(pair[0]?.usage).toEqual(pair[1]?.usage)
+      expect(pair[0]?.physicalUsage).toEqual(pair[1]?.physicalUsage)
+      expect(pair.every(o=>o.sessionWorkMs>=0)).toBe(true)
+      expect(pair.every(o=>o.usage.kind==="known")).toBe(true)
       for (const observation of pair) {
         expect(observation.status).toBe("complete")
-        expect(observation.usage).toEqual(observation.physicalUsage)
-        expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
-        expect(observation.evidence).toMatchObject({ sessions: [{ name: "discover", status: "complete" }] })
-        expect(observation.sessionWorkMs).toBe(observation.stages[0]!.ms)
+        if(batch.batch.schedule.find(s=>s.observationId===observation.observationId)?.arm!=="paired-a")expect(observation.usage).toEqual(observation.physicalUsage)
+        expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
+        expect(z.object({sessions:z.array(z.object({name:z.string(),status:z.string()}))}).parse(observation.evidence).sessions.some(s=>s.name==="discover"&&s.status==="complete")).toBe(true)
+        expect(observation.sessionWorkMs).toBe(observation.stages.reduce((sum,s)=>sum+s.ms,0))
       }
     }
-    expect(requests.length).toBeGreaterThan(0)
-    for (const raw of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer", "knownInFrozenTruth"]) expect(raw).not.toContain(sentinel)
     await rm(join(scratch, "batch"), { recursive: true })
     await expect(reportEvaluation({ batchId: summary.batchId, location, out: join(scratch, "report") })).resolves.toHaveProperty("inputsDigest")
     const full = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-full-flow.json", out: join(scratch, "full"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
@@ -120,7 +125,7 @@ test("paired Control A shares candidate digests and physical cost without leakin
     for (const slot of fullData.batch.schedule) {
       const observation = fullData.observations.find(({ observationId }) => observationId === slot.observationId)!
       expect(observation.status).toBe("complete")
-      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
       expect(observation.usage).toEqual(observation.physicalUsage)
     }
     const standard = await runEvaluation({ suite: "dev", configPath: "evals/configs/baseline.json", out: join(scratch, "standard"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
@@ -130,9 +135,11 @@ test("paired Control A shares candidate digests and physical cost without leakin
     for (const observation of standardData.observations) {
       expect(observation.status).toBe("complete")
       expect(observation.candidateDigest).toBe(hashJson([]))
-      expect(observation.stages.map(({ stage }) => stage)).toEqual(["discover"])
+      expect(observation.stages.filter(({stage})=>!stage.startsWith("recheck")).map(({ stage }) => stage)).toEqual(["discover"])
       expect(observation.usage).toEqual(observation.physicalUsage)
     }
+    expect(requests.length).toBeGreaterThan(0)
+    for (const raw of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "agent-maintainer", "knownInFrozenTruth"]) expect(raw).not.toContain(sentinel)
     expect(requests.every((raw) => !raw.includes('"name":"review_submit_verification"'))).toBe(true)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 60_000)
@@ -288,7 +295,7 @@ test("B-arm duplicate dispositions and bounded scrubbed diagnostics survive scra
       const line = lines.findIndex((value) => value.includes("return null;")) + 1
       const ref = { side: "head", path, startLine: line, endLine: line, excerpt: lines[line - 1]! }
       const candidates = ["C-1", "C-2"].map((id) => ({ id, changeLocation: ref, trigger: "missing customer", consequence: "NPE", rootCause: "null returned to caller", citations: [ref] }))
-      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", evidence: [ref] })) }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
+      return { status: "complete", sessions: [{ name: "discover", status: "complete", text: JSON.stringify({ candidates }), usage: knownUsage(10, 5), durationMs: 10 }, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "source confirms failure", match:{kind:"new",reason:"independent scripted claim"}, evidence: [ref] })) }), usage: knownUsage(20, 5), durationMs: 10 }], usage: knownUsage(30, 10), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false, closeFailure: `sanitized diagnostic ${env.REVIEW_MODEL_API_KEY}` }, checkpointSequence: 1, submissions: [{ name: "discover", sessionId: env.REVIEW_MODEL_API_KEY, submission: { kind: "accepted", sessionId: env.REVIEW_MODEL_API_KEY, userMessageId: "user-1", promptDigest: hashJson("prompt") } }], requests: { records: Array.from({ length: 256 }, (_, index) => ({ sequence: index + 1, phase: "discovery", sessionId: env.REVIEW_MODEL_API_KEY, kind: "primary", attempt: 1, startedAt: "2026-12-07T00:00:00Z", finishedAt: "2026-12-07T00:00:01Z", status: 200, outcome: "response" })), capped: true }, phaseDeadlines: worker.phaseDeadlines! }
     } }) })
     const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
     await rm(join(scratch, "batch"), { recursive: true })
@@ -338,6 +345,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     const text = await request.text(); requests.push(text)
     const parsed = z.object({ tool_choice: z.unknown().optional() }).parse(JSON.parse(text))
     if (parsed.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    if(text.includes("review_submit_rechecks"))return resultToolResponse("review_submit_rechecks",'{"results":[]}')
     return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
   } })
   try {
@@ -353,7 +361,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     for (const slot of data.batch.schedule) {
       const observation = data.observations.find(({ observationId }) => observationId === slot.observationId)!
       expect(observation.status).toBe("complete")
-      expect(observation.stages).toHaveLength(slot.arm === "forced-specialists" ? 3 : 1)
+      expect(observation.stages.filter(s=>!s.stage.startsWith("recheck"))).toHaveLength(slot.arm === "forced-specialists" ? 3 : 1)
       expect(observation.evidence).toMatchObject({ "configuration.json": { orchestration: { kind: slot.arm }, discovery: { tier: "lite", kind: slot.arm === "forced-specialists" ? "specialists" : "monolithic" } } })
     }
     for (const request of requests) for (const sentinel of ["S4_TRUTH_CONTROLLER_ONLY_", "JAVA_EVAL_ORACLE_OK", "EvalAssertions", "knownInFrozenTruth"]) expect(request).not.toContain(sentinel)
@@ -363,7 +371,7 @@ test("Control B freezes and executes three policies with separate physical runs 
     expect(report.inputsDigest).toBe(before.inputsDigest)
     const restored = JSON.parse(await readFile(report.metricsPath, "utf8"))
     expect(restored.controlB).toHaveLength(2)
-    expect(restored.byArm.monolithic.recall.denominator).toBe(3)
+    expect(restored.byArm.monolithic.endToEnd.rootLosses.length).toBe(3)
   } finally { await server.stop(true); await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
 
@@ -386,3 +394,126 @@ test("verification timeout preserves specialist merge and candidate-cap evidence
     }
   } finally { await rm(scratch, { recursive: true, force: true }) }
 }, 30_000)
+
+test("blind follow-ups execute on fixed persist and fix snapshots and retain unknowns and invalid citations", async()=>{
+ const scratch=await mkdtemp(join(await realpath(tmpdir()),"s7-blind-follow-up-"))
+ const counts=new Map<string,number>(),seen:string[]=[]
+ try {
+  const env={REVIEW_HISTORY_DIRECTORY:join(scratch,"store"),REVIEW_MODEL_PROVIDER_ID:"local",REVIEW_MODEL_BASE_URL:"http://127.0.0.1:1/v1",REVIEW_MODEL_ID:"model",REVIEW_MODEL_API_KEY:"scripted"}
+  const scripted: import("./discovery").DiscoveryWorker = async(worker)=>{   const recheck=worker.recheck, path="src/example/OrderService.java",lines=(await readFile(join(worker.materialDirectory,"head",path),"utf8")).trimEnd().split("\n")
+   const sessions=[]
+   if(recheck){
+    expect(worker.prompts).toEqual([])
+    expect(recheck.due).toHaveLength(1)
+    expect(recheck.due[0]!.evidence.snapshot.headSha).not.toBe(recheck.snapshot.headSha)
+    const prompt=JSON.stringify(recheck);seen.push(prompt)
+    for(const sentinel of ["actual","adjudicationDigest","S4_TRUTH_CONTROLLER_ONLY_","JAVA_EVAL_ORACLE_OK","agent-maintainer","expected","paired-a"])expect(prompt).not.toContain(sentinel)
+    const current=(counts.get(recheck.snapshot.headSha)??0)+1;counts.set(recheck.snapshot.headSha,current)
+    const line=lines.findIndex(l=>l.includes("if (!orders.containsKey"))+1,reference={side:"head",path,startLine:line,endLine:line,excerpt:current===3?"invalid source citation":lines[line-1]!}
+    sessions.push({name:"recheck-0",status:"complete" as const,text:JSON.stringify({results:recheck.due.map(f=>({findingId:f.id,trackingRevision:f.trackingRevision,snapshot:recheck.snapshot,verdict:current===2?"unknown":lines.some(l=>l.includes("return null;"))?"persists":"addressed",reason:"Independent current-source inspection.",evidence:current===2?[]:[reference]}))}),usage:knownUsage(2,1),durationMs:1})
+   }
+   if (!recheck) {
+    expect(worker.prompts.find(p=>p.name==="verify")?.text).toContain('"retainedFindings": []')
+    expect(JSON.stringify(worker.prompts)).not.toContain("Fixed prior finding")
+    expect(JSON.stringify(worker.prompts)).not.toContain("OrderService returns null and OrderSummary iterates")
+   }
+   if (!recheck) sessions.push({name:"discover",status:"complete" as const,text:'{"candidates":[]}',usage:knownUsage(2,1),durationMs:1})
+   return {status:"complete",sessions,usage:knownUsage(sessions.length*2,sessions.length),readBudget:emptyReadBudget(),cleanup:{hostClosed:true,forced:false},checkpointSequence:1,submissions:[],requests:{records:[],capped:false},phaseDeadlines:worker.phaseDeadlines!}
+  }
+  const result=await runEvaluation({suite:"dev",configPath:"evals/configs/baseline.json",out:join(scratch,"batch"),selection:{kind:"family",id:"dev-null"}},{env,review:(input,options)=>runReview(input,{...options,runWorker:scripted}),recheck:request=>executeReview({...request,options:{...request.options,runWorker:scripted}})})
+  const location=await resolveStoreLocation({env,forbiddenCheckouts:[]}),data=await readEvaluation(result.batchId,location)
+  expect(seen).toHaveLength(6);expect(result.exitCode).toBe(0)
+  for(const o of data.observations) {
+    expect(o.stages.every(s=>!s.stage.startsWith("recheck"))).toBe(true)
+    expect(o.evidence).toMatchObject({"configuration.json":{profile:"new-only"}})
+  }
+  const followUps=data.observations.flatMap(o=>z.object({recheckRuns:z.array(z.object({evidence:z.object({configuration:z.object({profile:z.string()})})}))}).safeParse(o.evidence).success ? z.object({recheckRuns:z.array(z.object({evidence:z.object({configuration:z.object({profile:z.string()})})}))}).parse(o.evidence).recheckRuns : [])
+  expect(followUps.every(r=>r.evidence.configuration.profile==="old-only")).toBe(true)
+  const outcomes=data.observations.flatMap(o=>o.rechecks.map(r=>r.predicted))
+  expect(outcomes.filter(o=>o==="persists")).toHaveLength(1);expect(outcomes.filter(o=>o==="addressed")).toHaveLength(1)
+  expect(outcomes.filter(o=>o==="unknown-model")).toHaveLength(2);expect(outcomes.filter(o=>o==="unknown-not-run")).toHaveLength(2)
+  expect(data.batch.schedule.flatMap(s=>s.tasks.includes("recheck") ? frozenSlot(data.batch,s).followUps : [])).toHaveLength(6)
+  const metrics=JSON.parse(await readFile(join(scratch,"batch/metrics.json"),"utf8"))
+  expect(metrics.endToEnd.recheckBalancedAccuracy).toEqual({kind:"applicable",value:{numerator:"1",denominator:"3"}})
+  const report=await reportEvaluation({batchId:data.batch.batchId,out:join(scratch,"replay"),location})
+  expect(await readFile(report.metricsPath,"utf8")).toBe(await readFile(join(scratch,"batch/metrics.json"),"utf8"))
+ }finally{await rm(scratch,{recursive:true,force:true})}
+},30000)
+
+test("follow-up priors are byte-identical under controller-label mutation and cannot use snapshot equality",async()=>{
+  const {priorCardSchema,followUpFromCard}=await import("./eval-follow-up")
+  const {readCaseCatalog}=await import("./fixtures/java-eval")
+  const catalog=await readCaseCatalog(),cards=z.object({cards:z.array(priorCardSchema)}).parse(await Bun.file("evals/follow-ups.json").json()).cards
+  let targets=0
+  for(const card of cards){
+    const family=catalog.families.find(f=>f.familyId===card.familyId)!
+    expect(new Set([family.commits.defect,family.commits.persist,family.commits.fix]).size).toBe(3)
+    for(const target of card.targets){
+      const input={familyId:family.familyId,caseId:target.caseId,baseSha:family.commits.base,defectSha:family.commits.defect,headSha:target.headSha}
+      const prior=followUpFromCard(card,input).prior,mutated=structuredClone(card)
+      mutated.adjudicationDigest=hashJson("changed controller truth")
+      mutated.targets.forEach(t=>{t.actual=t.actual==="persists"?"addressed":"persists";t.headSha="f".repeat(40)})
+      expect(canonicalJson(followUpFromCard(mutated,input).prior)).toBe(canonicalJson(prior))
+      expect(prior.evidence.snapshot.headSha).not.toBe(target.headSha)
+      targets++
+    }
+  }
+  expect(targets).toBe(16)
+})
+
+test("acceptance reservations bind sequential slots, refuse reuse, and arbitrate concurrent exposure atomically",async()=>{
+  const scratch=await mkdtemp(join(await realpath(tmpdir()),"s7-reservations-"))
+  try {
+    const location=await resolveStoreLocation({env:{REVIEW_HISTORY_DIRECTORY:join(scratch,"nested/store")},forbiddenCheckouts:[]})
+    const binding={location,truthDigest:hashJson("unseen"),configDigest:hashJson("config"),registryDigest:hashJson("registry"),previouslyObserved:false}
+    const reserved=await reserveAcceptance({...binding,slots:2})
+    const first=await claimAcceptance({...binding,reservationId:reserved.reservationId})
+    const second=await claimAcceptance({...binding,previouslyObserved:true,reservationId:reserved.reservationId})
+    expect(first).toEqual({acceptance:"first-observation",exposureReceipt:reserved.exposureReceipt})
+    expect(second).toEqual(first)
+    await expect(claimAcceptance({...binding,reservationId:reserved.reservationId})).rejects.toThrow("no unclaimed slots")
+    await expect(claimAcceptance({...binding,configDigest:hashJson("changed"),reservationId:reserved.reservationId})).rejects.toThrow("binding mismatch")
+    await expect(claimAcceptance({...binding,registryDigest:hashJson("changed"),reservationId:reserved.reservationId})).rejects.toThrow("binding mismatch")
+    const race=await Promise.all(Array.from({length:8},()=>claimAcceptance({...binding,truthDigest:hashJson("race")})))
+    expect(race.filter(r=>r.acceptance==="first-observation")).toHaveLength(1)
+    expect(race.filter(r=>r.acceptance==="previously-observed")).toHaveLength(7)
+    await expect(reserveAcceptance({...binding,truthDigest:hashJson("observed"),previouslyObserved:true,slots:2})).rejects.toThrow("previously observed")
+    await expect(reserveAcceptance({...binding,truthDigest:hashJson("invalid-slots"),slots:9})).rejects.toThrow()
+    const files=await readdir(join(location.root,"acceptance-reservations",binding.truthDigest))
+    expect(files.sort()).toEqual(["reservation.json","slot-1.json","slot-2.json"])
+  }finally{await rm(scratch,{recursive:true,force:true})}
+})
+
+test("lean frozen batches preflight the unchanged frame-2 cap with an explicit byte diagnostic",()=>{
+  const {batch}=vector()
+  expect(batch.schedule.every(s=>!('roots' in s)&&!('followUps' in s))).toBe(true)
+  expect(validateBatchFrameSize(batch)).toBe(projectedBatchFrameBytes(batch))
+  batch.cases[0]!.roots[0]!.rootCause="x".repeat(4*1024*1024)
+  expect(()=>validateBatchFrameSize(batch)).toThrow(/projected batch-started frame \d+ bytes exceeds 4194304 bytes/u)
+})
+
+test("sealed engine observations reject program and prompt drift and blind packets omit arm labels",async()=>{
+  const {sealInternalEvaluation}=await import("./eval-internal")
+  const v=vector(),o=v.observation(0)
+  const observation=(program:string)=>v.observation(0,{evidence:{"versions.json":{program,discoverPrompt:v.batch.provenance.promptDigests.discovery,verifyPrompt:v.batch.provenance.promptDigests.verification}}})
+  expect(()=>sealInternalEvaluation({batch:v.batch,observations:[observation(hashJson("drift"))],judgements:[]})).toThrow("provenance drift")
+  expect(()=>sealInternalEvaluation({batch:v.batch,observations:[observation(v.batch.provenance.programDigest)],judgements:[]})).not.toThrow()
+  const {followUpFromCard,priorCardSchema}=await import("./eval-follow-up")
+  const card=priorCardSchema.parse((await Bun.file("evals/follow-ups.json").json()).cards[0])
+  const task=followUpFromCard(card,{familyId:card.familyId,caseId:card.targets[0]!.caseId,baseSha:"a".repeat(40),defectSha:"b".repeat(40),headSha:"c".repeat(40)})
+  const withRecheck=structuredClone(v.batch)
+  withRecheck.cases[0]!.followUps=[task];withRecheck.schedule[0]!.tasks.push("recheck")
+  const recheck=(program:string)=>v.observation(0,{evidence:{recheckRuns:[{taskId:task.taskId,physicalRunId:crypto.randomUUID(),usage:knownUsage(1,1),wallMs:1,status:"complete",evidence:{"versions.json":{program,discoverPrompt:v.batch.provenance.promptDigests.discovery,verifyPrompt:v.batch.provenance.promptDigests.verification}}}]}})
+  expect(()=>sealInternalEvaluation({batch:withRecheck,observations:[recheck(v.batch.provenance.programDigest)],judgements:[]})).not.toThrow()
+  expect(()=>sealInternalEvaluation({batch:withRecheck,observations:[recheck(hashJson("recheck-drift"))],judgements:[]})).toThrow("provenance drift")
+  const scratch=await mkdtemp(join(await realpath(tmpdir()),"s7-blind-packet-"))
+  try{
+    const location=await resolveStoreLocation({env:{REVIEW_HISTORY_DIRECTORY:join(scratch,"store")},forbiddenCheckouts:[]})
+    const journal=await openJournal({location,scope:{kind:"eval",batchId:v.batch.batchId},secrets:[],deadlineEpochMs:Date.now()+30000})
+    await journal.append({kind:"batch-started",batch:z.json().parse(v.batch)});await journal.append({kind:"observation-finished",observation:z.json().parse(o)});await journal.close()
+    const blind=await pendingEvaluation({batchId:v.batch.batchId,location,blind:true})
+    expect(blind.claims).toHaveLength(1)
+    expect(blind.claims.every(c=>!('arm' in c))).toBe(true)
+    expect((await pendingEvaluation({batchId:v.batch.batchId,location})).claims[0]).toHaveProperty("arm")
+  }finally{await rm(scratch,{recursive:true,force:true})}
+})

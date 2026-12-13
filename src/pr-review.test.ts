@@ -1268,7 +1268,7 @@ test.each(["skipped", "preparation-failed"] as const)("a captured canonical body
 })
 
 test("the PR dispatcher keeps the last confirmed complete range through partial, failed and stale publications", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "segment-3-pr-scope-"))
+  const directory = await mkdtemp(join(tmpdir(), "pr-scope-"))
   const fixtureRepo = join(directory, "repo")
   const fixtureOrigin = join(directory, "origin.git")
   const git = (...args: string[]) => {
@@ -1378,9 +1378,6 @@ test("the PR dispatcher keeps the last confirmed complete range through partial,
     expect(same.handoff.result.outcome.kind).toBe("skipped")
     expect(same.manifest.scope).toMatchObject({ kind: "incremental", fromSha: firstHead, toSha: firstHead })
     expect(same.manifest.changes).toEqual([])
-    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
-    if (destination !== undefined) await writeFile(join(destination, "checkpoint-2-pr-lifecycle.json"), `${JSON.stringify({ base, firstHead, secondHead, thirdHead,
-      manifests: [first.manifest, partial.manifest, later.manifest, stale.manifest, same.manifest], state: parseStateBlock(comments[0]!.body) }, null, 2)}\n`)
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -1420,7 +1417,7 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
     },
   }
   const journey = async (label: string) => {
-    const out = join(root, `c3-${label}`)
+    const out = join(root, `recheck-${label}`)
     const outcome = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, {
       github, execution: currentExecution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity,
       budget: createBudget(systemClock, 600_000), runWorker: async (options) => {
@@ -1481,12 +1478,10 @@ test("the PR flow rechecks the same head and closes a code-fixed finding without
   currentExecution = scopeExecution("2003")
   const fixed = await journey("fixed")
   expect(fixed.state.findings[0]).toMatchObject({ id: originalId, tracking: { state: "closed", reason: "code-fixed" }, code: { kind: "addressed" } })
-  const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
-  if (destination) await writeFile(join(destination, "checkpoint-3-pr-rechecks.json"), JSON.stringify({ observations, states: [first.state, same.state, incomplete.state, fixed.state] }, null, 2))
 })
 
 test("the production PR lifecycle applies authorized feedback before due work and preserves root-cause identity", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "segment-3-feedback-"))
+  const directory = await mkdtemp(join(tmpdir(), "pr-feedback-"))
   const fixtureRepo = join(directory, "repo")
   const fixtureOrigin = join(directory, "origin.git")
   await mkdir(fixtureRepo)
@@ -1517,7 +1512,6 @@ test("the production PR lifecycle applies authorized feedback before due work an
   let caseNo = 1
   let comments: ProductComment[] = []
   const replies: unknown[] = []
-  const evidence: unknown[] = []
   let permissionAvailable = true
   let workerCalls = 0
   let idA = ""
@@ -1598,7 +1592,6 @@ test("the production PR lifecycle applies authorized feedback before due work an
     expect(state.findings).toEqual(outcome.outcome.result.followUp.findings)
     const markdown = await readFile(join(out, "replay/report.md"), "utf8")
     for (const finding of state.findings) { expect(markdown).toContain(finding.id); expect(comments[0]!.body).toContain(finding.id) }
-    evidence.push({ caseNo, outcome: outcome.outcome, state, comment: comments[0], markdown })
     return state
   }
   try {
@@ -1627,8 +1620,6 @@ test("the production PR lifecycle applies authorized feedback before due work an
     permissionAvailable = true
     caseNo = 9; currentExecution = scopeExecution("3009")
     await runCase(true)
-    const destination = process.env.SEGMENT3_EVIDENCE_DIRECTORY
-    if (destination) await writeFile(join(destination, "checkpoint-4-local-lifecycle.json"), JSON.stringify(evidence, null, 2))
   } finally { await rm(directory, { recursive: true, force: true }) }
 }, 30_000)
 

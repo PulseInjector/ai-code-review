@@ -1,34 +1,53 @@
-# Development workflow
+# Contributing
 
-This guide covers changes made from a source checkout. Environment setup and model configuration are in [ENVIRONMENT.md](ENVIRONMENT.md).
+## Report a bug or propose a change
 
-## Start a change
+Search the existing issues before you open a new one. Use the matching template
+in `.github/ISSUE_TEMPLATE/` for a bug report, feature request, or improvement.
+For a bug, include steps to reproduce it and the expected and actual results.
+For a proposal, describe the problem and who it affects.
 
-Read `PLAN.md` before starting a task. It records the current feature segment, its checkpoints, and its acceptance criteria. Keep personal notes, private planning links, and run artifacts out of commits, pull requests, and shared documentation. Write review runs outside the repository. [ENVIRONMENT.md](ENVIRONMENT.md#local-review-preparation) names the recommended output location.
+## Set up a checkout
 
-Check the working tree before starting. For a standalone change, create a task branch from `main`. For a feature with several development checkpoints, create an integration branch from `main`. Work through the checkpoints in order on that branch. Use local task branches when isolation helps. Keep commits focused. Use short, lowercase branch names with a prefix such as `feat/`, `fix/`, `docs/`, or `chore/`, for example `docs/development-workflow`.
+Install the [required tools](ENVIRONMENT.md#prerequisites), then run these
+commands from the repository root:
 
-## Design the change
+```sh
+bun install --frozen-lockfile
+bun run verify doctor
+```
 
-Write or update the segment design at `docs/segment-N-design.md` before implementation. `AGENTS.md` lists what every design must settle. Write the design in English.
+`bun run verify doctor` checks the checkout, locked dependency versions, and
+local toolchain without starting the SDK.
 
-Review and approve the design before implementation. When behavior changes during implementation, update the design in the same branch and the same pull request. `PLAN.md` records segment scope, order, and acceptance summaries. The linked segment design records detailed contracts and verification evidence.
+The default checks do not need model credentials. For live checks, configure
+the [model connection](ENVIRONMENT.md#model-connection). Never commit
+`.env.local` or include secrets in an issue or pull request.
 
-## Make and check the change
+## Make a change
 
-Keep code, tests, and documentation consistent with the behavior changed. Run the checks relevant to the change. Record the commands that ran, their results, and any relevant command that did not run:
+Create a branch from `main` with a short, lowercase name such as
+`fix/describe-the-change`. Keep commits focused. When you change behavior,
+add or update tests and revise the affected user documentation.
 
-- `bun run verify` for the default local suite and CLI journeys, or `bun run verify --area <name>` for a targeted group. See [Verification CLI](ENVIRONMENT.md#verification-cli) for scopes and evidence.
-- `bun run typecheck` for TypeScript changes.
-- `bun run smoke:sdk` for changes affecting SDK host startup or shutdown.
-- `bun run smoke:java` for changes affecting the Java toolchain.
-- `bun run smoke:model` for changes affecting model configuration or SDK model requests. This makes a live API call and requires the configuration described in [ENVIRONMENT.md](ENVIRONMENT.md#model-connection).
-- `bun run smoke:review` for the complete local review command and report. This makes three live model runs and checks defect, guarded, and partial-coverage cases.
+## Check the change
 
-Review the diff before committing. Stage only files belonging to the change. Write a message that states the result clearly. At each checkpoint, run its relevant checks and record the results for the final pull request. Do not commit `.env.local`, credentials, or generated local configuration.
+Run the checks that cover your change:
 
-## Share and review
+- `bun run verify` runs the deterministic default suite: type checking, all
+  tests, the SDK and Java smoke checks, and the CLI, snapshot, and history
+  journeys.
+- `bun run verify --area <name>` limits the run to a specific area. See the
+  [verification guide](ENVIRONMENT.md#verification-cli) for areas and results.
+- `bun run verify --live` runs the live model smoke check and the three-case
+  review acceptance. It contacts the model provider and can incur charges.
 
-For a standalone change, push the task branch and open a pull request against `main` when a remote is available. For a feature with several checkpoints, merge local task branches into the integration branch after their checks pass. Push the integration branch when needed to back up or share progress. Individual checkpoints do not require issues or pull requests.
+Review the diff before committing, and stage only files that belong to the
+change.
 
-After the feature's end-to-end acceptance passes, open one pull request from the integration branch to `main`. Use the matching repository template for every issue and pull request description. Run `bun run check:post` on the draft before posting. See `.claude/skills/post-issue-or-pr` for the steps. Address review feedback on the same branch, rerun the affected checks, and update the pull request description when needed. Merge into `main` after review and the applicable checks complete.
+## Open a pull request
+
+Open a pull request against `main` using the [pull request template](.github/pull_request_template.md).
+Explain what changed and why, and link any related issue. List the checks you
+ran, their results, and any relevant checks you could not run. Address feedback
+on the same branch and rerun the affected checks.

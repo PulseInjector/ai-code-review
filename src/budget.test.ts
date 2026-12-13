@@ -26,7 +26,7 @@ function manualClock(): ManualClock {
   }
 }
 
-describe("segment 3 shared budget", () => {
+describe("shared review budget", () => {
   test("Action admission consumes the original preparation and total budget across the child boundary", () => {
     const clock = manualClock()
     const budget = createBudget(clock, 600_000, 20_000)

@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check `PLAN.md` first. The plan fixes the scope and the segment order, and requests aligned with a planned segment are prioritized. Automatic fixes, generated tests, production deployment monitoring, fork PRs, multi-model voting, cross-repository indexing, and a standalone backend are out of scope.
+        Automatic fixes, generated tests, production deployment monitoring, fork PRs, multi-model voting, cross-repository indexing, and a standalone backend are out of scope.
   - type: textarea
     id: problem
     attributes:

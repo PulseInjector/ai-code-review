@@ -1,12 +1,99 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "experiment": "control-a-paired",
   "repeats": 3,
   "rules": {
-    "minPrecisionGain": 0,
-    "maxRecallDrop": 0,
-    "maxWallRatio": 1,
-    "maxTokenRatio": 1
+    "primaryEndpoint": "capture",
+    "deltaMin": {
+      "numerator": "1",
+      "denominator": "100"
+    },
+    "margins": {
+      "highRecall": {
+        "numerator": "0",
+        "denominator": "1"
+      },
+      "groundedValidity": {
+        "numerator": "0",
+        "denominator": "1"
+      },
+      "cleanQuietRate": {
+        "numerator": "0",
+        "denominator": "1"
+      },
+      "recheckBalancedAccuracy": {
+        "numerator": "0",
+        "denominator": "1"
+      },
+      "verificationFalseKillRate": {
+        "numerator": "0",
+        "denominator": "1"
+      },
+      "falseAddressedRate": {
+        "numerator": "0",
+        "denominator": "1"
+      }
+    },
+    "maxUndecidableShare": {
+      "numerator": "0",
+      "denominator": "1"
+    },
+    "minimumCoverage": {
+      "numerator": "1",
+      "denominator": "1"
+    },
+    "requiredCapabilities": [
+      "discovery",
+      "clean"
+    ],
+    "maxMedianRatio": {
+      "numerator": "1",
+      "denominator": "1"
+    },
+    "maxP90Ratio": {
+      "numerator": "1",
+      "denominator": "1"
+    },
+    "maxWallRatio": {
+      "numerator": "1",
+      "denominator": "1"
+    },
+    "maxCaseRatio": {
+      "numerator": "1",
+      "denominator": "1"
+    },
+    "minimumCostSaving": {
+      "numerator": "1",
+      "denominator": "10"
+    },
+    "minimumLatencySaving": {
+      "numerator": "1",
+      "denominator": "10"
+    },
+    "scope": "fixed-corpus",
+    "seed": 701,
+    "resamples": 1000,
+    "alpha": {
+      "numerator": "1",
+      "denominator": "20"
+    },
+    "mde": {
+      "target": {
+        "numerator": "1",
+        "denominator": "10"
+      },
+      "priorFamilyEffects": [],
+      "requiredFamilies": 20,
+      "minimumPower": {
+        "numerator": "4",
+        "denominator": "5"
+      }
+    },
+    "exactSignFlipLimit": 1048576,
+    "minimumMappingCoverage": {
+      "numerator": "1",
+      "denominator": "1"
+    }
   },
   "discovery": {
     "kind": "monolithic"

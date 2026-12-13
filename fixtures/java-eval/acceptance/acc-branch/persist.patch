@@ -1,0 +1,7 @@
+--- a/src/example/QuotaGate.java
++++ b/src/example/QuotaGate.java
+@@ -7,3 +7,4 @@
+     return used < limit;
+   }
+ }
++// Formatting note: source ends here.

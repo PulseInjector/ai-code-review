@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "evaluatorDigest": "432f9e5f443b07cda7f58ba70140669fae2277b04c35f3bf7d7b7b3f10693839",
+  "configs": [
+    "49505de23d0dfe77677482f29fb1eae2770680b441586720735345044c02a849",
+    "b613675433e0a29eaa938e6614cc5244ab034be549172c87fcde82ae7ff8f596",
+    "bbeea8cb14be588e05a14e44fab336d695c91692cf1e61202ffa1c5a13e30b34",
+    "d12b6ce554afc813e3ed167abf4b9544e8ce544af145eed68d2feb5aa15f2fcd",
+    "d6295826922a7314bd2c4863a7ae077eb25aa2c361aa9afab0e64d87e02bb127",
+    "e26f7ede438d890162325028f26990e6e77a428105a9abcaf024920813c2e0db",
+    "f03ca024767beb1669a07f38f6ed8f8e39714a960dc9bdefc7120a616ca28c93"
+  ],
+  "variants": {
+    "code": [
+      "67a6eff1f682e5d315529de05965272a4db817a3d9b8be5bb2c808b0f859ecfc"
+    ],
+    "discovery-prompt": [
+      "50fc232187b206fd89d059af65af7a486ccac8fddc827daee5820c7e546cd5fc"
+    ],
+    "verification-prompt": [
+      "e70b5b98a02a06c12c277dbacb59afe396153bfbecec891c22220a406ab701fe"
+    ],
+    "routing": [
+      "3c08baa39fed6e8ec88b165d7225bb9fd4274254f9f81744ed41f20f0315a2ea",
+      "aa97d1a4caf808e079206d6ba49d7091d45f4e16d8e68967a6b1d2dd3ae49fda"
+    ],
+    "discovery-policy": [
+      "019f1cf2d27efff42e774025338ccf5156bef4c5c8d4eb571321590f39c057da",
+      "ca278b7e5f185360bcec0e70bb246a68cf358e643b46f88013ebd3727b58e556",
+      "d33d848d5a2bbba85539e045b11b7c1c06e81dc1e7ac9a36773f8161238bcfdb"
+    ],
+    "verification-policy": [
+      "3d50e8dfbd6e9d98d503dbdd371f0896b67b6f98884de6b1bbc711bff2508994",
+      "c70cabcd2fe68df48d42ee4bc4e2ee72ef3f141f7fc5294f9c44e3ee08f1ed88"
+    ]
+  }
+}

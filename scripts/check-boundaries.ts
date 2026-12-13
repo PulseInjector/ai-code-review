@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 
 const root = resolve(import.meta.dir, "..")
 const production = (path: string) => path.startsWith("src/") && !/\.test\.ts$|^src\/(?:fixtures|smoke|verification)\//u.test(path)
-const controller = new Set(["src/eval.ts", "src/eval-metrics.ts"])
+const controller = new Set(["src/eval.ts", "src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-internal.ts", "src/eval-acceptance.ts", "src/eval-follow-up.ts", "src/eval-external.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"])
 
 function tokens(source: string): { text: string; literal?: string }[] {
   const result: { text: string; literal?: string }[] = []
@@ -20,6 +20,8 @@ export function checkSourceBoundary(path: string, source: string): string[] {
   if (!production(path)) return []
   const issues: string[] = [], imports = new Set(new Bun.Transpiler({ loader: "ts" }).scanImports(source).map(({ path }) => path))
   const stream = tokens(source)
+  if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"].includes(path) && stream.some(t=>["Date","fetch","Bun","process","performance"].includes(t.text))) issues.push(`${path}: pure evaluation modules cannot read clocks or ambient state`)
+
   for (let index = 0; index < stream.length; index++) {
     const token = stream[index]!
     if (token.text.startsWith("`") && token.text.includes("${") && /\b(?:import|require)\s*\(/u.test(token.text)) issues.push(`${path}: imports inside template expressions are forbidden`)
@@ -33,13 +35,15 @@ export function checkSourceBoundary(path: string, source: string): string[] {
     if (token.text === "from" && stream[index + 1]?.literal !== undefined) imports.add(stream[index + 1]!.literal!)
   }
   for (const specifier of imports) {
+    if (["src/eval-metrics.ts", "src/eval-contracts.ts", "src/eval-locator.ts", "src/eval-external-pins.ts"].includes(path) && /^(?:node:(?:fs|http|https|net|child_process)(?:\/|$)|bun(?:$|:)|.*eval-(?:internal|external|follow-up|acceptance)(?:\.[jt]s)?$|.*local-store(?:\.[jt]s)?$)/u.test(specifier)) issues.push(`${path}: pure evaluation modules cannot perform I/O or import adapters`)
+
     if (specifier.includes("\\")) { issues.push(`${path}: escaped import specifier is forbidden`); continue }
     if (/^(?:file|https?):/u.test(specifier)) { issues.push(`${path}: URL imports are forbidden in production`); continue }
     const target = (specifier.startsWith(".") || isAbsolute(specifier) ? relative(root, resolve(root, dirname(path), specifier)).replace(/\\/gu, "/") : specifier).replace(/\.[cm]?[jt]sx?$/u, "")
     if (target === "src/review-engine" && !["src/review.ts", "src/eval.ts"].includes(path)) issues.push(`${path}: review-engine is restricted to review.ts and eval.ts`)
     if (/^(?:(?:src\/)?fixtures|evals\/(?:labels|assertions))(?:\/|$)/u.test(target) && path !== "src/eval.ts") issues.push(`${path}: controller-only fixtures or truth labels`)
-    if (/^src\/eval(?:-metrics)?$/u.test(target) && !controller.has(path) && !(path === "src/cli.ts" && target === "src/eval")) issues.push(`${path}: evaluation modules cannot enter production`)
-    if (target === "src/local-store" && !["src/cli.ts", "src/eval.ts"].includes(path)) issues.push(`${path}: local history belongs to CLI and eval controllers`)
+    if (/^src\/eval(?:-[a-z-]+)?$/u.test(target) && !controller.has(path) && !(path === "src/cli.ts" && target === "src/eval")) issues.push(`${path}: evaluation modules cannot enter production`)
+    if (target === "src/local-store" && !["src/cli.ts", "src/eval.ts", "src/eval-acceptance.ts"].includes(path)) issues.push(`${path}: local history belongs to CLI and eval controllers`)
     if (path === "src/review-engine.ts" && /^(?:src\/(?:github|pr-review|publish|comment|local-store|eval)|evals\/)/u.test(target)) issues.push(`${path}: engine cannot perform GitHub or history I/O`)
   }
   return issues

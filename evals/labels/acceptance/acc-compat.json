@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "acc-compat",
   "suite": "acceptance",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-compat",
@@ -17,7 +17,6 @@
       "roots": [
         {
           "rootId": "acc-compat:root-1",
-          "impact": "high-functional",
           "businessRule": "Partner webhooks use the lowercase settled wire status.",
           "trigger": "A settled payment is formatted and sent to PartnerSink.",
           "rootCause": "The formatter substitutes enum.name() for the lowercase wireName().",
@@ -26,21 +25,25 @@
             "src/example/PartnerSink.java",
             "src/example/PaymentStatus.java",
             "src/example/WebhookEventFormatter.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "acc-compat:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "acc-compat:fix",
       "expected": "fixed",
       "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     }
   ]
 }

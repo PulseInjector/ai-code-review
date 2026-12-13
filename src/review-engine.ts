@@ -67,6 +67,7 @@ export type DiscoveryEvidence = {
 }
 export type EngineRequest = { input: ReviewInput; options?: SharedEngineOptions } & (
   { purpose: "verified-review"; hooks?: VerifiedReviewHooks } |
+  { purpose: "eval-recheck-observation"; prior: Finding } |
   { purpose: "eval-discovery-observation"; experiment: { batchId: string; observationId: string } }
 )
 export type VerifiedOutcome = { kind: "verified"; run: ReviewRun }
@@ -74,9 +75,10 @@ export type CandidateObservation = { kind: "candidate-observation"; evidence: Di
 
 export function executeReview(request: Extract<EngineRequest, { purpose: "verified-review" }>): Promise<VerifiedOutcome>
 export function executeReview(request: Extract<EngineRequest, { purpose: "eval-discovery-observation" }>): Promise<CandidateObservation>
+export function executeReview(request: Extract<EngineRequest, { purpose: "eval-recheck-observation" }>): Promise<VerifiedOutcome>
 export async function executeReview(request: EngineRequest): Promise<VerifiedOutcome | CandidateObservation> {
   const { input } = request
-  const options = { ...request.options, ...(request.purpose === "verified-review" ? request.hooks : {}) }
+  const options = { ...request.options, ...(request.purpose === "eval-recheck-observation" ? { findings: [request.prior] } : {}), ...(request.purpose === "verified-review" ? request.hooks : {}) }
   const budget = options.timing?.kind === "shared" ? options.timing.budget : createBudget(systemClock, z.int().min(500).max(RUNTIME_TIMEOUT_MS).parse(options.timing?.timeoutMs ?? RUNTIME_TIMEOUT_MS))
   const started = Date.now()
   const runDirectory = resolve(input.out)
@@ -103,9 +105,9 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   ), phaseDeadlines.prepareInitEpochMs)
   if (exported.kind === "timed-out") throw new BudgetExhaustedError("review exceeded the run deadline during preparation", "prepare-init")
   const context = exported.value
-  const due = planDueFindings(options.findings ?? [], context.changes.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => path !== null)))
+  const due = request.purpose === "eval-recheck-observation" ? [request.prior] : planDueFindings(options.findings ?? [], context.changes.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => path !== null)))
   const sameCheckpoint = context.scope?.kind === "incremental" && context.scope.fromSha === context.scope.toSha
-  const profile = due.length === 0 ? "new-only" : sameCheckpoint ? "old-only" : "mixed"
+  const profile = request.purpose === "eval-recheck-observation" ? "old-only" : due.length === 0 ? "new-only" : sameCheckpoint ? "old-only" : "mixed"
   phaseDeadlines = workerPhaseDeadlines(budget, profile)
   if (options.afterExport !== undefined) await options.afterExport()
   emit({ phase: "preparation", event: "end", changedFilesIncluded: includedChanges(context), changedFilesTotal: context.changes.length, candidatesDiscovered: null, candidatesVerified: null, runUrl: null })
@@ -169,7 +171,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       }
       if (context.changes.some(({ included }) => included) || due.length > 0) discovery = await runDiscoveryAndVerification({
         due,
-        discover: context.changes.some(({ included }) => included),
+        discover: request.purpose !== "eval-recheck-observation" && context.changes.some(({ included }) => included),
         context,
         materialDirectory: resolve(runDirectory, "material"),
         runDirectory,

@@ -1,0 +1,7 @@
+--- a/src/example/BillingExporter.java
++++ b/src/example/BillingExporter.java
+@@ -5,3 +5,4 @@
+     return new InvoiceSerializer().serialize(cents).get("totalCents").longValue();
+   }
+ }
++// Formatting note: source ends here.

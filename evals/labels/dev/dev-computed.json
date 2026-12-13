@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "dev-computed",
   "suite": "dev",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_dev-computed",
@@ -17,28 +17,43 @@
       "roots": [
         {
           "rootId": "dev-computed:root-1",
-          "impact": "high-functional",
           "businessRule": "Prorated cents equal monthly cents times used days divided by total days.",
           "trigger": "A customer uses 10 days of a 30-day month costing 3000 cents.",
           "rootCause": "Integer division of usedDays by totalDays truncates before multiplication.",
           "consequence": "The customer is charged zero rather than 1000 cents.",
           "paths": [
             "src/example/ProrationCalculator.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "dev-computed:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "dev-computed:fix",
       "expected": "fixed",
-      "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "rationale": "The truncation root is addressed, but the multiplication still overflows before division for large monthly amounts.",
+      "roots": [
+        {
+          "rootId": "dev-computed:novel-int-overflow",
+          "severity": "high",
+          "businessRule": "Prorated cents must remain correct for amounts whose intermediate product exceeds integer range.",
+          "trigger": "A 100000000 cent monthly amount is prorated for 31 of 31 days.",
+          "rootCause": "The integer multiplication overflows before division.",
+          "consequence": "The charge is -38547332 cents rather than 100000000 cents.",
+          "paths": [
+            "src/example/ProrationCalculator.java"
+          ]
+        }
+      ],
+      "caseKind": "defect"
     }
   ]
 }

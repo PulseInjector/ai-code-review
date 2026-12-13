@@ -4,6 +4,7 @@ import type { ReviewInput } from "./context"
 import type { ReviewResult } from "./contracts"
 import { relativePathSchema } from "./contracts"
 import { createBudget, systemClock, type ExecutionBudget } from "./budget"
+import { PUBLISH_TIMEOUT_MS } from "./budget-policy"
 import { createGitHubReader, createGitHubPublisher, readExecutionContext } from "./github"
 import { resolveModelRouting } from "./model-routing"
 import { canonicalPrInputSchema, repositoryNameSchema } from "./identity"
@@ -61,6 +62,8 @@ const HELP = [LOCAL_HELP,
   "       bun run history -- prune [--older-than 90d] [--max-size 200MB] [--keep-min 20] [--apply]",
   "       bun run eval -- --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
   "       bun run eval -- preflight --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
+  "       bun run eval -- import --source swr-bench|aacr-bench-v2 --input <descriptor.json> [--repos <pairs.json>] --out <new-directory>",
+  "       bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory> [--case <sha256> | --limit <1..N>]",
   "       bun run eval -- pending --batch <uuid>",
   "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
 
@@ -344,7 +347,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         return outcome.exitCode
       }
       case "publish": {
-        const budget = createBudget(systemClock, 120_000)
+        const budget = createBudget(systemClock, PUBLISH_TIMEOUT_MS)
         const publishDeps = await (deps.publishDependencies === undefined
           ? productionPublishDependencies(command, budget, env, stderr)
           : deps.publishDependencies(command, budget))

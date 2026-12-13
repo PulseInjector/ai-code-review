@@ -1,108 +1,83 @@
 # AI code review
 
-ai-code-review reviews fixed Git snapshots, independently verifies candidate
-defects, and publishes functional findings with exact code evidence. It runs
-through Bun and an embedded OpenCode worker, locally or in GitHub Actions,
-without a backend service or database server.
+ai-code-review reviews fixed Git snapshots of a pull request or a local branch.
+Discovery proposes candidate defects, and only findings that pass independent
+verification and citation checks reach the report. It runs from a checkout or in
+GitHub Actions on Bun. It needs no backend service or database server, and it
+sends model requests to an endpoint that serves OpenAI-compatible chat
+completions.
 
 ## What it does
 
-- Prepares a shared read-only snapshot of fixed base, head, and merge-base
-  commits, numbered per-file patches, and explicit review rules. Every omitted
-  path and limit remains visible in the report.
-- Separates discovery from verification. A fresh verification session checks
-  the candidates, then program validation checks citations against the frozen
-  file contents and changed-line ranges. Only verified findings appear.
-- Follows findings across PR updates with stable IDs, independent code and
-  tracking states, explicit dispositions, and incremental discovery checkpoints.
-  A convergence guard pauses repeated automatic follow-ups that leave open work.
-- Keeps one canonical PR comment. Its bounded versioned state preserves finding
-  identity and decisions after the workflow's diagnostic artifacts expire.
-- Reuses the production review engine for fixed evaluations. Local review and
-  evaluation evidence persists in private append-only JSONL history.
-
-The default discovery policy uses one session. Concurrent specialist discovery
-and a separate verification model are available for controlled evaluation and
-explicit configuration. The selected defaults retain monolithic discovery and
-the primary model after the [fixed evaluations](docs/segment-4-c8-results.md).
-
-## Verified behavior
-
-The Segment 4 independent acceptance suite ran 12 fixed Java snapshots three
-times with the selected prompt and model route:
-
-| Observation | Result |
-| --- | --- |
-| Reviews completed with settled usage | 36 of 36 |
-| Known high-impact defect instances reported | 12 of 12 |
-| Displayed alerts on normal and fixed snapshots | 0 of 24 |
-
-These results cover the retained acceptance cases, source contracts, and Java
-oracles. They do not estimate performance on arbitrary repositories. The suite
-is now marked `acceptance-observed`; future tuning needs new acceptance cases.
-[The results record](docs/segment-4-c8-results.md) includes the adjudication
-basis, incomplete development observations, and retained report digests.
-
-Segment 5 release uses immutable Action A
-[`632f2b1c8f36ba08f7a3a91ff8e44ebfa5916831`](https://github.com/PulseInjector/ai-code-review/commit/632f2b1c8f36ba08f7a3a91ff8e44ebfa5916831)
-and reusable Workflow B
-[`e8a9953235b9851a69c03f4e659f957b7ceeb60f`](https://github.com/PulseInjector/ai-code-review/commit/e8a9953235b9851a69c03f4e659f957b7ceeb60f),
-which pins Action A in both jobs. The [`v1.0.0` tag](https://github.com/PulseInjector/ai-code-review/tree/v1.0.0)
-points to the caller and documentation commit that pins Workflow B.
-
-The maintainer-operated [hosted acceptance PR](https://github.com/PulseInjector/java-review/pull/5)
-verified automatic discovery, visible preflight failure and recovery, fix
-recheck, `accept-risk` disposition, and manual dispatch. See the
-[full release verification record](docs/segment-5-release-results.md) for run
-links and retained evidence.
+- Freezes the base, head, and merge-base commits into a read-only snapshot with
+  numbered patches. Every excluded path and every exhausted limit stays visible
+  in the report.
+- Separates discovery from verification. A report includes at most five
+  verified findings, and a candidate without a valid citation is dropped.
+- Tracks findings across pull request updates with stable IDs, a code state and
+  a tracking state, and explicit dispositions. A follow-up limit caps automatic
+  runs that leave findings open.
+- Keeps one comment per pull request. The comment's bounded state preserves
+  finding identity and decisions after the workflow artifacts expire.
+- Appends local reviews to private JSONL history that survives deletion of the
+  run directory.
 
 ## Add review to GitHub Actions
 
-The hosted workflow supports collaborator branches in the same repository.
-You need a model endpoint that supports OpenAI-compatible chat completions.
+The hosted workflow reviews collaborator branches in the same repository. Fork
+pull requests are outside the current scope. You need a model endpoint that
+supports OpenAI-compatible chat completions.
 
-1. Add these repository settings under **Settings > Secrets and variables >
-   Actions**:
+1. In the repository, open **Settings > Secrets and variables > Actions** and
+   add three settings:
 
    | Kind | Name | Value |
    | --- | --- | --- |
-   | Variable | `REVIEW_MODEL_BASE_URL` | The model endpoint's base URL |
-   | Variable | `REVIEW_MODEL_ID` | The model ID exposed by the endpoint |
-   | Secret | `REVIEW_MODEL_API_KEY` | The endpoint's API key |
+   | Variable | `REVIEW_MODEL_BASE_URL` | Base URL of the model endpoint |
+   | Variable | `REVIEW_MODEL_ID` | Model ID exposed by the endpoint |
+   | Secret | `REVIEW_MODEL_API_KEY` | API key for the endpoint |
+
+   Store the key as a secret. Do not put it in the workflow file.
 
 2. Copy [examples/caller.yml](examples/caller.yml) to
-   `.github/workflows/review.yml` in your repository. Keep its full commit SHA
-   pin. Add [review.config.json](review.config.json) to the base branch, and
-   optionally add a `REVIEW.md` with repository-specific review rules.
-3. Open a PR from a collaborator branch. The workflow writes one summary comment
-   with findings, coverage, fixed SHAs, and a link to the Actions run.
+   `.github/workflows/review.yml`. Keep the full commit SHA on its `uses` line.
+   Add [review.config.json](review.config.json) to the base branch. Optionally,
+   add a `REVIEW.md` with repository-specific review rules.
 
-The optional `model-provider-id` defaults to `openai-compatible`. To select a
-different local provider identifier, pass that workflow input explicitly.
-`verification-model-id` optionally selects another model on the same endpoint
-and API key.
+3. Open a pull request from a collaborator branch. The workflow writes one
+   summary comment with findings, coverage, the reviewed commits, and a link to
+   the Actions run.
 
-The example starts reviews on PR open, reopen, and ready-for-review events.
-To request another review, comment `/ai-review` or `/ai-review run` from an
-account with write or admin permission. Commands start at column zero and can
-have trailing spaces or newlines. Manual `workflow_dispatch` accepts the PR
-number, including after a base-branch change.
+The reusable workflow also accepts `model-provider-id`, which defaults to
+`openai-compatible`, and `verification-model-id`, which selects a second model
+for verification and rechecks on the same endpoint and key.
 
-Add `synchronize` to the caller's PR events to opt into push follow-ups.
-`automatic-follow-up-limit` defaults to `2`, in addition to the initial run.
-Active comments and manual dispatch bypass that automatic pause. A complete
-review with no open findings resets the counter.
+The example starts a review on open, reopen, and ready-for-review events. To
+request another review, comment `/ai-review` or `/ai-review run` from an
+account with write or admin permission. A manual `workflow_dispatch` accepts a
+pull request number, including after a base branch change.
 
-Open findings include a copyable disposition command. Replace `<reason>` with
-1 to 240 Unicode code points on the same line. Supported actions are
-`false-positive`, `expected`, `accept-risk`, `defer`, and
-`duplicate-of <TARGET_ID>`. Closed findings include a `reopen` command.
-The next admitted review applies authorized dispositions.
+Add `synchronize` to the caller's pull request event types to follow pushes.
+`automatic-follow-up-limit` defaults to `2` and accepts `0` to `20`. The limit
+allows the first automatic review plus that many follow-ups that leave findings
+open. Further push events stop before Git fetch or model calls and skip
+publication. Manual dispatch and `/ai-review` comments bypass the limit. A
+complete review with no open findings resets it.
+
+Each open finding includes a copyable disposition command. The supported
+actions are `false-positive`, `expected`, `accept-risk`, `defer`, and
+`duplicate-of <TARGET_ID>`. Closed findings include `reopen`. Put a reason of 1
+to 240 Unicode code points on the same line. The next admitted review applies
+the disposition.
+
+Only the workflow writes to the pull request comment, and that comment holds
+the tool's review state for the pull request. The state survives after the
+seven-day Actions artifacts expire.
 
 ## Run a local review
 
-The supported toolchain is Bun `1.4.4`. Java acceptance checks also require
-`java` and `javac`.
+The supported toolchain is Bun `1.4.4`. A normal review does not compile Java
+code or need a JDK.
 
 ```sh
 bun install --frozen-lockfile
@@ -110,76 +85,77 @@ cp .env.example .env.local
 ```
 
 Set `REVIEW_MODEL_BASE_URL`, `REVIEW_MODEL_ID`, and `REVIEW_MODEL_API_KEY` in
-`.env.local`. `REVIEW_MODEL_PROVIDER_ID` is optional.
-Check the configuration shape, then review the current checkout:
+`.env.local`. Git ignores this file. `REVIEW_MODEL_PROVIDER_ID` is optional and
+defaults to `openai-compatible`. `REVIEW_VERIFICATION_MODEL_ID` optionally
+selects a second model for verification and rechecks on the same endpoint and
+key.
+
+A review sends requests to the configured endpoint and can incur provider
+charges. To review the current checkout against `main`, run:
 
 ```sh
-bun run verify doctor --live
 bun run review -- --base main
 ```
 
 `--base` is required. `--repo` defaults to the current directory, `--head` to
-`HEAD`, and `--out` to a new private run directory outside Git checkouts.
-An explicit invocation remains available:
+`HEAD`, and `--out` to a new private directory outside Git checkouts. To name
+every path:
 
 ```sh
 bun run review -- --repo /path/to/repo --base main --head HEAD --out /path/to/new-run-directory
 ```
 
-The command reviews committed content. Uncommitted working-tree edits are not
-part of the snapshot. It prints one JSON line on stdout and a compact summary
-with the report path on stderr. Exit `0` includes `complete`, `partial`, and
-`skipped`; inspect `result.status` and coverage before interpreting no findings.
-A failed review or failed history write exits `1`.
+An explicit `--out` must be a new directory whose parent exists outside the
+target repository. The command reviews committed content. Uncommitted
+working-tree edits are not part of the snapshot. It writes the report and
+evidence to the run directory, prints one JSON line on stdout, and prints a
+summary with the report path on stderr. `--plan` makes no model calls.
 
-Preview fixed-snapshot coverage without model credentials or a run directory:
+Exit `0` covers `complete`, `partial`, and `skipped`. Findings never fail the
+command. Exit `1` means the review failed, the history write failed, or the
+command was invalid. Check `result.status` and `coverage.json` before you read
+zero findings as a clean review. An omitted file, an incomplete file, and an
+unverified candidate are different conditions, and
+[ENVIRONMENT.md](ENVIRONMENT.md#trace-a-failed-or-partial-review) shows where
+to trace each one.
+
+A review is bounded by a 600-second budget. Work that does not finish appears
+as a partial status or incomplete coverage. The initial limits in
+[review.config.json](review.config.json) are 50 changed text files, 256 KiB of
+patches, and 8 MiB of snapshot text. Excluded paths alone still allow a
+complete review. Missing or size-limited changed material makes the review
+`partial`.
+
+### Plan without a model key
 
 ```sh
 bun run review -- --plan --base main
 bun run src/cli.ts review --plan --repository owner/repo --pr 17
 ```
 
-Planning writes deterministic JSON with coverage decisions, rules, budgets,
-and secret-free model routes. It writes no history and rejects `--out`.
-Missing routes appear as `unconfigured`; supplied invalid routes fail.
-PR plans skip fork, closed, and draft PRs before fetching material. Eligible PR
-plans classify the full fixed snapshot without incremental checkpoints or due rechecks.
+Planning applies the same path, patch, and context limits and writes
+deterministic JSON with coverage decisions, matched rules, budget counts, and
+validated model routes with no secrets. It creates no run directory or
+history, rejects `--out`, and needs no API key. Missing route fields appear as
+`unconfigured`. Invalid supplied values fail. The pull request form reads
+GitHub with `GITHUB_TOKEN` and skips fork, closed, and draft pull requests
+before it fetches material. Planning exits `0` for a classified snapshot,
+including skips, and `1` for input or transport errors.
 
-Read [ENVIRONMENT.md](ENVIRONMENT.md) for output files, limits, model setup,
-history permissions, and failure recovery. From another target repository,
-invoke the checkout's `src/cli.ts` with Bun and the same options, or pass
-`--repo` from the product checkout.
+## Reports and history
 
-## Architecture and storage
+Keep the run directory until you have read the report, and do not rerun into
+the same path. [ENVIRONMENT.md](ENVIRONMENT.md#local-review-preparation) lists
+every artifact, including `result.json`, `report.md`, the fixed snapshot and
+patches, coverage, phase outputs, timing, and usage.
 
-```mermaid
-flowchart LR
-    entry[Local CLI or PR capture] --> snapshot[Fixed Git snapshot and patches]
-    snapshot --> discovery[Discovery]
-    discovery --> verification[Independent verification]
-    verification --> checks[Citation and result validation]
-    checks --> report[Report and replay evidence]
-    report --> local[Private local JSONL history]
-    report --> handoff[Actions handoff]
-    handoff --> publish[Separate publish job]
-    publish --> comment[Canonical PR comment]
-```
-
-The review job has repository read permissions and the model API key. The
-publish job has PR write permission and no model key. It validates the handoff,
-checks current PR freshness, and reconciles the canonical comment. A failed run
-preserves the last usable report when one exists.
-
-PR state lives in the comment's bounded `CommentState` v4 record. Handoff,
-replay, and publication artifacts carry per-run evidence for seven days.
-Publication never reconstructs PR state from expired artifacts.
-
-Local `review` and `eval` commands append JSONL history under
-`$XDG_DATA_HOME/ai-code-review`, or `~/.local/share/ai-code-review` by default.
-`REVIEW_HISTORY_DIRECTORY` selects another absolute private root. Managed
-directories use `0700`, journal files use `0600`, and symlink paths and Git
-checkouts are rejected. Existing public roots require an explicit private
-alternative; the command does not change their permissions.
+Local reviews append private JSONL history under
+`$XDG_DATA_HOME/ai-code-review`, or `~/.local/share/ai-code-review` when
+`XDG_DATA_HOME` is unset. `REVIEW_HISTORY_DIRECTORY` selects another absolute
+private root. The command creates managed directories with `0700` permissions
+and journal files with `0600`, and it rejects roots inside Git checkouts.
+[ENVIRONMENT.md](ENVIRONMENT.md#local-durable-history) covers the remaining
+rules.
 
 ```sh
 bun run history -- --limit 20
@@ -188,46 +164,28 @@ bun run history -- telemetry --since 2026-12-01
 bun run history -- prune
 ```
 
-Telemetry reads current frame version 2 without changing files. It retains unknown
-usage and incomplete tails and never estimates prices. `--since` accepts a valid
-ISO date (inclusive midnight UTC) or a timestamp with an explicit offset.
+History survives deletion of the run directory. `prune` previews eligible
+deletions unless you pass `--apply`. Telemetry summarizes runs and token usage
+without changing the journals.
 
-History survives run-directory deletion. Pruning previews eligible review
-shards unless `--apply` is supplied. Evaluation journals remain pinned.
-
-## Verification and design
-
-```sh
-bun run verify doctor
-bun run verify
-bun run scripts/check-request-policy-model.ts
-```
-
-The default suite uses disposable repositories and scripted model endpoints.
-Live model checks are separate:
-
-```sh
-bun run smoke:model
-bun run smoke:review
-```
-
-The live review check covers a null-return defect, a guarded caller, and
-incomplete material. TLA+ models and real-hook sensitivity tests check retry
-caps, admission, backoff, and immutable session deadlines.
-
-See [the documentation index](docs/README.md),
-[architecture explanation](docs/architecture-explanation.md),
-[development workflow](CONTRIBUTING.md), and [project plan](PLAN.md).
-
-## Scope and limitations
+## Scope and permissions
 
 - Review is advisory. The tool does not merge, edit code, generate tests, or
   replace human judgment.
-- Hosted review supports collaborator branches in one repository. Fork PRs and
-  cross-repository indexing are outside the release scope.
-- The fixed acceptance suite is already observed. Evaluation prices remain
-  unavailable without dated cache-aware prices or gateway billing rates, so
-  reports retain token totals without a USD claim.
-- Each wire attempt has a 60-second deadline bounded by its session and phase.
-  There is no separate idle timer between streaming chunks. Transient failures
-  can retry up to three wire attempts when the phase still has time.
+- In GitHub Actions, the review job has repository read access and the model
+  key. The publish job has pull request write access and no model key. It
+  validates the review result from the review job, checks that the pull request
+  still matches the reviewed commits, and updates the comment. A failed run
+  preserves the last usable report.
+- Hosted review covers collaborator branches in one repository. Fork pull
+  requests and cross-repository indexing are outside the current scope.
+- Model requests use bounded retries and a shared circuit breaker.
+  [ENVIRONMENT.md](ENVIRONMENT.md#prerequisites) gives the request deadlines,
+  retry pacing, and breaker rules.
+
+## Where to go next
+
+- [ENVIRONMENT.md](ENVIRONMENT.md) covers the toolchain, all commands, model
+  settings, artifact fields, history permissions, and failure recovery.
+- [CONTRIBUTING.md](CONTRIBUTING.md) describes how to contribute a change,
+  including `bun run verify`.

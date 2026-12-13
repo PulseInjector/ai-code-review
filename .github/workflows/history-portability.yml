@@ -3,10 +3,14 @@ name: Local history portability
 on:
   workflow_dispatch:
   push:
-    branches: [main, feat/segment-4]
+    branches: [main]
     paths:
       - .github/workflows/history-portability.yml
       - src/local-store*
+      - src/history-wire.ts
+      - src/canonical-json.ts
+      - src/identity.ts
+      - src/usage.ts
       - src/redact*
       - src/cli.ts
       - src/verification/history-*

@@ -242,7 +242,7 @@ test("a maximum multibyte result plus its proposal can exceed the bounded packag
 })
 
 test("a schema-valid result can serialize beyond the 512 KiB result cap", () => {
-  // The bounded artifact-write fallback implemented at checkpoint 4 owns this case: it writes an
+  // The bounded artifact-write fallback owns this case: it writes an
   // artifact-write failure envelope without issues and leaves the oversized original in replay.
   // This test pins only that the wire schema admits the oversized result.
   const notes = Array.from({ length: 128 }, () => "注".repeat(2_000))
@@ -523,6 +523,10 @@ test("writePrHandoff commits exactly two files and admitHandoff returns only dom
       captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha },
       outcome: { kind: "reviewed" },
     })
+    const resultBytes = await readFile(join(packageRoot.directory, "review-result.json"))
+    expect(admission.run.artifactDigest).toBe(digestSchema.parse(createHash("sha256").update(resultBytes).digest("hex")))
+    if (admission.run.outcome.kind !== "reviewed") throw new Error("the admitted outcome must be reviewed")
+    expect(admission.run.resultDigest).toBe(hashJson(admission.run.outcome.result))
     expect("schemaVersion" in admission.run).toBe(false)
   } finally {
     await rm(packageRoot.root, { recursive: true, force: true })

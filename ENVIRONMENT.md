@@ -10,17 +10,24 @@
 The project uses the pinned OpenCode SDK and its embedded host API. A separately installed OpenCode CLI is not required.
 
 The review runtime disables model HTTP redirects, optional title generation,
-and background compaction. Primary review calls and foreground compaction
-can send up to three requests per call. Only transient failures can retry.
-Retries wait 1,000 ms and 2,000 ms respectively, or longer if `Retry-After`
-requires it. Each wire attempt gets a fresh 60-second deadline bounded by its registered batch, stage, and analysis deadline. A send needs at least 15,000 ms before that deadline. Retry admission reserves its backoff plus the same 15,000 ms within the registered deadline. A stalled stream has no separate idle timer between chunks.
+and background compaction. A logical model call can make at most three wire
+attempts. Only transient failures can retry. Retries wait 1,000 ms and
+2,000 ms, or longer if `Retry-After` requires it. Each wire attempt gets a fresh
+60-second deadline bounded by its registered batch, stage, and analysis
+deadline. A send needs at least 15,000 ms before that deadline, and retry
+admission reserves its backoff plus the same 15,000 ms. A stalled stream has no
+separate idle timer between chunks.
 
 One process-local circuit breaker is shared by sessions using the same validated
 provider, endpoint, and model. Three transport, timeout, or server failures in
 30 seconds open that route for 30 seconds. HTTP 429 retains retry pacing without
-counting toward the threshold. At cooldown expiry, one request probes the route;
-only settled success closes it. Open routes reject sends without consuming a
-wire attempt. Other CLI processes start with independent closed breakers.
+counting toward the threshold. At cooldown expiry, one request probes the route.
+A probe's body must reach EOF with no failure before the route can close. The
+route then closes when the same session starts its next model request or the
+session settles successfully. Response headers never close it. Cancellation of
+the probe's session, request, or body reopens the route with a fresh cooldown.
+Open routes reject sends without consuming a wire attempt. Other CLI processes
+start with independent closed breakers.
 
 Validated structured output is saved at acceptance. A phase timeout can retain
 that output for remaining verification or a partial report. The session remains
@@ -54,24 +61,35 @@ bun run smoke:sdk
 bun run smoke:java
 ```
 
-`typecheck` runs `tsc --noEmit`. The SDK check starts and closes an embedded host without requesting a model. The Java check compiles and runs a temporary class. Both smoke checks use temporary directories.
+`typecheck` runs `tsc --noEmit` and the boundary check. The SDK check starts and closes an embedded host without requesting a model. The Java check compiles and runs a temporary class. Both smoke checks use temporary directories.
 
 ## Verification CLI
 
 ```sh
 bun run verify doctor
 bun run verify
-bun run verify --area snapshot
-bun run verify --area github
+bun run verify --area cli --area snapshot
 ```
 
-`doctor` checks the checkout, locked dependency versions, and local toolchain without starting the SDK. `verify` runs type checking, tests, and the SDK and Java checks, then drives the public `review` command on disposable Git repositories. Use `--area cli`, `--area snapshot`, `--area runtime`, `--area orchestration`, `--area github`, or `--area java` to run one group. The GitHub area checks the Action contract and exercises the handoff, admission, and publication journeys through injected adapters. Its composite-equivalent runner uses an offline frozen install and the loopback scripted model endpoint. These checks do not contact a live GitHub or model service.
+`doctor` checks the checkout, locked dependency versions, and local toolchain without starting the SDK. With `--live`, it also checks that the model settings have the expected format. It does not contact the provider.
+
+`verify` runs the deterministic default suite: type checking, all tests, the SDK and Java smoke checks, and the CLI, snapshot, and history journeys. Select one or more groups with `--area <name>`: `cli`, `snapshot`, `runtime`, `github`, `java`, `history`, `eval`, or `orchestration`. The command rejects a repeated area. Selected groups share test files, and each shared file runs once. Some groups add environment checks: `runtime` adds the SDK smoke check, `java` adds the Java toolchain check, `cli` and `snapshot` add their review-command journeys, `history` adds the history journey, and `github` adds the Action composite-equivalent runner. The `eval` and `orchestration` groups run tests only.
+
+`verify --live` makes live model calls and can incur charges:
+
+```sh
+bun run verify --live
+```
+
+It runs `smoke:model` first and, on success, the three-case `smoke:review` acceptance. A failed smoke check skips acceptance. Live checks are separate from deterministic evidence.
+
+Deterministic checks use disposable repositories and loopback scripted endpoints; the Action runner also uses an offline frozen install. They do not contact a live GitHub or model service.
 
 The command prints an evidence directory containing `summary.json`, command logs, and any generated review reports. Temporary fixture repositories are removed; the evidence remains. A verification command exits `1` if a check fails. See the [project verification skill](.claude/skills/verify-ai-code-review/SKILL.md) for what each journey proves. A relative symlink at `.agents/skills/verify-ai-code-review` keeps the same content discoverable for agents that read `.agents/skills` instead.
 
 ## Review budget profiles
 
-The command freezes `segment-3-budget-v1` at startup. Stage deadlines are absolute.
+The command freezes its budget policy at startup. Stage deadlines are absolute.
 Unused time moves to later work without consuming its reservation.
 
 | Work | Preparation | Old rechecks | Discovery | New verification | Finish |
@@ -99,7 +117,7 @@ Copy `.env.example` to `.env.local` and set the three required fields:
 | --- | --- |
 | `REVIEW_MODEL_BASE_URL` | Base URL of the model endpoint. |
 | `REVIEW_MODEL_ID` | Model ID exposed by that endpoint. |
-| `REVIEW_MODEL_API_KEY` | Nonempty API key required by the current smoke check. |
+| `REVIEW_MODEL_API_KEY` | Nonempty API key. The runtime rejects an empty value. |
 
 `REVIEW_MODEL_PROVIDER_ID` optionally names the local provider in the SDK session. Omitted, empty, or whitespace-only values default to `openai-compatible`. Missing model settings name the rejected fields and point to `.env.example` and `bun run verify doctor --live`, without echoing values. Unchanged or fully omitted diffs skip model configuration and model calls.
 
@@ -119,9 +137,7 @@ bun run smoke:model
 
 `bun run smoke:review` runs three full live reviews against the Java defect, guarded, and incomplete-material cases. The incomplete case makes the supporting caller exceed the snapshot limit. Successful and failed run artifacts remain under the printed temporary directory for inspection. To keep a run permanently on disk, place it under `~/.local/share/ai-code-review/runs/<date>-<case>/` (for example `~/.local/share/ai-code-review/runs/20261120-defect/`). That user-local directory sits outside any target repository, so SDK tools cannot load ambient `AGENTS.md` instructions. Local `review` runs also append durable JSONL history under this directory by default; see [Local durable history](#local-durable-history).
 
-`bun run verify --live` runs the model smoke check first and, on success, runs the three-case acceptance. Both steps make live API calls and can incur charges. `bun run verify doctor --live` only checks that the settings have the expected format; it does not contact the provider or validate credentials.
-
-This check creates an SDK session using the configured provider and model, waits for an assistant reply, and closes the host. It runs in an isolated child process so it does not read the host's existing OpenCode configuration. The check uses the OpenAI-compatible provider adapter, so the endpoint must support that protocol. Other provider protocols are outside this check's current support.
+The model smoke check creates an SDK session using the configured provider and model, waits for an assistant reply, and closes the host. It runs in an isolated child process so it does not read the host's existing OpenCode configuration. The check uses the OpenAI-compatible provider adapter, so the endpoint must support that protocol. Other provider protocols are outside this check's current support.
 
 ## Local Review Preparation
 
@@ -134,7 +150,7 @@ bun run review -- --repo /path/to/repo --base <revision> --head <revision> --out
 
 `--repo` defaults to the current directory, and `--head` defaults to `HEAD`. `--base` is required. Omitted `--out` allocates a new private path under `<history-root>/runs/<YYYYMMDDTHHMMSSZ>-<shortRunId>`. The managed parent uses `0700`, rejects symlinks, and stays outside Git checkouts. An explicit output path keeps the existing new-directory and parent-directory requirements.
 
-The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The initial limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
+The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
 
 PR reviews also record the selected discovery range, review fingerprint, fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
 
@@ -162,34 +178,18 @@ bun run src/cli.ts review --plan --repository owner/repo --pr 17
 ```
 
 Planning resolves fixed SHAs and applies the same path, patch, and context limits
-as review. It emits one deterministic JSON object, with canonical array ordering,
-coverage decisions, matched force/noise rules, budget counts, policy diagnostics,
-and validated secret-free model routes. There is no UUID or timestamp. Missing
-route fields appear as `unconfigured`; model API keys are never required. Invalid
-supplied fields fail without echoing values. `--out` is invalid with `--plan`.
-No run directory or journal is created. PR planning requires read access and
-removes its disposable fixed repository on success or failure. Classification,
-including skip or incomplete material, exits 0. Input and transport errors exit 1.
-PR planning skips fork, closed, and draft PRs before fetching repository material.
-For eligible PRs it previews full fixed-snapshot classification without loading
-incremental checkpoints or due rechecks.
-
-### Read history telemetry
-
-```sh
-bun run history -- telemetry
-bun run history -- telemetry --format text --since 2026-12-01
-```
-
-Telemetry scans all current frame-2 review journals without repair or pruning.
-JSON is the default. `--since` accepts an ISO calendar date (inclusive midnight
-UTC) or a timestamp with an explicit offset. The summary groups terminal states,
-exclusion/incomplete reasons, known token subtotals and missing-category counts,
-unknown usage sessions, observed steps, returned line spans, salvaged sessions,
-and breaker events. It retains evidence cap flags and estimates no prices.
-An absent store exits 0 with an empty summary and creates no files. Invalid dates,
-corrupt/conflicting frames, and unsupported versions exit 1. Incomplete tails
-remain diagnostics and cannot establish completed runs.
+as review. It emits one deterministic JSON object with canonical array ordering,
+coverage decisions, matched force and noise rules, budget counts, policy
+diagnostics, and validated secret-free model routes. There is no UUID or
+timestamp. Missing route fields appear as `unconfigured`, and model API keys are
+never required. Invalid supplied fields fail without echoing values. `--out` is
+invalid with `--plan`, and planning creates no run directory or journal. PR
+planning requires read access and removes its disposable fixed repository on
+success or failure. PR planning skips fork, closed, and draft PRs before it
+fetches repository material. For an eligible PR, planning classifies the full
+fixed snapshot without incremental checkpoints or due rechecks. Classification,
+including skip or incomplete material, exits `0`; input and transport errors
+exit `1`.
 
 ### Trace a failed or partial review
 
@@ -218,9 +218,21 @@ directory is rejected; the command never changes its permissions automatically.
 ```sh
 bun run history -- --limit 20
 bun run history -- --run <run-uuid>
+bun run history -- telemetry --since 2026-12-01
 bun run history -- prune
 bun run history -- prune --older-than 90d --max-size 200MB --keep-min 20 --apply
 ```
+
+Telemetry reads current frame version 2 without repair or pruning. JSON is the
+default; `--format text` selects text. `--since` accepts an ISO calendar date
+(inclusive midnight UTC) or a timestamp with an explicit offset. The summary
+groups terminal states, exclusion and incomplete reasons, known token subtotals
+and missing-category counts, unknown usage sessions, observed steps, returned
+line spans, salvaged sessions, and breaker events. It retains evidence cap flags
+and estimates no prices. An absent store exits `0` with an empty summary and
+creates no files. Invalid dates, corrupt or conflicting frames, and unsupported
+versions exit `1`. Incomplete tails remain diagnostics and cannot establish
+completed runs.
 
 `history prune` previews deletions by default. It deletes eligible whole review
 shards only when `--apply` is present, preserving the newest `keep-min` sealed
@@ -241,7 +253,52 @@ bun run eval -- pending --batch <batch-uuid>
 bun run eval -- adjudicate --batch <batch-uuid> --input /tmp/decisions.json
 bun run eval -- report --batch <batch-uuid> --out /tmp/eval-report-new
 bun run eval -- compare --baseline <batch-uuid> --candidate <batch-uuid> --out /tmp/eval-compare-new
+bun run eval -- import --source swr-bench --input <descriptor.json> --out <snapshot-directory>
+bun run eval -- import --source aacr-bench-v2 --input <descriptor.json> --out <snapshot-directory>
+bun run eval -- external --snapshot <snapshot>/manifest.json --config evals/configs/external-proxy.json --out <pilot-directory> --limit 1
 ```
+
+`baseline.json` is the standard three-repeat config. `standard-five-repeats.json`
+is the five-repeat variant for model or prompt comparisons.
+
+External import accepts schema v2 descriptors. An official descriptor uses
+`kind: "official"`, a complete pinned upstream dataset and LICENSE, explicit
+`selectedCaseIds`, and reviewed source pairs. The compiled evaluator pins both
+dataset bytes and source receipts. A subset dataset or caller checksum cannot
+establish official provenance. Synthetic fixtures use `kind: "local-unverified"`
+and the `external-local:*` suite namespace. They cannot enter comparisons.
+The importer rejects version 1 external inputs.
+
+Each source pair declares an authenticated original merge base and either an
+`ancestral` topology with before/after archives or a `diverged` topology with
+base/merge-base/head archives. Reconstruction keeps base instruction and
+attribute authority while reviewing the exact merge-base-to-head PR diff.
+Untrusted Git metadata is never opened. Missing authenticated source remains
+an explicit failed slot. The limits are 128 MiB of dataset bytes; 32 MiB
+compressed and 128 MiB expanded per archive; 512 MiB of unique archives in
+total; 2 MiB per regular file; 10,000 archive entries; and 1,000 selected cases.
+Recorded smaller limits remain binding when reading and preparing snapshots.
+
+External configs preregister the route, product, prompts, and verified product
+path. `evals/configs/external-proxy.json` scores `requiredCapabilities:
+["discovery"]`, uses one repeat, and requires complete root mapping for curated
+pilots. The ordinary review path still performs independent verification.
+`--limit <1..N>` defaults to one and accepts canonical positive decimal integers
+up to the selected snapshot population and recorded case limit. It is mutually
+exclusive with `--case`. Imports make no model calls.
+
+External journals confirm a bounded header/chunk/commit replay bundle before
+batch execution. Each event is at most 1 MiB. The bundle contains selected
+case projections, provenance commitments, frozen limits and mapping policy;
+it contains no source archive paths or bytes, raw annotations, or license text.
+Canonical exports are `batch.json`, `cases.jsonl`, `judgements.jsonl`,
+`metrics.json`, and `summary.md`. External exports additionally include
+`normalized-cases.jsonl`, `external-snapshot.json`, and
+`external-diagnostics.json`. External `judgements.jsonl` is empty. Execution
+outputs live under `execution/`. Runs read their committed journal and use the
+same pure export renderer as `eval report`, so replay works after imported and
+original run directories are removed. Missing or failed slots return exit 1
+and remain in denominators. Locator evidence cannot produce confirmed promotion.
 
 `eval preflight` validates store admission, output availability, configuration,
 catalog selection, model settings, and dated price coverage without creating
@@ -253,24 +310,74 @@ digests and current judgement tip IDs for manual adjudication. Explicit
 undecidable judgements are listed separately in metrics, not as pending claims.
 
 Control B freezes monolithic, forced-specialists, and tiered-specialists arms
-under identical model routes and budgets. Its preregistered rules require a
-precision gain of at least 0.01, no new high-impact miss, and no latency or token
-increase. Monolithic remains the product default until the evidence passes.
-Metrics v3 includes per-arm comparisons. The current config schema is version 2
-and the frozen-batch schema is version 3; older versions fail closed.
+under identical model routes and budgets. Configurations preregister the primary
+quality endpoint, exact margins, material savings, latency tails, resampling
+seed, and statistical scope. Monolithic remains the product default until the
+evidence passes. Metrics v4 reports the four quality axes, the Claim Ledger,
+and End-to-End and Per-Protocol results. Config version 3, batch version 4,
+observation version 2, price version 2, catalog version 2, and truth version 2
+reject earlier formats. Comparison reports use `comparisonSchemaVersion: 1`.
 
-Batch directories must be new and outside Git checkouts. Configurations freeze
-the experiment, at least three repeats per case, and promotion rules. Before
+`evals/registry.json` freezes evaluation sources and allowed treatment variants.
+Before an experiment, run `bun run scripts/freeze-eval-registry.ts`, review its
+variant list, and commit the registry. The script includes the current
+secret-free environment route when model settings are present. Register other
+planned prompt, product, or route variants before running either treatment.
+Preflight reports unregistered variants. Those observations remain diagnostic;
+comparison rejects their promotion attribution. Refreshing a registry after
+observing results does not establish preregistration.
+
+Comparison accepts sealed journal inputs and recomputes metrics. A multi-arm
+batch requires both `--baseline-arm <arm>` and `--candidate-arm <arm>` as
+applicable. It never pools arms for promotion. Its verdict is `promote`,
+`keep-baseline`, `inconclusive`, `not-comparable`, or `reproducibility-check`.
+Zero changed treatment factors produce a reproducibility check. A promotion is
+at most provisional for a small development suite or previously observed truth.
+Confirmed promotion requires at least 20 new blind families, registered clustered
+inference, exact sign-flip counting within its computation bound, and a passing
+pre-run MDE check. Preflight computes MDE from registered pilot effects before
+model output exists.
+
+Price version 2 binds provider, model, endpoint, effective date, and billing
+basis. Five integer micro-USD rates per million tokens price the five token
+categories separately. Money totals retain exact rational micro-USD values.
+Missing counts or prices disable cost claims while quality-only comparison
+remains possible. Physical runs shared by paired arms are charged once.
+
+Batch directories must be new and outside Git checkouts. Do not collect live
+evaluation batches from a dirty worktree. Configurations freeze
+the experiment, 1 to 20 repeats per case, and promotion rules. Single-repeat
+external pilots are valid; fixed-corpus comparisons require at least three
+repeats, and `pass^k` reports insufficient repeats when `K < k`. Before
 model work, the controller commits the schedule, truth digest, product and
 prompt digests, model identity, dirty-worktree flag, and dated prices. Failed,
 budget-truncated, and unfinished slots retain their known-defect denominators.
-Acceptance observation is recorded before its labels are opened.
+Acceptance observation is recorded before its labels are opened, after local
+config, catalog, environment, registry, prices, output, and fixture validation.
+A failed local preflight consumes no holdout exposure. For a sequential
+baseline/candidate comparison, reserve slots before opening labels:
+
+```sh
+bun run eval -- reserve --suite acceptance --config <path> --slots 2
+bun run eval -- --suite acceptance --config <path> --out <baseline-dir> --reservation <reservationId>
+bun run eval -- --suite acceptance --config <path> --out <candidate-dir> --reservation <reservationId>
+bun run eval -- pending --batch <uuid> --blind
+```
+
+Reservations bind truth, config, and registry digests. The default is two slots;
+1 to 8 slots are allowed. Exclusive, no-follow, fsynced private files under
+`<history-root>/acceptance-reservations/<truthDigest>/` arbitrate reservation and
+slot claims. Sequential claims share one exposure receipt and first-observation
+status. Unreserved concurrent runs can award first-observation to at most one
+run. Claimed slots survive crashes and cannot be reused. Existing observed
+acceptance truth cannot become unseen through a reservation. Blind pending
+packets omit arm labels.
 
 Decisions are an array of immutable judgements. Each includes `judgementId`,
 `batchId`, `observationId`, `observationDigest`, `candidateId`, `predecessors`,
 `decision` (`tp`, `fp`, or `undecidable`), `rootId`, `knownInFrozenTruth`,
 `actor`, `reason`, and `at`. Only `tp` binds a root. Concurrent unmerged tips
-produce `N/A` until a merge judgement names all tips. Reports and comparisons
+produce explicit pending evidence until a merge judgement names all tips. Reports and comparisons
 recompute from pinned journals after batch output deletion. Missing sourced
 prices produce unavailable cost.
 
@@ -280,9 +387,51 @@ five-issue cap; Arm B uses independent verification. Candidate digests and
 physical run IDs are equal within each pair. The report bills shared physical
 usage once and gives each arm its logical usage separately. Full-flow Control A
 executes both arms independently, alternating their order on successive
-repeats. Arm A stops after discovery under the unchanged
-`segment-3-budget-v1` discovery deadline. It creates an observation, never a
+repeats. Arm A stops after discovery at the same discovery deadline as a
+production review. It creates an observation, never a
 production review result or handoff. `arm-a-unsplit` is unsupported.
+
+Fixed prior findings and later-snapshot judgments live in
+`evals/follow-ups.json`, outside model material. Standard evaluation and Control B execute each blind follow-up in a separate
+`eval-recheck-observation` engine call, with one prior, the defect-to-persist or
+defect-to-fix range, no discovery, and the old-only deadline profile. Ordinary
+discovery and verification receive zero retained findings and use new-only
+budgets. Both arms of Control A omit rechecks so verification policy is their
+single treatment factor. Recheck receipts retain their own usage, duration,
+status, and evidence; cost includes those physical runs while ordinary review
+latency and session work remain separate. An unknown or failed recheck remains
+a denominator miss even when ordinary discovery completed.
+
+Persist snapshots append a harmless unrelated comment on top of the defect.
+All eight have distinct later SHAs and still fail their Java behavioral oracle.
+Prior IDs depend only on prior-visible fields. The current development truth
+also includes the independently proven overflow defect on `dev-computed:fix`.
+
+Batch version 4 stores case definitions once in `cases`; schedule slots retain
+only observation ID, case ID, repeat, arm, and tasks. Preflight sizes the projected
+frame with 4096 bytes reserved for its envelope before the unchanged 4 MiB
+frame-2 limit. Core contracts carry leakage groups, unresolved root locations,
+strict and tolerant dispositions, separate mapping coverage, and nullable proxy
+metrics. Proxy End-to-End retains unresolved roots and failed slots;
+Per-Protocol uses completed attempts and resolved locations only. Execution
+coverage and mapping coverage have independent preregistered thresholds.
+
+`metrics.json` is validated by `evaluationMetricsExportSchema`, including arm
+reports and Control B comparisons. Run, adjudication, and replay use one renderer
+for all five exported files. The registry commits config digests and hashes eval
+source, fixture sources, development labels, configs, catalog, dependencies, and
+lockfile. Tests, dated prices, and acceptance label contents are excluded.
+`freeze-eval-registry.ts` replaces stale variants; `--append` explicitly preserves
+them. Per-run version evidence must match the frozen product and prompt digests.
+
+Bootstrap draws use a mixed deterministic generator and unbiased bounded
+integers. Family resampling keeps paired leakage groups intact and gives each
+cluster draw unique case IDs. Latency uses matched case/repeat ratios; projected
+paired Arm A timings cannot establish efficiency superiority. Confirmed quality
+promotion additionally requires a common non-null exposure receipt, at least 20
+distinct leakage groups without repeated snapshots across groups, exact primary
+endpoint sign flips, and a sufficient pilot with positive variance. Efficiency
+alone remains provisional.
 
 ## Pull request review
 
@@ -308,19 +457,12 @@ The publisher validates the package, selects the lowest-ID owned bot comment, an
 
 The command prints one JSON summary with the publication result, comment ID, evidence directory, and exit code. `publish-result.json` records the checks, intended body digests, write intents, and failures. Actions runs place it in `publish-evidence` under the attempt's runner temporary directory. Missing artifacts, rejected packages, failed reviews, and failed publication exit `1`. Stale results and already published results exit `0`. Failure and skip notes retain the last usable report in a separate section.
 
-Ordinary PR comments can contain one feedback command. Use the full finding ID and
-one reason of 1 to 240 Unicode code points on the same line:
-
-```text
-/ai-review <FINDING_ID> false-positive <reason>
-/ai-review <FINDING_ID> expected <reason>
-/ai-review <FINDING_ID> accept-risk <reason>
-/ai-review <FINDING_ID> defer <reason>
-/ai-review <FINDING_ID> reopen <reason>
-/ai-review <FINDING_ID> duplicate-of <TARGET_ID> <reason>
-```
-
-The next admitted automatic or active review processes feedback. An exact `/ai-review` or `/ai-review run` comment starts an active review.
+Ordinary PR comments can contain one feedback command. The supported commands are
+`false-positive`, `expected`, `accept-risk`, `defer`, `reopen`, and
+`duplicate-of <TARGET_ID>`, each with the full finding ID and one reason of 1 to
+240 Unicode code points on the same line. The next admitted automatic or active
+review processes feedback. An exact `/ai-review` or `/ai-review run` comment
+starts an active review.
 Finding disposition comments apply during the next review. The actor must have effective write or admin permission, verified against
 the returned GitHub user ID. A failed comment or permission read stops analysis
 and preserves the prior comment. Known malformed or unauthorized commands are
@@ -348,6 +490,6 @@ The workflow is the only comment writer for a repository and a pull request. A c
 
 A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 4 state encoded as canonical padded standard base64. Local history uses frame version 2. Current handoff schemas are review-result v4 and run-manifest v4; unsupported versions are rejected.
 
-A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change. [docs/segment-2-design.md](docs/segment-2-design.md) records the publication freshness rules and the full failure analysis.
+A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change.
 
 Action preflight failures leave admission undecided, emit a redacted error annotation and step summary, and allow the publish job to report the missing handoff. Legitimately ignored or paused events skip publication. Open findings include a copyable single-line disposition command; closed findings retain their reopen command.

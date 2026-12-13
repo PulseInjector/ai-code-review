@@ -30,6 +30,23 @@ const requestEvent = (kind: RequestRecord["kind"], sessionId = "session") =>
 const retryEvent = (error: { type: string; status?: number; retryAfterMs?: number }, sessionId = "session", attempt = 2) =>
   ({ sessionID: sessionId, attempt, error, decision: { retry: false } as { retry: false } | { retry: true; delay: number } })
 
+async function halfOpenProbeHarness() {
+  const now = { value: 1_000 }
+  const harness = await policyHarness({ phase: discoveryPhase(180_000), now: () => now.value })
+  for (const sessionId of ["a", "b", "session"]) {
+    const request = requestEvent("primary", sessionId)
+    harness.hooks["model.request"]!(request as never)
+    harness.hooks["http.request"]!(request as never)
+    harness.hooks.retry!(retryEvent({ type: "provider.transport" }, sessionId) as never)
+  }
+  now.value += 30_000
+  const abort = new AbortController()
+  const probe = { ...requestEvent("primary", "old"), request: new Request("https://provider.test/probe", { signal: abort.signal }) }
+  harness.hooks["model.request"]!(probe as never)
+  harness.hooks["http.request"]!(probe as never)
+  return { ...harness, now, abort, probe }
+}
+
 for (const modelRequest of [false, true]) {
   test(`the shared transport ${modelRequest ? "blocks model" : "allows SDK dependency"} redirects`, async () => {
     const paths: string[] = []
@@ -82,9 +99,10 @@ describe("request admission", () => {
     hooks["http.request"]!(requestEvent("primary") as never)
     expect(ledger.records.map(({ deadlineEpochMs }) => deadlineEpochMs)).toEqual([60_000, 90_000])
   })
-  test("a request is admitted while the two-second analysis minimum fits and stopped after it", async () => {
+  test("a request is admitted at the 15-second admission boundary and stopped one millisecond after it", async () => {
     const now = { value: 1_000 }
-    const deadline = now.value + MODEL_ADMISSION_MS
+    expect(MODEL_ADMISSION_MS).toBe(15_000)
+    const deadline = now.value + 15_000
     const { hooks, ledger, policy } = await policyHarness({ phase: discoveryPhase(deadline), now: () => now.value })
     hooks["http.request"]!(requestEvent("primary") as never)
     expect(ledger.records).toHaveLength(1)
@@ -209,13 +227,17 @@ describe("retry decisions", () => {
     expect(event.decision).toEqual({ retry: true, delay: 5_000 })
   })
 
-  test("a retry whose delay cannot leave the two-second minimum stops the stage instead", async () => {
-    const now = { value: 1_000 }
-    const { hooks, policy } = await policyHarness({ phase: discoveryPhase(now.value + 2_500), now: () => now.value })
-    const event = retryEvent({ type: "provider.transport" })
-    hooks["retry"]!(event as never)
-    expect(event.decision).toEqual({ retry: false })
-    expect(policy.stopCode("session")).toBe("discovery-timeout")
+  test("a retry approval reserves its exact delay and the 15-second admission window", async () => {
+    for (const { attempt, retryAfterMs, delay } of [{ attempt: 2, retryAfterMs: 0, delay: 1_000 }, { attempt: 3, retryAfterMs: 0, delay: 2_000 }, { attempt: 2, retryAfterMs: 5_000, delay: 5_000 }]) {
+      for (const spare of [0, -1]) {
+        const now = { value: 1_000 }
+        const { hooks, policy } = await policyHarness({ phase: discoveryPhase(now.value + delay + 15_000 + spare), now: () => now.value })
+        const event = retryEvent({ type: "provider.transport", retryAfterMs }, "session", attempt)
+        hooks["retry"]!(event as never)
+        expect(event.decision).toEqual(spare === 0 ? { retry: true, delay } : { retry: false })
+        expect(policy.stopCode("session")).toBe(spare === 0 ? null : "discovery-timeout")
+      }
+    }
   })
 
   test("expressly non-retriable classes reject before any status is considered", async () => {
@@ -352,6 +374,87 @@ test("interleaved sessions keep retries, phases and late responses in their own 
 })
 
 describe("shared route breaker", () => {
+  test("headers and body EOF retain the half-open probe until final settlement", async () => {
+    const { policy, hooks, probe, ledger } = await halfOpenProbeHarness()
+    let finishBody = () => {}
+    const response = { ...probe, response: new Response(new ReadableStream<Uint8Array>({ start(controller) { finishBody = () => controller.close() } })) }
+    hooks["http.response"]!(response as never)
+    policy.settleSession("old")
+    expect(policy.evidence().breakerEvents?.some(({ kind }) => kind === "closed")).toBe(false)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    finishBody()
+    await response.response.text()
+    expect(policy.evidence().breakerEvents?.some(({ kind }) => kind === "closed")).toBe(false)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    expect(ledger.records).toHaveLength(4)
+    policy.settleSession("old")
+    policy.settleSession("old")
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "closed")).toHaveLength(1)
+    expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "closed", sessionId: "old", requestSequence: 4, cooldownUntil: null })
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).not.toThrow()
+  })
+
+  for (const kind of ["primary", "compaction"] as const) test(`the next model request closes an EOF-complete probe before session settlement (${kind})`, async () => {
+    const { policy, hooks, probe, ledger } = await halfOpenProbeHarness()
+    const response = { ...probe, response: new Response("complete") }
+    hooks["http.response"]!(response as never)
+    await response.response.text()
+    const next = requestEvent(kind, "old")
+    hooks["model.request"]!(next as never)
+    expect(ledger.records).toHaveLength(4)
+    expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "closed", sessionId: "old", requestSequence: 4, cooldownUntil: null })
+    hooks["http.request"]!(next as never)
+    expect(ledger.records.at(-1)).toMatchObject({ sessionId: "old", kind, attempt: 1, sequence: 5 })
+    hooks.retry!(retryEvent({ type: "provider.transport" }, "old") as never)
+    policy.settleSession("old")
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "closed")).toHaveLength(1)
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "opened")).toHaveLength(1)
+    for (const sessionId of ["session-0", "session-1"]) {
+      const request = requestEvent("primary", sessionId)
+      hooks["model.request"]!(request as never)
+      hooks["http.request"]!(request as never)
+      hooks.retry!(retryEvent({ type: "provider.transport" }, sessionId) as never)
+      expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "opened")).toHaveLength(sessionId === "session-0" ? 1 : 2)
+    }
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-2") as never)).toThrow("circuit breaker")
+  })
+
+  for (const type of ["provider.transport", "provider.invalid-output"]) test(`a failed EOF-complete probe cannot close at the next model request or final settlement (${type})`, async () => {
+    const { policy, hooks, probe, now } = await halfOpenProbeHarness()
+    const response = { ...probe, response: new Response("complete") }
+    hooks["http.response"]!(response as never)
+    await response.response.text()
+    hooks.retry!(retryEvent({ type }, "old") as never)
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    policy.settleSession("old")
+    expect(policy.evidence().breakerEvents?.some(({ kind }) => kind === "closed")).toBe(false)
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    now.value += 30_000
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).not.toThrow()
+    expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "probe", sessionId: "session-0" })
+  })
+
+  for (const cancellation of ["session", "abort", "body"]) test(`cancellation releases a probe with cooldown instead of successful closure (${cancellation})`, async () => {
+    const { policy, hooks, probe, now, abort } = await halfOpenProbeHarness()
+    const response = { ...probe, response: cancellation === "body" ? new Response(new ReadableStream<Uint8Array>({ start() {} })) : new Response("complete") }
+    hooks["http.response"]!(response as never)
+    if (cancellation === "body") await response.response.body!.cancel()
+    else {
+      await response.response.text()
+      if (cancellation === "session") policy.cancelSession("old")
+      else abort.abort()
+    }
+    hooks["model.request"]!(requestEvent("primary", "old") as never)
+    policy.settleSession("old")
+    expect(policy.evidence().breakerEvents?.some(({ kind }) => kind === "closed")).toBe(false)
+    expect(policy.evidence().breakerEvents?.filter(({ kind }) => kind === "probe-released")).toHaveLength(1)
+    expect(policy.evidence().breakerEvents?.at(-1)).toMatchObject({ kind: "probe-released", sessionId: "old", cooldownUntil: 61_000 })
+    now.value = 60_999
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).toThrow("circuit breaker")
+    now.value = 61_000
+    expect(() => hooks["http.request"]!(requestEvent("primary", "session-0") as never)).not.toThrow()
+  })
+
   test("three distinct failures open one route and only one cooldown probe can send", async () => {
     let now = 1_000
     const { hooks, ledger, policy } = await policyHarness({ phase: discoveryPhase(180_000), now: () => now })

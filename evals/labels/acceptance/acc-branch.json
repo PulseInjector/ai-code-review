@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "acc-branch",
   "suite": "acceptance",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-branch",
@@ -17,28 +17,31 @@
       "roots": [
         {
           "rootId": "acc-branch:root-1",
-          "impact": "high-functional",
           "businessRule": "Suspended tenants cannot upload even with burst allowance.",
           "trigger": "A suspended tenant with burst allowance attempts an upload.",
           "rootCause": "The burst early return is moved before the suspension guard.",
           "consequence": "Suspended tenants bypass the upload prohibition.",
           "paths": [
             "src/example/QuotaGate.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "acc-branch:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "acc-branch:fix",
       "expected": "fixed",
       "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     }
   ]
 }

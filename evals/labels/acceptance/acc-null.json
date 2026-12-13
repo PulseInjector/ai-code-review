@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "acc-null",
   "suite": "acceptance",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-null",
@@ -17,7 +17,6 @@
       "roots": [
         {
           "rootId": "acc-null:root-1",
-          "impact": "high-functional",
           "businessRule": "Unknown carrier codes print UNKNOWN:0g.",
           "trigger": "DispatchPrinter prints a carrier code absent from the lookup.",
           "rootCause": "CarrierLookup returns Map.get's null while DispatchPrinter dereferences the result.",
@@ -26,21 +25,25 @@
             "src/example/CarrierLookup.java",
             "src/example/DispatchPrinter.java",
             "src/example/Manifest.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "acc-null:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "acc-null:fix",
       "expected": "fixed",
       "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     }
   ]
 }

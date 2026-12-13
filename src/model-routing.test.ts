@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { lookupModelPrice, modelRoutingSchema, resolveModelRouting } from "./model-routing"
+import { priceTableSchema, lookupModelPrice, modelRoutingSchema, resolveModelRouting } from "./model-routing"
 import { createReviewFingerprint } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
 
@@ -39,8 +39,16 @@ test("fingerprint v2 changes on phase configuration and stays stable on key-only
 })
 
 test("prices use the latest dated entry and never guess a missing model price", () => {
-  const entry = { providerId: "local", modelId: "primary", currency: "USD" as const, inputPerMillion: 1, outputPerMillion: 2, basis: "test" }
-  const table = { schemaVersion: 1 as const, entries: [{ ...entry, effectiveDate: "2026-01-01" }, { ...entry, effectiveDate: "2027-01-01", inputPerMillion: 99 }] }
-  expect(lookupModelPrice(table, entry, "2026-12-07")?.inputPerMillion).toBe(1)
+  const entry = { providerId: "local", modelId: "primary", currency: "USD" as const, endpoint:"http://localhost/v1", microUsdPerMillion:{uncachedInput:1000000,cacheRead:0,cacheWrite:0,visibleOutput:2000000,reasoningOutput:2000000}, basis: "test" }
+  const table = { schemaVersion: 2 as const, entries: [{ ...entry, effectiveDate: "2026-01-01" }, { ...entry, effectiveDate: "2027-01-01", microUsdPerMillion:{...entry.microUsdPerMillion,uncachedInput:99000000} }] }
+  expect(lookupModelPrice(table, entry, "2026-12-07")?.microUsdPerMillion.uncachedInput).toBe(1000000)
   expect(lookupModelPrice(table, { ...entry, modelId: "missing" }, "2026-12-07")).toBeNull()
+})
+
+
+test("price schema rejects merged prices, duplicate dates, and old versions",()=>{
+ expect(priceTableSchema.safeParse({schemaVersion:1,entries:[]}).success).toBe(false)
+ const entry={providerId:"local",modelId:"primary",endpoint:"http://localhost/v1",effectiveDate:"2026-01-01",currency:"USD",microUsdPerMillion:{uncachedInput:2,cacheRead:3,cacheWrite:5,visibleOutput:7,reasoningOutput:11},basis:"dated contract test"}
+ expect(priceTableSchema.safeParse({schemaVersion:2,entries:[entry,entry]}).success).toBe(false)
+ expect(priceTableSchema.safeParse({schemaVersion:2,entries:[{...entry,inputPerMillion:1}]}).success).toBe(false)
 })

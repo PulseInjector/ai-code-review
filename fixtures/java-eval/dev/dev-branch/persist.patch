@@ -1,0 +1,7 @@
+--- a/src/example/EligibilityChecker.java
++++ b/src/example/EligibilityChecker.java
+@@ -5,3 +5,4 @@
+     return active || totalCents >= 10_000;
+   }
+ }
++// Formatting note: source ends here.

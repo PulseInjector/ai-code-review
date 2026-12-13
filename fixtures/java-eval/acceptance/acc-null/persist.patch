@@ -1,0 +1,7 @@
+--- a/src/example/CarrierLookup.java
++++ b/src/example/CarrierLookup.java
+@@ -7,3 +7,4 @@
+     return manifests.get(code);
+   }
+ }
++// Formatting note: source ends here.

@@ -152,16 +152,14 @@ async function driveScenario(
       throw new Error(`scripted driver failed: ${detail || "no diagnostic output"}${samples}`)
     }
     if (observation === undefined) throw new Error("scripted driver wrote no observation")
-    const evidence = { ...observation, serverCounts: server.counts(), times: server.times, paths: server.paths }
-    if (process.env.SEGMENT3_EVIDENCE_DIRECTORY) await writeFile(join(process.env.SEGMENT3_EVIDENCE_DIRECTORY, `sdk-${scenario}-${Date.now()}.json`), JSON.stringify(evidence, null, 2))
-    return evidence
+    return { ...observation, serverCounts: server.counts(), times: server.times, paths: server.paths }
   } finally {
     await server.stop()
     await rm(root, { recursive: true, force: true })
   }
 }
 
-// Blocking checkpoint gate: the real SDK must account for each supported request kind, enforce
+// The real SDK must account for each supported request kind, enforce
 // retry decisions on the wire, and reject the standalone generate path before transmission.
 test("primary, foreground compaction, and optional title each succeed with one recorded POST", async () => {
   const observation = await driveScenario("kinds", (kind) => streamResponse(kind === "compaction" ? "## Objective\n- Review the change." : "OK"))

@@ -121,6 +121,11 @@ try {
     { name: "breaker-mixed-route", before: 'RouteKey(i) == Route(i)', after: 'RouteKey(i) == 1', marker: 'routeSafe |-> FALSE' },
     { name: "breaker-deadline", before: '/\\ now + AdmissionSeconds <= Deadline(i)\n', after: '/\\ TRUE\n', marker: 'deadlineSafe |-> FALSE' },
     { name: "breaker-late-failure-evicts-probe", before: 'breakers[r].mode = "closed" /\\ Len(failures)', after: 'Len(failures)', marker: 'ownershipSafe |-> FALSE' },
+    { name: "breaker-headers-close", before: 'Headers(i) ==\n /\\ state[i].phase = "flight"\n /\\ breakers\' = breakers', after: 'Headers(i) ==\n /\\ state[i].phase = "flight"\n /\\ breakers\' = CloseProbe(i)', marker: 'completionSafe |-> FALSE' },
+    { name: "breaker-eof-close", before: 'BodyEOF(i) ==\n /\\ state[i].phase = "headers"\n /\\ breakers\' = breakers', after: 'BodyEOF(i) ==\n /\\ state[i].phase = "headers"\n /\\ breakers\' = CloseProbe(i)', marker: 'completionSafe |-> FALSE' },
+    { name: "breaker-missing-next-call-release", before: ' /\\ breakers\' = IF state[i].phase = "eof" THEN CloseProbe(i) ELSE breakers\n /\\ state\' = [state EXCEPT ![i].phase = "ready"]', after: ' /\\ breakers\' = breakers\n /\\ state\' = [state EXCEPT ![i].phase = "ready"]', marker: 'continuationSafe |-> FALSE' },
+    { name: "breaker-missing-settlement-release", before: ' /\\ breakers\' = IF state[i].phase = "eof" THEN CloseProbe(i) ELSE breakers\n /\\ state\' = IF state[i].phase = "eof"', after: ' /\\ breakers\' = breakers\n /\\ state\' = IF state[i].phase = "eof"', marker: 'settlementSafe |-> FALSE' },
+    { name: "breaker-cancellation-closes", before: ' /\\ breakers\' = ReleaseProbe(i)', after: ' /\\ breakers\' = CloseProbe(i)', marker: 'cancellationSafe |-> FALSE' },
   ]) await checkModel(mutation.name, breakerConfig, replaceOnce(breakerModel, mutation.before, mutation.after), [mutation.marker], "CircuitBreaker")
 
   const tests = runCommand(process.execPath, ["--no-env-file", "test", "src/runtime/request-policy.test.ts"], repositoryDirectory)
@@ -162,6 +167,21 @@ try {
     { name: "product-breaker-mixed-route", source: replaceOnce(source,
       'JSON.stringify([route.providerId, route.endpoint, route.id])', 'JSON.stringify([route.providerId, route.endpoint])'),
       failure: "(fail) shared route breaker > three distinct failures" },
+    { name: "product-breaker-headers-close", source: replaceOnce(source,
+      'const reader = event.response.body.getReader()', 'releaseProbe(record, true)\n          const reader = event.response.body.getReader()'),
+      failure: "(fail) shared route breaker > headers and body EOF retain the half-open probe until final settlement" },
+    { name: "product-breaker-eof-close", source: replaceOnce(source,
+      'if (next.done) { bodiesComplete.add(record); controller.close() }', 'if (next.done) { bodiesComplete.add(record); releaseProbe(record, true); controller.close() }'),
+      failure: "(fail) shared route breaker > headers and body EOF retain the half-open probe until final settlement" },
+    { name: "product-breaker-missing-next-call-release", source: replaceOnce(source,
+      'if (previous && bodiesComplete.has(previous) && !previous.failureClass) releaseProbe(previous, true)', ''),
+      failure: "(fail) shared route breaker > the next model request closes an EOF-complete probe before session settlement" },
+    { name: "product-breaker-missing-settlement-release", source: replaceOnce(source,
+      'if (breaker.probe?.sessionId === sessionId && bodiesComplete.has(breaker.probe) && !breaker.probe.failureClass) releaseProbe(breaker.probe, true)', ''),
+      failure: "(fail) shared route breaker > headers and body EOF retain the half-open probe until final settlement" },
+    { name: "product-breaker-cancellation-closes", source: replaceOnce(source,
+      'if (breaker.probe?.sessionId === sessionId) releaseProbe(breaker.probe, false)', 'if (breaker.probe?.sessionId === sessionId) releaseProbe(breaker.probe, true)'),
+      failure: "(fail) shared route breaker > cancellation releases a probe with cooldown instead of successful closure (session)" },
   ]
   for (const mutation of mutations) {
     const directory = join(evidenceDirectory, mutation.name)

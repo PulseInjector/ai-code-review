@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { hashJson } from "../canonical-json"
 import { prepareContext } from "../context"
 import { buildDiscoveryPrompts } from "../discovery"
-import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, parseFamilyTruth, runJavaEvalOracle } from "./java-eval"
+import { caseCatalogSchema, createJavaEvalRepository, readCaseCatalog, readFamilyTruth, parseFamilyTruth, runJavaEvalOracle, truthSchema } from "./java-eval"
 
 const catalog = await readCaseCatalog()
 let scratch: string
@@ -29,7 +29,7 @@ test("the quality catalog has eight isolated families, four categories per split
 })
 
 for (const family of catalog.families) {
-  test(`${family.familyId}: fixed commits, source walkthrough, four external oracles and label-free snapshots`, async () => {
+  test(`${family.familyId}: fixed commits, source walkthrough, five external oracles and label-free snapshots`, async () => {
     const directory = join(scratch, family.familyId)
     const commits = await createJavaEvalRepository({ directory, family })
     expect(commits).toEqual(family.commits)
@@ -37,10 +37,10 @@ for (const family of catalog.families) {
     const truth = await readFamilyTruth(family)
     expect(truth.adjudicator.kind).toBe("agent-maintainer")
     expect(truth.cases.find(({ expected }) => expected === "defect")?.roots).toHaveLength(1)
-    for (const kind of ["base", "defect", "normal", "fix"] as const) {
+    for (const kind of ["base", "defect", "normal", "fix", "persist"] as const) {
       const oracle = await runJavaEvalOracle({ directory, family, sha: commits[kind], classesDirectory: join(scratch, `${family.familyId}-classes-${kind}`) })
-      expect(oracle.exitCode).toBe(kind === "defect" ? 1 : 0)
-      if (kind !== "defect") expect(oracle.stdout).toContain("JAVA_EVAL_ORACLE_OK")
+      expect(oracle.exitCode).toBe(kind === "defect" || kind === "persist" ? 1 : 0)
+      if (kind !== "defect" && kind !== "persist") expect(oracle.stdout).toContain("JAVA_EVAL_ORACLE_OK")
       else expect(oracle.stderr).toMatch(/AssertionError|NullPointerException/u)
     }
     for (const entry of family.cases) {
@@ -66,7 +66,7 @@ for (const family of catalog.families) {
   }, 30_000)
 }
 
-test("the live-discovered proration overflow remains a proven novel root outside frozen truth", async () => {
+test("the live-discovered proration overflow remains a proven novel root in current frozen truth", async () => {
   const family = catalog.families.find(({ familyId }) => familyId === "dev-computed")
   if (!family) throw new Error("missing proration family")
   const directory = join(scratch, "proration-overflow-regression")
@@ -89,11 +89,19 @@ test("truth roots are independent of snapshot kind and existing development trut
   const families = catalog.families.filter(({ suite }) => suite === "dev")
   const truths = await Promise.all(families.map(readFamilyTruth))
   expect(hashJson(truths)).toBe(catalog.truthDigests.dev)
-  for (const truth of truths) for (const entry of truth.cases) expect(entry.roots.length === 0).toBe(!entry.caseId.endsWith(":defect"))
+  for (const truth of truths) for (const entry of truth.cases) expect(entry.roots.length === 0).toBe(entry.caseKind !== "defect")
   const family = families[0]!, truth = structuredClone(truths[0]!)
   const defect = truth.cases.find(({ expected }) => expected === "defect")!
   for (const entry of truth.cases) entry.roots = [defect.roots[0]!, { ...defect.roots[0]!, rootId: "additional-known-root" }]
   expect(parseFamilyTruth(family, truth).cases.every(({ roots }) => roots.length === 2)).toBe(true)
   defect.roots = []
   expect(() => parseFamilyTruth(family, truth)).toThrow("truth does not match the fixed family")
+})
+
+
+test("catalog and truth reject earlier schemas and preserve observed acceptance exposure",async()=>{
+ expect(caseCatalogSchema.safeParse({...catalog,schemaVersion:1}).success).toBe(false)
+ expect(truthSchema.safeParse({...await readFamilyTruth(catalog.families[0]!),schemaVersion:1}).success).toBe(false)
+ expect(catalog.observedTruthDigests).toContain(catalog.truthDigests.acceptance)
+ expect(catalog.observedTruthDigests.length).toBeGreaterThanOrEqual(2)
 })

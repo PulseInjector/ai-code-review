@@ -11,7 +11,7 @@ import { reviewResultSchema } from "./contracts"
 import { reviewResultFileSchema } from "./handoff"
 import { serializeWorkerInput } from "./runtime/worker-process"
 
-test("Arm A runs only discovery with unchanged Segment 3 reservations and cannot be a handoff", async () => {
+test("Arm A runs only discovery with shared review reservations and cannot be a handoff", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "engine-observation-"))
   try {
     const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)

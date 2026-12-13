@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "familyId": "acc-computed",
   "suite": "acceptance",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-computed",
@@ -17,7 +17,6 @@
       "roots": [
         {
           "rootId": "acc-computed:root-1",
-          "impact": "high-functional",
           "businessRule": "Negative refund entries reduce settlement revenue.",
           "trigger": "The ledger sums a 1000-cent sale and a negative 250-cent refund.",
           "rootCause": "Math.abs removes each refund's negative sign before summation.",
@@ -25,21 +24,25 @@
           "paths": [
             "src/example/Entry.java",
             "src/example/FeeLedger.java"
-          ]
+          ],
+          "severity": "high"
         }
-      ]
+      ],
+      "caseKind": "defect"
     },
     {
       "caseId": "acc-computed:normal",
       "expected": "normal",
       "rationale": "The alternative implementation preserves the business contract, including the guarded missing-value path where applicable.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     },
     {
       "caseId": "acc-computed:fix",
       "expected": "fixed",
       "rationale": "The fix restores the original business contract in a real defect-to-fix diff.",
-      "roots": []
+      "roots": [],
+      "caseKind": "clean"
     }
   ]
 }
