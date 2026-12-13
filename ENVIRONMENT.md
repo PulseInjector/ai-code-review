@@ -267,8 +267,7 @@ External import accepts schema v2 descriptors. An official descriptor uses
 dataset bytes and source receipts. A subset dataset or caller checksum cannot
 establish official provenance. Synthetic fixtures use `kind: "local-unverified"`
 and the `external-local:*` suite namespace. They cannot enter comparisons.
-Version 1 external inputs fail closed. [The documentation index](docs/README.md)
-lists the design records for these contracts.
+The importer rejects version 1 external inputs.
 
 Each source pair declares an authenticated original merge base and either an
 `ancestral` topology with before/after archives or a `diverged` topology with
@@ -491,6 +490,6 @@ The workflow is the only comment writer for a repository and a pull request. A c
 
 A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 4 state encoded as canonical padded standard base64. Local history uses frame version 2. Current handoff schemas are review-result v4 and run-manifest v4; unsupported versions are rejected.
 
-A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change. [The architecture explanation](docs/architecture-explanation.md#follow-a-github-review) describes the review and publish split.
+A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change.
 
 Action preflight failures leave admission undecided, emit a redacted error annotation and step summary, and allow the publish job to report the missing handoff. Legitimately ignored or paused events skip publication. Open findings include a copyable single-line disposition command; closed findings retain their reopen command.

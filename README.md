@@ -185,10 +185,7 @@ without changing the journals.
 
 ## Where to go next
 
-- [Documentation index](docs/README.md) lists every guide with its audience.
 - [ENVIRONMENT.md](ENVIRONMENT.md) covers the toolchain, all commands, model
   settings, artifact fields, history permissions, and failure recovery.
-- [CONTRIBUTING.md](CONTRIBUTING.md) describes the development workflow for
-  changing this tool, including `bun run verify`.
-- [Architecture explanation](docs/architecture-explanation.md) describes
-  runtime flows, module ownership, and trust boundaries.
+- [CONTRIBUTING.md](CONTRIBUTING.md) describes how to contribute a change,
+  including `bun run verify`.
