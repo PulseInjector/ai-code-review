@@ -3,8 +3,11 @@ import { validateChangeAnchor } from "./phase-validation"
 import { gitShaSchema } from "./identity"
 import { completeCheckpointSchema } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
+import { serviceContextFixture } from "./fixtures/service-context"
+import { serviceContextPath } from "./coverage"
+import { contextPlan } from "./planning"
 import { expect, spyOn, test } from "bun:test"
-import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { parseReviewInput } from "./cli"
@@ -35,6 +38,85 @@ function commit(repo: string, message: string): string {
   git(repo, "commit", "--quiet", "-m", message)
   return git(repo, "rev-parse", "HEAD")
 }
+
+test("service material is pinned to base and a new base bundle resets the checkpoint", async () => {
+  const { root, repo } = await repository()
+  try {
+    const bundlePath = join(repo, serviceContextPath)
+    await mkdir(join(repo, ".review"))
+    await writeFile(join(repo, "Code.java"), "class Code {}\n")
+    const ancestor = commit(repo, "common ancestor")
+    const pinned = serviceContextFixture()
+    await writeFile(bundlePath, JSON.stringify(pinned))
+    const base = commit(repo, "pin reviewed contract")
+
+    git(repo, "switch", "--quiet", "-c", "topic", ancestor)
+    await mkdir(join(repo, ".review"), { recursive: true })
+    await writeFile(bundlePath, JSON.stringify(serviceContextFixture({ orders: "A competing head contract.\n" })))
+    await writeFile(join(repo, "Code.java"), "class Code { int a; }\n")
+    const firstHead = commit(repo, "change code and propose different contract")
+    const options = { checkpoint: null, rebuildReceiptPresent: false, fingerprint: fingerprintFixture(), requiredPaths: [] }
+    const out = join(root, "run")
+    const first = await prepareContext({ repo, base, head: firstHead, out }, undefined, undefined, { scope: options })
+    expect(first.snapshot.mergeBaseSha).toBe(ancestor)
+    expect(first.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(first.coverage.includedPaths).toEqual(["Code.java"])
+    expect(first.changes.find(({ newPath }) => newPath === serviceContextPath)?.included).toBe(false)
+    const material = join(out, "material/contracts/orders.txt")
+    expect(await readFile(material, "utf8")).toBe(pinned.sources[0]!.text)
+    expect((await stat(material)).mode & 0o777).toBe(0o444)
+    const plan = contextPlan(first, { kind: "unconfigured", missing: [] })
+    expect(plan).toMatchObject({ serviceContextDigest: pinned.bundleDigest, serviceContextSourceCount: 1 })
+    expect(JSON.stringify(plan)).not.toContain(pinned.sources[0]!.text.trim())
+
+    const checkpoint = contextCheckpoint(first)
+    git(repo, "mv", serviceContextPath, "proposed-contract.txt")
+    await writeFile(join(repo, "Code.java"), "class Code { int a, b; }\n")
+    const head = commit(repo, "rename the untrusted bundle during incremental review")
+    const scope = { ...options, checkpoint }
+    const incremental = await analyzeContext({ repo, base, head }, undefined, undefined, { scope })
+    expect(incremental.manifest.scope?.kind).toBe("incremental")
+    expect(incremental.manifest.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(incremental.manifest.coverage.includedPaths).toEqual(["Code.java"])
+    expect(incremental.reservedServiceContextPaths.has("proposed-contract.txt")).toBe(true)
+
+    git(repo, "switch", "--quiet", "main")
+    const updated = serviceContextFixture({ orders: "Upstream rejects missing orders.\n" })
+    await writeFile(bundlePath, JSON.stringify(updated))
+    const updatedBase = commit(repo, "approve the new contract on base")
+    const full = await analyzeContext({ repo, base: updatedBase, head }, undefined, undefined, { scope })
+    expect(full.manifest.scope).toMatchObject({ kind: "full", fallbackReason: "config-changed" })
+    expect(full.manifest.serviceContextDigest).toBe(updated.bundleDigest)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("a missing base bundle is optional and invalid base entries fail preparation", async () => {
+  const { root, repo } = await repository()
+  try {
+    await writeFile(join(repo, "Code.java"), "class Code {}\n")
+    const absent = commit(repo, "no bundle")
+    const bundlePath = join(repo, serviceContextPath)
+    await mkdir(join(repo, ".review"))
+    await symlink("../Code.java", bundlePath)
+    const link = commit(repo, "non-regular bundle")
+    await rm(bundlePath)
+    await mkdir(bundlePath)
+    await writeFile(join(bundlePath, "entry.txt"), "not a bundle")
+    const directory = commit(repo, "bundle path is a directory")
+    await rm(bundlePath, { recursive: true })
+    git(repo, "rm", "-r", "--cached", serviceContextPath)
+    git(repo, "update-index", "--add", "--cacheinfo", "160000," + absent + "," + serviceContextPath)
+    git(repo, "commit", "--quiet", "-m", "bundle path is a gitlink")
+    const gitlink = git(repo, "rev-parse", "HEAD")
+    git(repo, "rm", "--cached", serviceContextPath)
+    await writeFile(bundlePath, JSON.stringify({ ...serviceContextFixture(), bundleDigest: "f".repeat(64) }))
+    const malformed = commit(repo, "incorrect bundle digest")
+    expect((await analyzeContext({ repo, base: absent, head: malformed })).manifest.serviceContextDigest).toBeNull()
+    for (const base of [link, directory, gitlink, malformed]) {
+      await expect(analyzeContext({ repo, base, head: malformed })).rejects.toThrow("invalid .review/service-context.json at baseSha")
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
 
 test("prepares fixed Git snapshots with rename, deletion, and excluded inputs", async () => {
   const { root, repo } = await repository()

@@ -17,7 +17,8 @@
     "smoke:model": "bun run src/smoke/sdk-model.ts",
     "smoke:review": "bun run src/smoke/review-acceptance.ts",
     "smoke:java": "bun run src/smoke/java-toolchain.ts",
-    "eval": "bun run src/cli.ts eval"
+    "eval": "bun run src/cli.ts eval",
+    "context:pack": "bun run scripts/pack-service-context.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.2.7",

@@ -292,7 +292,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + RUNTIME_TIMEOUT_MS + 30_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
         const repository = { path: resolve(command.input.repo) }
         try {
-          await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
+          await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-8-budget-v1" } })
           const run = await (deps.localReview ?? runReview)(input, { runId, model: () => loadModelConfiguration(env) })
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {

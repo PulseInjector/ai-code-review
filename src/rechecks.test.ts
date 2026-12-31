@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createFinding, findingIdSchema, generationIdSchema } from "./state"
+import { applyRecheck, createFinding, findingIdSchema, generationIdSchema } from "./state"
 import { batchesOfFour, completeRechecks, planDueFindings, validateRecheckValue } from "./rechecks"
 import { runReview } from "./review"
 import { resultToolResponse } from "./runtime/test-provider"
@@ -11,6 +11,9 @@ import { requestLimits } from "./budget-policy"
 import { createBudget, systemClock } from "./budget"
 import { createJavaReviewRepository } from "./fixtures/java-review"
 import { runIsolatedWorker } from "./runtime/worker-process"
+import { hashJson } from "./canonical-json"
+import { serviceContextFixture } from "./fixtures/service-context"
+import { serviceContextCatalog } from "./service-context"
 
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
 const reference = { side: "head" as const, path: "Service.java", startLine: 1, endLine: 1, excerpt: "return null;" }
@@ -49,6 +52,50 @@ test("rechecks reject foreign IDs, stale revisions, wrong snapshots, duplicate I
     await expect(validateRecheckValue({ results: [result, result] }, due, snapshot, validation, root)).rejects.toThrow()
     const unknown = await validateRecheckValue({ results: [{ ...result, verdict: "unknown", evidence: [] }] }, due, snapshot, validation, root)
     expect(unknown[0]?.code).toMatchObject({ kind: "unknown", notRun: false })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("stale service findings stay open unless fixed local evidence proves removal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "service-recheck-"))
+  try {
+    await mkdir(join(root, "head"))
+    const file = join(root, "head/Service.java")
+    const original = serviceContextFixture()
+    const { bundleDigest, ...body } = original
+    const updatedTopology = { ...body, edges: [{ id: "billing-orders", from: "billing", to: "orders", sourceId: "orders", startLine: 1, endLine: 1 }] }
+    const changedBundle = { ...updatedTopology, bundleDigest: hashJson(updatedTopology) }
+    const changedSource = serviceContextFixture({ orders: "The upstream contract changed.\n" })
+    const prior = { ...finding(1), externalBinding: { bundleDigest, sourceIds: ["orders"] } }
+    const validation = { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [reference] }
+    const result = { findingId: prior.id, trackingRevision: 0, snapshot, verdict: "addressed", reason: "Integration removed", evidence: [reference] }
+    const closedAt = "2026-01-01T00:00:00Z"
+    await writeFile(file, "return null;\n")
+    const [unchanged] = await validateRecheckValue({ results: [{ ...result, verdict: "persists" }] }, [prior], snapshot, { ...validation, serviceContext: serviceContextCatalog(original) }, root)
+    expect(unchanged?.code.kind).toBe("persists")
+
+    for (const bundle of [null, changedSource, changedBundle]) {
+      const serviceContext = bundle ? serviceContextCatalog(bundle) : undefined
+      const current = { ...validation, serviceContext }
+      const serviceContextDigest = bundle?.bundleDigest ?? null
+      for (const verdict of ["addressed", "persists"]) {
+        await expect(validateRecheckValue({ results: [{ ...result, verdict }] }, [prior], snapshot, current, root)).rejects.toThrow("changed service binding")
+      }
+      const [unknown] = await validateRecheckValue({ results: [{ ...result, verdict: "unknown", evidence: [] }] }, [prior], snapshot, current, root)
+      const updated = applyRecheck({ finding: prior, result: unknown!, closedAt, serviceContextDigest })
+      expect(updated).toMatchObject({ tracking: { state: "open" }, externalBinding: prior.externalBinding, code: { kind: "unknown" } })
+
+      const fabricated = { ...unchanged!, independentLocalProof: "local-code-removed" as const,
+        code: { kind: "addressed" as const, evidence: prior.evidence } }
+      expect(() => applyRecheck({ finding: prior, result: fabricated, closedAt, serviceContextDigest })).toThrow("stale external binding")
+    }
+
+    await writeFile(file, "// Integration removed.\nreturn null;\n")
+    const cited = { ...result, evidence: [{ ...reference, excerpt: "// Integration removed." }] }
+    await expect(validateRecheckValue({ results: [cited] }, [prior], snapshot, validation, root)).rejects.toThrow("changed service binding")
+    await writeFile(file, "// Integration removed.\n\n")
+    const [addressed] = await validateRecheckValue({ results: [{ ...cited, evidence: [{ ...cited.evidence[0]!, endLine: 2, excerpt: "// Integration removed.\n" }] }] }, [prior], snapshot, validation, root)
+    expect(addressed?.independentLocalProof).toBe("local-code-removed")
+    expect(applyRecheck({ result: addressed!, finding: prior, closedAt, serviceContextDigest: null }).tracking).toMatchObject({ state: "closed", reason: "code-fixed" })
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

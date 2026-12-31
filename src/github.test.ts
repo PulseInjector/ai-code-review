@@ -1,6 +1,8 @@
 import { validateChangeAnchor } from "./phase-validation"
 import { hashJson } from "./canonical-json"
 import { initializeState } from "./state"
+import { serviceContextPath } from "./coverage"
+import { serviceContextFixture } from "./fixtures/service-context"
 import { expect, spyOn, test } from "bun:test"
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
@@ -980,13 +982,16 @@ test("fixed snapshot evidence validates ancestry, base rules, and admitted paths
   } finally { await fixture.dispose() }
 })
 
-test("fixed snapshot reads keep rules and configuration outside the citation allowance", async () => {
+test("fixed snapshot reads keep rules, configuration, and the base bundle outside the citation allowance", async () => {
   const fileBytes = 8 * 1024 * 1024
+  const pinned = serviceContextFixture()
+  const headBundle = serviceContextFixture({ orders: "Head service context is untrusted.\n" })
   const fixture = await repositoryFixture({ files: {
     "src/one.txt": "a".repeat(fileBytes), "src/two.txt": "b".repeat(fileBytes),
     "src/extra.txt": "c", "src/oversized.txt": "x".repeat(fileBytes + 1), "REVIEW.md": "base rules\n",
     "review.config.json": '{"maxChangedFiles":50,"maxPatchBytes":262144,"maxSnapshotBytes":33554432}\n',
-  }, headFiles: { "src/extra.txt": "d" } })
+    [serviceContextPath]: JSON.stringify(pinned),
+  }, headFiles: { "src/extra.txt": "d", [serviceContextPath]: JSON.stringify(headBundle) } })
   try {
     const adapter = reader({ origin: fixture.origin })
     const base = { identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), configurationPath: "review.config.json" }
@@ -996,10 +1001,26 @@ test("fixed snapshot reads keep rules and configuration outside the citation all
     expect(result.sources.map(({ text }) => text.length)).toEqual([fileBytes, fileBytes, fileBytes])
     expect(result.configuration?.path).toBe("review.config.json")
     expect(result.baseRulesDigest).not.toBeNull()
+    expect(result.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(result.serviceSources.get("orders")).toEqual(pinned.sources[0]!)
+    expect(result.changedHeadPaths).not.toContain(serviceContextPath)
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [{ side: "head", path: serviceContextPath }], budget: budget() }), "citation-invalid")
     await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [one, two, { ...one, path: "src/extra.txt" }], budget: budget() }), "citation-invalid")
     await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [{ ...one, path: "src/oversized.txt" }], budget: budget() }), "citation-invalid")
   } finally { await fixture.dispose() }
 }, 30_000)
+
+test("publisher refuses to read a renamed bundle as a local citation source", async () => {
+  const bytes = JSON.stringify(serviceContextFixture())
+  const fixture = await repositoryFixture({ files: { [serviceContextPath]: bytes, "src.txt": "old\n" },
+    headFiles: { [serviceContextPath]: null, "renamed.txt": bytes, "src.txt": "new\n" } })
+  try {
+    await expectGitHubError(reader({ origin: fixture.origin }).readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      sources: [{ side: "head", path: "renamed.txt" }], budget: budget(),
+    }), "citation-invalid")
+  } finally { await fixture.dispose() }
+})
 
 const actionsEnv = (eventPath: string, overrides: Record<string, string> = {}): NodeJS.ProcessEnv => ({
   GITHUB_REPOSITORY: "PulseInjector/java-review",
@@ -1167,7 +1188,7 @@ test("fixed citation reads fetch once and charge repeated references only once",
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 5, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
     lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
       freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },

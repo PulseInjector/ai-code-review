@@ -62,6 +62,12 @@ const codeReferenceSchema = z.strictObject({
   path: ["endLine"],
 })
 
+const historyExternalReferenceSchema = z.strictObject({
+  sourceId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u), sourceDigest: digestSchema,
+  startLine: z.int().positive(), endLine: z.int().positive(), excerpt: z.string().min(1).max(500),
+}).refine(({ startLine, endLine }) => startLine <= endLine, "invalid external line range")
+const externalReferences = z.array(historyExternalReferenceSchema).max(32).optional()
+
 export const historyCandidateSchema = z.strictObject({
   id: identifierSchema,
   changeLocation: codeReferenceSchema,
@@ -69,11 +75,13 @@ export const historyCandidateSchema = z.strictObject({
   consequence: textSchema,
   rootCause: textSchema,
   citations: z.array(codeReferenceSchema).min(1).max(12),
+  externalCitations: externalReferences,
 })
 
 const verificationFields = {
   candidateId: identifierSchema,
   reason: textSchema,
+  externalEvidence: externalReferences,
 }
 
 const keptVerificationSchema = z.strictObject({

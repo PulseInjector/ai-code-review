@@ -195,6 +195,56 @@ fixed snapshot without incremental checkpoints or due rechecks. Classification,
 including skip or incomplete material, exits `0`; input and transport errors
 exit `1`.
 
+### Pin service context
+
+Commit `.review/service-context.json` to the target base branch to supply
+cross-service contracts and call edges to local and PR reviews. The packer
+works offline. Each source points to a regular file in a local Git repository
+at a full commit SHA. A spec's `repo` paths are relative to the spec file
+when they are not absolute.
+
+```json
+{
+  "schemaVersion": 1,
+  "service": "billing",
+  "sources": [
+    {
+      "sourceId": "orders-api",
+      "service": "orders",
+      "repository": "example/orders",
+      "repo": "../orders",
+      "commitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "api/orders.yaml"
+    }
+  ],
+  "contracts": [{ "id": "orders-response", "sourceId": "orders-api", "startLine": 1, "endLine": 8 }],
+  "edges": [{ "id": "billing-orders", "from": "billing", "to": "orders", "sourceId": "orders-api", "startLine": 1, "endLine": 8 }]
+}
+```
+
+```sh
+mkdir -p .review
+bun run context:pack --spec service-context-spec.json --out .review/service-context.json
+bun run context:pack --spec service-context-spec.json --check .review/service-context.json
+```
+
+The packer writes canonical bytes for up to 32 sources, 32 KiB per UTF-8
+source, and 128 combined contracts and edges. The complete bundle is limited
+to 256 KiB. Line ranges are inclusive and start at 1. `--check` exits `1`
+if the file differs from freshly packed bytes.
+
+Review preparation uses the selected base commit as the trust root. A malformed
+base bundle stops preparation. A head change to the bundle is excluded from
+review material. A changed base bundle invalidates the earlier checkpoint.
+Planning reports the bundle digest and source count. The worker reads the
+pinned files under `material/contracts/` and cites them alongside local code.
+The publisher verifies the cited line digests against the same base commit.
+Shared handoffs carry citation digests, and shared replay exports omit the
+contract directory and model artifacts that may quote it. Comment state keeps
+the bundle digest and source IDs for retained findings. If that bundle changes
+or disappears, a recheck can close an affected finding only with current local
+evidence that independently proves the integration code was removed.
+
 ### Trace a failed or partial review
 
 Keep the run directory; do not rerun into the same output path. Start with `result.json` and check `status`, `stageErrors`, and `coverage`. Exit code `0` covers `partial` and `skipped` too, so it does not prove a complete review.
@@ -227,7 +277,7 @@ bun run history -- prune
 bun run history -- prune --older-than 90d --max-size 200MB --keep-min 20 --apply
 ```
 
-Telemetry reads current frame version 2 without repair or pruning. JSON is the
+Telemetry reads current frame version 3 without repair or pruning. JSON is the
 default; `--format text` selects text. `--since` accepts an ISO calendar date
 (inclusive midnight UTC) or a timestamp with an explicit offset. The summary
 groups terminal states, exclusion and incomplete reasons, known token subtotals
@@ -240,7 +290,9 @@ completed runs.
 
 `history prune` previews deletions by default. It deletes eligible whole review
 shards only when `--apply` is present, preserving the newest `keep-min` sealed
-shards and recent active writers. Evaluation journals are pinned separately.
+shards and recent active writers. Current evaluation journals live under
+`journals/eval-v3/`. Acceptance exposure reservations retain their existing
+location and digests.
 History survives deletion of a review's output directory. A successful review
 whose history cannot be committed exits `1` and reports `history.kind: failed`.
 
@@ -318,7 +370,7 @@ under identical model routes and budgets. Configurations preregister the primary
 quality endpoint, exact margins, material savings, latency tails, resampling
 seed, and statistical scope. Monolithic remains the product default until the
 evidence passes. Metrics v4 reports the four quality axes, the Claim Ledger,
-and End-to-End and Per-Protocol results. Config version 3, batch version 4,
+and End-to-End and Per-Protocol results. Config version 3, batch version 5,
 observation version 2, price version 2, catalog version 2, and truth version 2
 reject earlier formats. Comparison reports use `comparisonSchemaVersion: 1`.
 
@@ -411,10 +463,10 @@ All eight have distinct later SHAs and still fail their Java behavioral oracle.
 Prior IDs depend only on prior-visible fields. The current development truth
 also includes the independently proven overflow defect on `dev-computed:fix`.
 
-Batch version 4 stores case definitions once in `cases`; schedule slots retain
+Batch version 5 stores case definitions once in `cases`. Schedule slots retain
 only observation ID, case ID, repeat, arm, and tasks. Preflight sizes the projected
 frame with 4096 bytes reserved for its envelope before the unchanged 4 MiB
-frame-2 limit. Core contracts carry leakage groups, unresolved root locations,
+frame limit. Core contracts carry leakage groups, unresolved root locations,
 strict and tolerant dispositions, separate mapping coverage, and nullable proxy
 metrics. Proxy End-to-End retains unresolved roots and failed slots;
 Per-Protocol uses completed attempts and resolved locations only. Execution
@@ -492,7 +544,7 @@ Callers pin the reusable workflow to a full commit SHA. The workflow pins the pr
 
 The workflow is the only comment writer for a repository and a pull request. A caller that runs another publisher outside the workflow breaks that guarantee. The publish command refuses local writes.
 
-A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 4 state encoded as canonical padded standard base64. Local history uses frame version 2. Current handoff schemas are review-result v4 and run-manifest v4; unsupported versions are rejected.
+A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment. Capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. The comment carries a bounded summary and schema version 5 state encoded as canonical padded standard base64. Current handoff schemas are review-result v5 and run-manifest v5. Local history uses frame version 3.
 
 A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change.
 

@@ -15,7 +15,7 @@ const context: ContextManifest = {
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 },
   files: [],
   changes: [{ oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: sha, status: "M", newPath: "src/A.java", included: true }],
-  policyDiagnostics: [], coverage: { includedPaths: ["src/A.java"], excludedPaths: [], incompletePaths: [] },
+  serviceContextDigest: null, policyDiagnostics: [], coverage: { includedPaths: ["src/A.java"], excludedPaths: [], incompletePaths: [] },
 }
 
 const common = {
@@ -36,7 +36,7 @@ test("renders a complete zero-finding review with explicit snapshot and coverage
 })
 
 test("marks omitted material partial and model errors failed without publishing issues", () => {
-  const partial = createRunArtifacts({ ...common, context: { ...context, status: "partial", policyDiagnostics: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: ["src/A.java"].map((path) => ({ path, reason: "snapshot-limit" as const })) } } })
+  const partial = createRunArtifacts({ ...common, context: { ...context, status: "partial", serviceContextDigest: null, policyDiagnostics: [], coverage: { includedPaths: [], excludedPaths: [], incompletePaths: ["src/A.java"].map((path) => ({ path, reason: "snapshot-limit" as const })) } } })
   expect(partial.result.status).toBe("partial")
   expect(partial.markdown).toContain("src/A.java")
 

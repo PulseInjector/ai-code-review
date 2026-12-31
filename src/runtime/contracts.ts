@@ -1,3 +1,4 @@
+import { serviceContextCatalogSchema } from "../service-context"
 import { usageSchema, aggregateUsage } from "../usage"
 export { usageSchema } from "../usage"
 import { plannedDiscoverySchema, specialistSchema } from "../orchestration"
@@ -93,6 +94,7 @@ export const phaseValidationSchema = z.strictObject({
   deletedAnchors: z.array(z.strictObject({ path: z.string().min(1), sourceSha: z.string(), intervals: z.array(z.strictObject({ startLine: z.int().positive(), endLine: z.int().positive() })) })),
   snapshot: snapshotSchema,
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
+  serviceContext: serviceContextCatalogSchema.optional(),
   retainedFindingIds: z.array(z.string()).optional(),
   matchInputComplete: z.boolean().optional(),
 })

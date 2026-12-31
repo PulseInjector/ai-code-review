@@ -38,7 +38,7 @@ async function fixture() {
       { side: "merge-base", path: "src/OrderService.java", mode: "100644", oid: sha, bytes: 50, included: true },
     ],
     changes: [{ oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: sha, status: "M", newPath: "src/OrderService.java", included: true, patch: "material/patches/0001.patch" }],
-    policyDiagnostics: [], coverage: { includedPaths: ["src/OrderService.java"], excludedPaths: [], incompletePaths: [] },
+    serviceContextDigest: null, policyDiagnostics: [], coverage: { includedPaths: ["src/OrderService.java"], excludedPaths: [], incompletePaths: [] },
   }
   return { root, materialDirectory, context }
 }

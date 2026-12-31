@@ -7,7 +7,7 @@ const context = (paths = ["A.java"], lines = 10, status: ContextManifest["status
   snapshot, scope: null, fingerprintInput: null, status,
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 }, files: [],
   changes: paths.map((newPath) => ({ status: "M", oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: snapshot.baseSha, newPath, included: true, patchStats: { bytes: 100, changedLines: lines } })),
-  policyDiagnostics: [], coverage: { includedPaths: paths, excludedPaths: [], incompletePaths: [] },
+  serviceContextDigest: null, policyDiagnostics: [], coverage: { includedPaths: paths, excludedPaths: [], incompletePaths: [] },
 })
 const tiered: DiscoveryPolicy = { kind: "tiered-specialists", classifierVersion: "scope-v1" }
 const forced: DiscoveryPolicy = { kind: "forced-specialists" }

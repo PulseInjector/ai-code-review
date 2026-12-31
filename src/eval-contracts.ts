@@ -130,7 +130,7 @@ export const slotSchema = z.strictObject({
 })
 export const frozenBatchSchema = z
   .strictObject({
-    schemaVersion: z.literal(4),
+    schemaVersion: z.literal(5),
     batchId: z.uuidv4(),
     at: instantSchema,
     suite: z.string().min(1),
@@ -154,7 +154,7 @@ export const frozenBatchSchema = z
       registeredVariants: variantsSchema,
       registeredConfigs: z.array(digestSchema).min(1),
       exposureReceipt: digestSchema.nullable(),
-      budgetPolicy: z.literal("segment-3-budget-v1"),
+      budgetPolicy: z.literal("segment-8-budget-v1"),
       acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"])
     })
   })

@@ -194,7 +194,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   )
   const projectedBatchFrameBytes = validateBatchFrameSize(
     frozenBatchSchema.parse({
-      schemaVersion: 4,
+      schemaVersion: 5,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -218,7 +218,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: input.suite === "acceptance" ? "0".repeat(64) : null,
-        budgetPolicy: "segment-3-budget-v1",
+        budgetPolicy: "segment-8-budget-v1",
         acceptance: input.suite === "acceptance" ? "first-observation" : "not-applicable"
       }
     })
@@ -673,10 +673,10 @@ export async function runExternalEvaluation(
   })
   const schedule = definitions.flatMap(c => Array.from({ length: config.repeats }, (_, index) => ({ observationId: hashJson({ batchId, caseId: c.caseId, repeat: index + 1, arm }), caseId: c.caseId, repeat: index + 1, arm, tasks: ["discovery" as const] })))
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 4, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
+    schemaVersion: 5, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
     batchId, at, suite: `${snapshot.provenance.kind === "local-unverified" ? "external-local" : "external"}:${snapshot.source}`, viewsDirectory: out, truthDigest: hashJson(binding), config, configDigest, prices,
     cases: definitions, schedule,
-    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" }
+    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: "segment-8-budget-v1", acceptance: "not-applicable" }
   })
   await mkdir(out, { mode: 0o700 })
   await mkdir(join(out, "execution"), { mode: 0o700 })
@@ -845,7 +845,7 @@ export async function runEvaluation(
     const definitions = new Map(expandedSchedule.map(({observationId:_id,repeat:_repeat,arm:_arm,tasks:_tasks,...definition}) => [definition.caseId,definition]))
     const schedule = expandedSchedule.map(({observationId,caseId,repeat,arm,tasks}) => ({observationId,caseId,repeat,arm,tasks}))
     const batch = frozenBatchSchema.parse({
-      schemaVersion: 4,
+      schemaVersion: 5,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -872,7 +872,7 @@ export async function runEvaluation(
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: exposure.exposureReceipt,
-        budgetPolicy: "segment-3-budget-v1",
+        budgetPolicy: "segment-8-budget-v1",
         acceptance: exposure.acceptance
       }
     })

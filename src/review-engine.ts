@@ -208,7 +208,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   const runConfig = {
     limits: context.limits, routing: configuration?.routing ?? null, orchestration: options.discovery ?? { kind: "monolithic" }, discovery: plannedDiscovery,
     budgetMs: deadline - started, readLimits: defaultReadLimits, maxStepsPerSession: 12, maxCandidates: 8, maxPublishedIssues: 5,
-    budgetPolicyVersion: "segment-3-budget-v1", profile, phaseDeadlines,
+    budgetPolicyVersion: "segment-8-budget-v1", profile, phaseDeadlines,
   }
   const artifacts = createRunArtifacts({
       context,

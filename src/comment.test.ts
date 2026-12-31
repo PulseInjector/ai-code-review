@@ -16,7 +16,7 @@ const execution = actionsExecutionSchema.parse({ kind: "actions", reviewRunId: "
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "c".repeat(40) }
 const digest = "d".repeat(64)
 function rawState(status: "complete" | "partial" = "complete") {
-  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
+  return { ...initializeState({ identity, receipt: { kind: "absent" }, execution }), schemaVersion: 5, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: { status, snapshot, scope: scopeFixture(snapshot), execution, resultDigest: digest, completedAt: instant, issues: [],
     coverage: { included: 2, excluded: 0, incomplete: 0, unverified: 0, unpublished: 0 }, usage: knownUsage(10, 20), durationMs: 25, summarized: false },
   lastAttempt: { execution, freshness: { kind: "current" }, status, snapshot, resultDigest: digest, artifactDigest: digest }, duplicateCommentIds: [], additionalDuplicateCount: 0 }
 }
@@ -394,7 +394,7 @@ test("comment rendering scrubs tokens split with control bytes before shortening
 })
 
 test("old comment state and URL-safe encodings fail closed without rebuild permission", () => {
-  const prior = { ...rawState(), schemaVersion: 3 }
+  const prior = { ...rawState(), schemaVersion: 4 }
   const legacy = `<!-- ai-code-review-state:v1\n${Buffer.from(canonicalJson(prior)).toString("base64url")}\n-->`
   const body = `${markerLine(identity)}\n\n${legacy}`
   expect(() => parseStateBlock(body)).toThrow()

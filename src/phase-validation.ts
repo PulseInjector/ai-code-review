@@ -1,7 +1,9 @@
+import { hashText } from "./canonical-json"
+import { decodeServiceText, serviceSourcePath, type ServiceContext } from "./service-context"
 import { readFile } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { codeReferenceSchema, parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type CodeReference, type Verification } from "./contracts"
-import type { PrOutcome } from "./pr-contracts"
+import { codeReferenceSchema, coversExternalReferences, externalExcerptDigest, sortExternalReferences, parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type ExternalReference, type PublicationExternalReference, type CodeReference, type Verification } from "./contracts"
+import type { PrOutcome, PublicationPrOutcome } from "./pr-contracts"
 import type { PhaseValidation } from "./runtime/contracts"
 
 export const citedSourceFileBytes = 8 * 1024 * 1024
@@ -23,7 +25,7 @@ export function checkCitationSourceBytes(sources: readonly (SourceLocation & { b
   }
 }
 
-export function publicationReferences(result: Extract<PrOutcome, { kind: "reviewed" }>["result"]): CodeReference[] {
+export function publicationReferences(result: Extract<PrOutcome | PublicationPrOutcome, { kind: "reviewed" }>["result"]): CodeReference[] {
   return [
     ...[...result.issues, ...result.followUp.verifiedCandidates].flatMap(({ candidate, verification }) =>
       [candidate.changeLocation, ...candidate.citations, ...verification.evidence]),
@@ -37,7 +39,7 @@ function within(root: string, target: string): boolean {
 }
 
 export class CitationError extends Error {
-  constructor(readonly code: "absent-source" | "wrong-side" | "out-of-range" | "excerpt-mismatch" | "outside-diff", readonly sourceSha: string, readonly path: string) {
+  constructor(readonly code: "absent-source" | "wrong-side" | "out-of-range" | "excerpt-mismatch" | "outside-diff" | "external-source-digest" | "missing-external-evidence", readonly sourceSha: string, readonly path: string) {
     super(`citation ${code === "excerpt-mismatch" ? "excerpt-mismatch (citation excerpt does not match)" : code === "out-of-range" ? "out-of-range (citation line range is outside source)" : code}: ${sourceSha} ${JSON.stringify(path)}`)
   }
 }
@@ -75,6 +77,38 @@ function materialReader(validation: PhaseValidation, materialDirectory: string):
   }
 }
 
+function externalExcerpt(reference: ExternalReference | PublicationExternalReference, text: string): string {
+  const lines = splitLines(text)
+  if (reference.endLine > lines.length) throw new CitationError("out-of-range", reference.sourceDigest, reference.sourceId)
+  return lines.slice(reference.startLine - 1, reference.endLine).join("\n")
+}
+
+async function validateExternalReferences(references: readonly ExternalReference[], validation: PhaseValidation, materialDirectory: string): Promise<void> {
+  const sources = new Map<string, string>()
+  for (const reference of references) {
+    const source = validation.serviceContext?.sources.find(({ sourceId }) => sourceId === reference.sourceId)
+    if (!source) throw new CitationError("absent-source", validation.snapshot.baseSha, reference.sourceId)
+    if (source.sha256 !== reference.sourceDigest) throw new CitationError("external-source-digest", validation.snapshot.baseSha, reference.sourceId)
+    let text = sources.get(source.sourceId)
+    if (text === undefined) {
+      const bytes = await readFile(resolve(materialDirectory, serviceSourcePath(source.sourceId)))
+      if (hashText(bytes) !== source.sha256) throw new CitationError("external-source-digest", validation.snapshot.baseSha, source.sourceId)
+      text = decodeServiceText(bytes)
+      sources.set(source.sourceId, text)
+    }
+    if (externalExcerpt(reference, text) !== reference.excerpt) throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
+  }
+}
+
+export function verifyPublicationExternalReference(reference: PublicationExternalReference, sources: ReadonlyMap<string, ServiceContext["sources"][number]>): void {
+  const source = sources.get(reference.sourceId)
+  if (!source) throw new CitationError("absent-source", reference.sourceDigest, reference.sourceId)
+  if (source.sha256 !== reference.sourceDigest) throw new CitationError("external-source-digest", reference.sourceDigest, reference.sourceId)
+  if (externalExcerptDigest(externalExcerpt(reference, source.text)) !== reference.excerptDigest) {
+    throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
+  }
+}
+
 export async function validateDiscoveryText(text: string, validation: PhaseValidation, materialDirectory: string): Promise<Candidate[]> {
   let raw: unknown
   try { raw = JSON.parse(text) } catch { throw new Error("discovery output is not valid JSON") }
@@ -86,8 +120,11 @@ export async function validateDiscoveryValue(raw: unknown, validation: PhaseVali
   for (const candidate of candidates) {
     validateChangeAnchor(candidate.changeLocation, validation)
     await validateReferences([candidate.changeLocation, ...candidate.citations], materialReader(validation, materialDirectory), validation.snapshot)
+    await validateExternalReferences(candidate.externalCitations ?? [], validation, materialDirectory)
   }
-  return candidates
+  return candidates.map(({ externalCitations, ...candidate }) => ({
+    ...candidate, ...(externalCitations?.length ? { externalCitations: sortExternalReferences(externalCitations) } : {}),
+  }))
 }
 
 export async function validateVerificationText(text: string, candidates: Candidate[], validation: PhaseValidation, materialDirectory: string): Promise<Verification[]> {
@@ -107,11 +144,19 @@ export async function validateVerificationValue(raw: unknown, candidates: Candid
     throw new Error(`verification candidate IDs do not match discovery output (${details})`)
   }
   await validateReferences(verifications.flatMap((verification) => verification.evidence), materialReader(validation, materialDirectory), validation.snapshot)
+  await validateExternalReferences(verifications.flatMap(({ externalEvidence }) => externalEvidence ?? []), validation, materialDirectory)
+  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
   for (const verification of verifications) {
+    const citations = byId.get(verification.candidateId)?.externalCitations ?? []
+    if (verification.decision === "keep" && !coversExternalReferences(citations, verification.externalEvidence ?? [])) {
+      throw new CitationError("missing-external-evidence", validation.snapshot.baseSha, verification.candidateId)
+    }
     if (verification.decision !== "keep" || !validation.retainedFindingIds?.length) continue
     if (verification.match === undefined) throw new Error("verified candidate requires a root-cause match decision against retained findings")
     if (validation.matchInputComplete === false && verification.match.kind !== "unknown") throw new Error("incomplete matching material requires an unknown match")
     if (verification.match.kind === "existing" && !validation.retainedFindingIds.includes(verification.match.findingId)) throw new Error("candidate match names a foreign finding")
   }
-  return verifications
+  return verifications.map(({ externalEvidence, ...verification }) => ({
+    ...verification, ...(externalEvidence?.length ? { externalEvidence: sortExternalReferences(externalEvidence) } : {}),
+  }))
 }

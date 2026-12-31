@@ -161,3 +161,29 @@ export function decodeTextBlob(bytes: Uint8Array): string | undefined {
     return /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text) ? undefined : text
   } catch { return undefined }
 }
+
+export function gitTreeEntry(input: { repo: string; commitSha: string; path: string; deadline: number; env?: Record<string, string> }): (GitObject & { regular: boolean }) | null {
+  const { repo, commitSha, path, deadline, env } = input
+  objectIdSchema.parse(commitSha)
+  const run = (args: string[]) => {
+    const timeout = Math.floor(deadline - Date.now())
+    if (timeout <= 0) throw new GitBlobError("Git tree lookup exceeded its deadline")
+    const result = Bun.spawnSync(["git", "--no-replace-objects", ...gitHardening, "-C", repo, ...args], {
+      env: hardenedGitEnvironment(env), stdout: "pipe", stderr: "ignore", timeout, killSignal: "SIGKILL",
+    })
+    if (result.exitCode !== 0 || result.exitedDueToTimeout) throw new GitBlobError("fixed Git tree lookup failed")
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result.stdout)
+  }
+  if (run(["rev-parse", "--verify", "--end-of-options", commitSha + "^{commit}"]).trim() !== commitSha) {
+    throw new GitBlobError("the source revision must identify a fixed Git commit")
+  }
+  const output = run(["ls-tree", "-l", "-z", "--full-tree", commitSha, "--", ":(literal)" + path])
+  if (output === "") return null
+  const tab = output.indexOf("\t")
+  const header = /^(\d{6}) +(blob|commit|tree) +([0-9a-f]{40}|[0-9a-f]{64}) +(\d+|-)$/u.exec(output.slice(0, tab))
+  if (!header || output.slice(tab + 1) !== path + "\0") throw new GitBlobError("invalid literal Git tree entry")
+  const [, mode, kind, oid, size] = header
+  const bytes = size === "-" ? 0 : Number(size)
+  if (!Number.isSafeInteger(bytes) || (kind === "blob" && size === "-")) throw new GitBlobError("the Git object size is unavailable")
+  return { oid: oid!, bytes, regular: kind === "blob" && (mode === "100644" || mode === "100755") }
+}

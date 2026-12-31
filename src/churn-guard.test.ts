@@ -14,7 +14,7 @@ const absent: CommentObservation = { kind: "absent", duplicateIds: [], humanMark
 function previous(count: number): CommentObservation {
   return { kind: "valid", duplicateIds: [], humanMarkerIds: [], feedbackDigest: hashJson([]),
     canonical: { id: commentIdSchema.parse("500"), body: "", authorId: "41898282", authorLogin: "github-actions[bot]", createdAt: execution.startedAt, updatedAt: execution.startedAt },
-    state: commentStateSchema.parse({ schemaVersion: 4, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
+    state: commentStateSchema.parse({ schemaVersion: 5, identity, ...initializeState({ identity, execution, receipt: { kind: "absent" } }),
       consecutiveUnconvergedAutoRuns: count, lastReport: null, duplicateCommentIds: [], additionalDuplicateCount: 0,
       lastAttempt: { status: "failed", execution, snapshot: null, resultDigest: null, artifactDigest: null, freshness: { kind: "not-reviewed" },
         failure: { code: "model-auth", stage: "initialization", message: "failed" } } }) }

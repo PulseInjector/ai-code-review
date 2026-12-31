@@ -31,7 +31,7 @@ export function vector() {
     paths: ["A.java"]
   }
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 4,
+    schemaVersion: 5,
     evidenceClass: "human-adjudicated",
     adapterVersion: "internal-v2",
     matcherVersion: "human-dag-v2",
@@ -80,7 +80,7 @@ export function vector() {
         "verification-policy": [hashJson("verified"), hashJson("discovery-only")]
       },
       exposureReceipt: null,
-      budgetPolicy: "segment-3-budget-v1",
+      budgetPolicy: "segment-8-budget-v1",
       acceptance: "not-applicable"
     }
   })

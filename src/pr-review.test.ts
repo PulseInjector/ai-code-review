@@ -1,7 +1,7 @@
 import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
-import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, toPublicationReviewResult } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
 import { canonicalJson, parseStateBlock } from "./comment"
 import { hashProductSources, readProductCommit } from "./product-identity"
@@ -1767,7 +1767,7 @@ test("early preparation failures scrub active GitHub tokens and URL userinfo bef
     })
     expect(result.outcome).toMatchObject({ kind: "failed", failure: { message: "[redacted] [redacted] https://[redacted]@example.invalid" } })
     const handoff = await readHandoff(out)
-    expect(handoff.result.outcome).toEqual(result.outcome)
+    expect(handoff.result.outcome).toEqual(result.outcome.kind === "reviewed" ? { ...result.outcome, result: toPublicationReviewResult(result.outcome.result) } : result.outcome)
     expect(JSON.stringify(handoff)).not.toContain(token)
   } finally {
     if (previousToken === undefined) delete process.env.GITHUB_TOKEN
@@ -1788,7 +1788,7 @@ test("handoff assembly failures scrub the already loaded model key", async () =>
   })
   expect(result.outcome.kind).toBe("failed")
   const handoff = await readHandoff(out)
-  expect(handoff.result.outcome).toEqual(result.outcome)
+  expect(handoff.result.outcome).toEqual(result.outcome.kind === "reviewed" ? { ...result.outcome, result: toPublicationReviewResult(result.outcome.result) } : result.outcome)
   expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
   expect(JSON.stringify(handoff)).not.toContain("ghp_")
 })
@@ -1830,7 +1830,7 @@ async function partialPublicationJourney(label: string, runWorker: NonNullable<P
   }
   const review = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, { github, execution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget: createBudget(systemClock, 600_000), runWorker })
   const handoff = await readHandoff(out)
-  expect(handoff.result.outcome).toEqual(review.outcome)
+  expect(handoff.result.outcome).toEqual(review.outcome.kind === "reviewed" ? { ...review.outcome, result: toPublicationReviewResult(review.outcome.result) } : review.outcome)
   expect(handoff.result.proposal?.kind).toBe("blocked")
   const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: review.exitCode ? "failure" : "success" }, { github, execution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources() })
   expect(publication.publication.kind).toBe("published")

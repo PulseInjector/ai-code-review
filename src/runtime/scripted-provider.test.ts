@@ -1,4 +1,6 @@
 import { canonicalizeCandidates } from "../contracts"
+import { serviceContextFixture } from "../fixtures/service-context"
+import { serviceContextCatalog, serviceSourcePath } from "../service-context"
 import { resolveModelRouting } from "../model-routing"
 import { z } from "zod"
 import { expect, test } from "bun:test"
@@ -400,6 +402,45 @@ test("one host sends discovery and verification to their configured model IDs", 
     expect(ids.every((id, index) => id === "primary" ? !ids.slice(0, index).includes("candidate") : id === "candidate")).toBe(true)
     expect(result.sessions.map(({ modelId, sessionRole, usage }) => ({ modelId, sessionRole, usage: usage.kind })))
       .toEqual([{ modelId: "primary", sessionRole: "discover", usage: "known" }, { modelId: "candidate", sessionRole: "verify", usage: "known" }])
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
+test("the worker rejects invalid external citations in both phases before accepting corrected submissions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "service-citation-worker-"))
+  const material = join(root, "material")
+  const bundle = serviceContextFixture()
+  const source = bundle.sources[0]!
+  const external = { sourceId: source.sourceId, sourceDigest: source.sha256, startLine: 1, endLine: 1, excerpt: source.text.trimEnd() }
+  const local = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } as const
+  const calls = new Map<string, number>()
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const { model } = z.object({ model: z.string() }).parse(await request.json())
+    const call = (calls.get(model) ?? 0) + 1
+    calls.set(model, call)
+    if (call > 2) return streamResponse("Done")
+    if (model === "discovery") return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{
+      id: "C-1", changeLocation: local, trigger: "request", consequence: "wrong response", rootCause: "incompatible change", citations: [local],
+      externalCitations: [call === 1 ? { ...external, excerpt: "wrong lines" } : external],
+    }] }))
+    return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{
+      candidateId: "C-1", decision: "keep", reason: "The contract applies", evidence: [local], externalEvidence: call === 1 ? [] : [external],
+    }] }))
+  } })
+  try {
+    await mkdir(join(material, "head"), { recursive: true })
+    await mkdir(join(material, "contracts"))
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    await writeFile(join(material, serviceSourcePath(source.sourceId)), source.text)
+    const result = await runIsolatedWorker({
+      runDirectory: root, materialDirectory: material, apiKey: "loopback-only", timeoutMs: 20_000, cleanupGraceMs: 1_000,
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:" + server.port + "/v1", REVIEW_MODEL_ID: "discovery", REVIEW_VERIFICATION_MODEL_ID: "verification" } }),
+      phaseValidation: { snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) },
+        deletedAnchors: [], changedHeadPaths: [local.path], includedFiles: [{ side: local.side, path: local.path }], serviceContext: serviceContextCatalog(bundle) },
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase" }],
+    })
+    expect(result.status).toBe("complete")
+    expect(result.sessions.map(({ name, outputSubmissions }) => [name, outputSubmissions?.records.map(({ status }) => status)]))
+      .toEqual([["discover", ["rejected", "accepted"]], ["verify", ["rejected", "accepted"]]])
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
 

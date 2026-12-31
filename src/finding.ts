@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { codeReferenceSchema, relativePathSchema, snapshotSchema } from "./contracts"
-import { commentIdSchema, digestSchema, gitShaSchema, instantSchema } from "./identity"
+import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, serviceSourceIdSchema, type Sha256 } from "./identity"
 
 export { generationIdSchema, findingIdSchema } from "./identity"
 import { generationIdSchema, findingIdSchema } from "./identity"
@@ -60,6 +60,12 @@ export const trackingStateSchema = z.discriminatedUnion("state", [
   }),
 ])
 
+export const externalBindingSchema = z.strictObject({
+  bundleDigest: digestSchema,
+  sourceIds: z.array(serviceSourceIdSchema).min(1).max(32)
+    .refine((ids) => ids.every((id, index) => index === 0 || ids[index - 1]! < id), "expected sorted, unique source IDs"),
+})
+
 export const findingSchema = z.strictObject({
   id: findingIdSchema,
   generation: generationIdSchema,
@@ -67,6 +73,7 @@ export const findingSchema = z.strictObject({
   path: relativePathSchema,
   symbol: z.string().trim().min(1).max(256).nullable(),
   firstFoundHead: gitShaSchema,
+  externalBinding: externalBindingSchema.optional(),
   trackingRevision: z.number().int().nonnegative().safe(),
   lastRecheckedAt: instantSchema.nullable().default(null),
   feedbackCursor: feedbackCursorSchema.nullable(),
@@ -78,11 +85,14 @@ export const findingSchema = z.strictObject({
 export const validatedRecheckSchema = z.strictObject({
   findingId: findingIdSchema, trackingRevision: z.number().int().nonnegative().safe(), snapshot: snapshotSchema,
   code: codeAssessmentSchema,
-}).refine(({ code }) => code.kind === "unknown" || !("detailsDigest" in code.evidence), "new conclusive rechecks require full source evidence")
+  independentLocalProof: z.literal("local-code-removed").optional(),
+}).refine(({ code, independentLocalProof }) => independentLocalProof === undefined || code.kind === "addressed", "independent local proof requires an addressed verdict").refine(({ code }) => code.kind === "unknown" || !("detailsDigest" in code.evidence), "new conclusive rechecks require full source evidence")
 export type ValidatedRecheck = z.infer<typeof validatedRecheckSchema>
 
 
 export type Finding = z.infer<typeof findingSchema>
+export const isCurrentExternalBinding = (finding: Finding, serviceContextDigest: Sha256 | null): boolean =>
+  finding.externalBinding === undefined || finding.externalBinding.bundleDigest === serviceContextDigest
 
 export const feedbackEventSchema = z.discriminatedUnion("command", [
   z.strictObject({ command: z.enum(["false-positive", "expected", "accept-risk", "defer", "reopen"]), findingId: findingIdSchema,

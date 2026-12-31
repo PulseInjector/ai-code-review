@@ -476,9 +476,9 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       Promise.all([hashProductSources(signal), hashPromptTemplates(signal)]))
     if (modelRecord === null) throw new Error("Review fingerprint requires the configured model identity")
     const fingerprint = {
-      fingerprintVersion: 2 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
+      fingerprintVersion: 3 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
       verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
-      budgetPolicyVersion: "segment-3-budget-v1" as const, effectiveReviewMs: 600_000 as const,
+      budgetPolicyVersion: "segment-8-budget-v1" as const, effectiveReviewMs: 600_000 as const,
     }
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
@@ -528,9 +528,9 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           const startingState = workingState ?? initializeState({ identity: captured!.identity, receipt: backup.stateInput!.receipt, execution: deps.execution })
           const assessed = { ...startingState, findings: startingState.findings.map((finding) => {
             const result = rechecks.find(({ findingId }) => findingId === finding.id)
-            return result ? applyRecheck({ finding, result, closedAt: deps.execution.startedAt }) : finding
+            return result ? applyRecheck({ finding, result, closedAt: deps.execution.startedAt, serviceContextDigest: preparedRun.context.serviceContextDigest }) : finding
           }) }
-          const matches = matchVerifiedFindings({ state: assessed, issues: verifiedCandidates, snapshot: preparedRun.context.snapshot })
+          const matches = matchVerifiedFindings({ state: assessed, issues: verifiedCandidates, snapshot: preparedRun.context.snapshot, serviceContextDigest: preparedRun.context.serviceContextDigest })
           const pendingMatches = matches.pendingMatches.length
           if (outcome.kind === "reviewed") {
             outcome.result.followUp.verifiedCandidates = verifiedCandidates
@@ -567,7 +567,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           if (outcome.kind === "reviewed" && backup.stateInput) {
             const proposal = buildStateProposal({ identity: captured!.identity, execution: deps.execution,
               inputReceipt: backup.stateInput.receipt, prior: backup.stateInput.prior, feedbackDigest: backup.stateInput.feedbackDigest,
-              reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result })
+              reviewFingerprint: outcome.result.scope.reviewFingerprint, serviceContextDigest: preparedRun.context.serviceContextDigest, result: outcome.result })
             outcome.result.followUp.findings = proposal.draft.findings
           }
           terminalOutcome = outcome

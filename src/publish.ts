@@ -57,10 +57,13 @@ function summarize(run: AdmittedRun, identity: ExpectedPublication["identity"]):
     const consequence = truncateSummary(redactFloor(issue.candidate.consequence), 240)
     const rootCause = truncateSummary(redactFloor(issue.candidate.rootCause), 240)
     const verification = truncateSummary(redactFloor(issue.verification.reason), 240)
+    const sourceIds = [...new Set([...(issue.candidate.externalCitations ?? []), ...(issue.verification.externalEvidence ?? [])].map(({ sourceId }) => sourceId))].sort()
+    const external = sourceIds.length === 0 ? "" : "External sources: " + sourceIds.slice(0, 2).join(", ") + (sourceIds.length > 2 ? ", …" : "") + ". "
+    const verificationWithSources = truncateSummary(external + verification.text, 240)
     const { excerpt: _, ...location } = issue.candidate.changeLocation
-    return { ordinal: index + 1, trigger: trigger.text, consequence: consequence.text, rootCause: rootCause.text, verification: verification.text,
+    return { ordinal: index + 1, trigger: trigger.text, consequence: consequence.text, rootCause: rootCause.text, verification: verificationWithSources.text,
       findingId: run.proposal?.draft.findings.find((finding) => finding.path === issue.candidate.changeLocation.path && finding.rootCause === issue.candidate.rootCause)?.id ?? null,
-      location: { kind: "inline", ...location }, summarized: trigger.summarized || consequence.summarized || rootCause.summarized || verification.summarized }
+      location: { kind: "inline", ...location }, summarized: trigger.summarized || consequence.summarized || rootCause.summarized || verification.summarized || verificationWithSources.summarized }
   })
   return {
     status: result.status, snapshot: result.snapshot, execution: { ...run.execution, runUrl: runUrl(identity, run.execution) }, resultDigest: run.proposal?.resultDigest ?? hashJson(result),
@@ -141,7 +144,7 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
       stateProposalSchema.parse(proposal)
       const reduced = buildStateProposal({ identity: run.identity, execution: run.execution,
         inputReceipt: proposal.inputReceipt, prior: proposal.prior, feedbackDigest: proposal.feedbackDigest,
-        reviewFingerprint: proposal.reviewFingerprint, result: run.outcome.result })
+        reviewFingerprint: proposal.reviewFingerprint, result: run.outcome.result, serviceContextDigest: run.serviceContextDigest })
       if (canonicalJson(reduced) !== canonicalJson(proposal)) throw new Error("proposal reduction differs")
     }
     const core = proposal?.draft ?? (previous.kind === "valid" ? coreOf(previous.state) : initializeState({
@@ -152,7 +155,7 @@ export function decidePublish(input: { expected: ExpectedPublication; admitted: 
       openFindingCount: core.findings.filter(({ tracking }) => tracking.state === "open").length,
       sameRun: previous.kind === "valid" && previous.state.lastAttempt.execution.workflowRunId === execution.workflowRunId,
     })
-    const state: CommentState = { schemaVersion: 4, identity: expected.identity, ...core, consecutiveUnconvergedAutoRuns, lastReport, lastAttempt: published,
+    const state: CommentState = { schemaVersion: 5, identity: expected.identity, ...core, consecutiveUnconvergedAutoRuns, lastReport, lastAttempt: published,
       duplicateCommentIds: previous.duplicateIds.slice(0, 20).map((id) => commentIdSchema.parse(id)), additionalDuplicateCount: Math.max(0, previous.duplicateIds.length - 20) }
     const references = new Map(run?.outcome.kind === "reviewed" ? run.outcome.result.issues.map((issue, index) => [index + 1, issue.candidate.changeLocation]) : [])
     const rendered = renderComment(state, references)

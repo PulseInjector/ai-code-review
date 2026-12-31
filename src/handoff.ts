@@ -10,16 +10,17 @@ import { open, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/pr
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
-import { relativePathSchema } from "./contracts"
+import { coversExternalReferences, relativePathSchema } from "./contracts"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema } from "./identity"
 import { BudgetExhaustedError, createBudget, systemClock, withinStage, type ExecutionBudget } from "./budget"
 import { GitHubError, type GitHubReader } from "./github"
 import {
   actionsExecutionSchema, executionSchema, failureCodeSchema, failureSchema, identitySchema, jobResultSchema,
-  prOutcomeSchema, type ActionsExecution, type Execution, type Failure, type JobResult, type PrOutcome,
+  prOutcomeSchema, publicationPrOutcomeSchema, toPublicationReviewResult, type PublicationPrOutcome, type ActionsExecution, type Execution, type Failure, type JobResult, type PrOutcome,
   type PullRequestIdentity,
 } from "./pr-contracts"
-import { checkCitationSourceBytes, publicationReferences, validateReferences, validateChangeAnchor } from "./phase-validation"
+import { checkCitationSourceBytes, publicationReferences, validateReferences, validateChangeAnchor, verifyPublicationExternalReference } from "./phase-validation"
+import { provesIndependentLocalRemoval } from "./rechecks"
 import type { FixedSnapshotEvidence, FixedRepository } from "./github"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import type { Sha256, GitSha } from "./identity"
@@ -65,11 +66,11 @@ export const capturedSnapshotSchema = z.strictObject({
 })
 
 export const reviewResultFileSchema = z.strictObject({
-  schemaVersion: z.literal(4),
+  schemaVersion: z.literal(5),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
-  outcome: prOutcomeSchema,
+  outcome: publicationPrOutcomeSchema,
   backup: backupReceiptSchema,
   proposal: stateProposalSchema.nullable(),
   completedAt: instantSchema,
@@ -82,7 +83,7 @@ export const resultReceiptSchema = z.strictObject({
 })
 
 export const runManifestFileSchema = z.strictObject({
-  schemaVersion: z.literal(4),
+  schemaVersion: z.literal(5),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -131,7 +132,8 @@ export type AdmittedRun = {
   identity: PullRequestIdentity
   execution: ActionsExecution
   captured: { baseSha: GitSha; headSha: GitSha; mergeBaseSha: GitSha | null } | null
-  outcome: PrOutcome
+  outcome: PublicationPrOutcome
+  serviceContextDigest: Sha256 | null
   resultDigest: Sha256
   artifactDigest: Sha256
   proposal: StateProposal | null
@@ -196,12 +198,13 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
       if (result.backup.kind === "unavailable" || canonicalJson(proposal.inputReceipt) !== canonicalJson(result.backup)) fail("artifact-invalid", "proposal receipt differs from the captured comment")
       const reduced = buildStateProposal({ identity: result.identity, execution: result.execution,
         inputReceipt: proposal.inputReceipt, prior: proposal.prior, feedbackDigest: proposal.feedbackDigest,
-        reviewFingerprint: proposal.reviewFingerprint, result: result.outcome.result })
+        reviewFingerprint: proposal.reviewFingerprint, result: result.outcome.result,
+        serviceContextDigest: manifest.fingerprintInput?.serviceContextDigest })
       if (canonicalJson(reduced) !== canonicalJson(proposal)) fail("artifact-invalid", "the proposal does not equal the publisher reduction")
       if (manifest.fingerprintInput === null || createReviewFingerprint(manifest.fingerprintInput) !== proposal.reviewFingerprint ||
         manifest.fingerprintInput.productSourceDigest !== manifest.versions.programHash || manifest.fingerprintInput.sdkVersion !== manifest.versions.sdk ||
         manifest.fingerprintInput.discoverPromptDigest !== manifest.versions.discoverPrompt || manifest.fingerprintInput.verifyPromptDigest !== manifest.versions.verifyPrompt ||
-        manifest.fingerprintInput.budgetPolicyVersion !== "segment-3-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
+        manifest.fingerprintInput.budgetPolicyVersion !== "segment-8-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
         manifest.config === null || canonicalJson(manifest.fingerprintInput.limits) !== canonicalJson(manifest.config.limits) ||
         manifest.routing === null || canonicalJson(manifest.fingerprintInput.routing) !== canonicalJson(manifest.routing)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, routing, and scope")
     }
@@ -268,6 +271,11 @@ const REPLAY_FILES = [
   "runtime-evidence.json", "candidate-identities.json", "prompts.json", "versions.json", "previous-comment.json", "state-proposal.json", "requests.json", "coverage.json",
   "work-plan.json",
 ] as const
+// Model submissions and rendered prompts may quote the service bundle.
+const PINNED_CONTEXT_REPLAY_FILES = new Set<string>([
+  "manifest.json", "input.json", "timing.json", "usage.json", "cleanup.json", "configuration.json",
+  "candidate-identities.json", "versions.json", "previous-comment.json", "coverage.json", "work-plan.json",
+])
 const OMITTIONS_FILE = "artifact-omissions.json"
 
 function failure(code: Failure["code"], message: string): Failure {
@@ -288,10 +296,12 @@ function resultFileFor(input: PrHandoffInput, outcome: PrOutcome): ReviewResultF
     identity: input.identity, execution: input.execution, ...stateInput,
     inputReceipt: stateInput.receipt,
     reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result,
+    serviceContextDigest: input.fingerprintInput?.serviceContextDigest,
   }) : null
   return reviewResultFileSchema.parse({
-    schemaVersion: 4, identity: input.identity, execution: input.execution, captured: input.captured,
-    outcome, backup: input.backup, proposal, completedAt: input.completedAt,
+    schemaVersion: 5, identity: input.identity, execution: input.execution, captured: input.captured,
+    outcome: outcome.kind === "reviewed" ? { ...outcome, result: toPublicationReviewResult(outcome.result) } : outcome,
+    backup: input.backup, proposal, completedAt: input.completedAt,
   })
 }
 
@@ -362,13 +372,14 @@ function within(root: string, target: string): boolean {
   return path === "" || (!path.startsWith(`..${sep}`) && path !== "..")
 }
 
-async function listReplayEntries(replayDirectory: string, assertActive: () => void): Promise<{ entries: ReplayEntry[]; missing: number; excluded: number }> {
+async function listReplayEntries(replayDirectory: string, hasPinnedContext: boolean, assertActive: () => void): Promise<{ entries: ReplayEntry[]; missing: number; excluded: number }> {
   const entries: ReplayEntry[] = []
   let missing = 0
   let excluded = 0
   const root = resolve(replayDirectory)
   for (const name of REPLAY_FILES) {
     assertActive()
+    if (hasPinnedContext && !PINNED_CONTEXT_REPLAY_FILES.has(name)) continue
     const sourcePath = join(root, name)
     let info
     try {
@@ -408,6 +419,7 @@ async function listReplayEntries(replayDirectory: string, assertActive: () => vo
       assertActive()
       const sourcePath = join(directory, entry.name)
       const relativePath = `${prefix}/${entry.name}`
+      if (relativePath === "material/contracts") continue
       const info = await lstat(sourcePath)
       if (info.isSymbolicLink()) {
         excluded += 1
@@ -475,7 +487,11 @@ async function exportReplay(input: PrHandoffInput, out: string, assertActive: ()
   const output = join(out, "replay-export")
   assertActive()
   await mkdir(output, { mode: 0o700 })
-  const { entries, missing, excluded } = await listReplayEntries(replayDirectory, assertActive)
+  const hasPinnedContext = input.fingerprintInput?.serviceContextDigest != null || await lstat(join(replayDirectory, "material", "contracts")).then(() => true, (error) => {
+    if (error.code === "ENOENT") return false
+    throw error
+  })
+  const { entries, missing, excluded } = await listReplayEntries(replayDirectory, hasPinnedContext, assertActive)
   let copiedBytes = 0
   let omittedBytes = 0
   let omittedFiles = 0
@@ -578,7 +594,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       const programHash = await hashProductSources()
       assertActive()
       const manifest = runManifestFileSchema.parse({
-        schemaVersion: 4,
+        schemaVersion: 5,
         identity: input.identity,
         execution: input.execution,
         captured: input.captured,
@@ -763,8 +779,16 @@ function classifyAdmissionError(error: unknown): Admission {
 async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence, budget: ExecutionBudget): Promise<void> {
   if (run.outcome.kind !== "reviewed") return
   try {
-    for (const issue of [...run.outcome.result.issues, ...run.outcome.result.followUp.verifiedCandidates]) {
-      validateChangeAnchor(issue.candidate.changeLocation, { ...evidence, snapshot: run.outcome.result.snapshot })
+    const { result } = run.outcome
+    for (const { candidate, verification } of [...result.issues, ...result.followUp.verifiedCandidates]) {
+      validateChangeAnchor(candidate.changeLocation, { ...evidence, snapshot: result.snapshot })
+      const citations = candidate.externalCitations ?? []
+      const externalEvidence = verification.externalEvidence ?? []
+      if (!coversExternalReferences(citations, externalEvidence)) throw new Error("keep lacks evidence for a discovery service source")
+      for (const reference of [...citations, ...externalEvidence]) {
+        budget.assertRemaining("publish")
+        verifyPublicationExternalReference(reference, evidence.serviceSources)
+      }
     }
     const references = publicationReferences(run.outcome.result)
     const fixedSources = new Map(evidence.sources.map((source) => [JSON.stringify([source.side, source.path]), source.text]))
@@ -774,7 +798,16 @@ async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence
       const text = fixedSources.get(JSON.stringify([ref.side, ref.path]))
       if (text === undefined) throw new Error(`the fixed citation source is absent: ${ref.path}`)
       return text
-    })
+    }, result.snapshot)
+    for (const recheck of result.followUp.rechecks) {
+      if (recheck.independentLocalProof === undefined) continue
+      budget.assertRemaining("publish")
+      const finding = run.proposal?.prior?.findings.find(({ id }) => id === recheck.findingId)
+      if (recheck.code.kind !== "addressed" || finding === undefined) throw new Error("independent local proof requires a prior finding and addressed evidence")
+      const reference = recheck.code.evidence.reference
+      const text = fixedSources.get(JSON.stringify([reference.side, reference.path]))
+      if (text === undefined || !("excerpt" in reference) || !provesIndependentLocalRemoval(finding, reference, text)) throw new Error("fixed head does not prove independent local removal")
+    }
   } catch (error) {
     throw new GitHubError(error instanceof Error ? error.message : "citation validation failed", "citation-invalid")
   }
@@ -881,6 +914,9 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
     if (result.outcome.kind === "reviewed" && manifest.fingerprintInput?.baseRulesDigest !== fixedEvidence.baseRulesDigest) {
       return admissionForFailure("artifact-provenance", "fingerprint rules digest differs from the frozen base rules")
     }
+    if (result.outcome.kind === "reviewed" && manifest.fingerprintInput?.serviceContextDigest !== fixedEvidence.serviceContextDigest) {
+      return admissionForFailure("artifact-provenance", "fingerprint service context digest differs from the frozen base bundle")
+    }
     if (result.outcome.kind === "reviewed") {
       let limits: ReviewLimits
       if (manifest.config?.kind === "base-blob") {
@@ -904,8 +940,12 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
   }
   const provenanceViolation = versionViolation(result, manifest, expected, prompts, actualProgramHash)
   if (provenanceViolation !== null) return admissionForFailure(provenanceViolation.code, provenanceViolation.message)
-  const remainingViolations = validateHandoffRecords(result, manifest)
-  const remainingViolation = remainingViolations[0]
+  let remainingViolation: HandoffViolation | undefined
+  try {
+    [remainingViolation] = validateHandoffRecords(result, manifest)
+  } catch (error) {
+    return classifyAdmissionError(error)
+  }
   if (remainingViolation !== undefined) return admissionForFailure(remainingViolation.code, remainingViolation.message)
 
   if (result.outcome.kind === "reviewed" && fixedEvidence === null) {
@@ -923,6 +963,7 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
     execution: actionsExecution.data,
     captured,
     outcome: result.outcome,
+    serviceContextDigest: fixedEvidence?.serviceContextDigest ?? null,
     resultDigest: result.proposal?.resultDigest ?? resultDigest,
     artifactDigest: resultDigest,
     proposal: result.proposal,

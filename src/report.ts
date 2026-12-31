@@ -56,6 +56,9 @@ export function renderMarkdown(result: ReviewResult | PrReviewResult): string {
       seen.add(key)
       lines.push(reference(evidence), "", sourceBlock(evidence.excerpt), "")
     }
+    const external = [...(candidate.externalCitations ?? []), ...(verification.externalEvidence ?? [])]
+    const labels = [...new Set(external.map(({ sourceId, startLine, endLine }) => escapeMarkdown(sourceId + ":" + startLine + "–" + endLine)))]
+    if (labels.length > 0) lines.push("External evidence: " + labels.slice(0, 3).join(", ") + (labels.length > 3 ? ", …" : "") + ".")
     lines.push("")
   }
   lines.push("## Coverage", "", `Included paths: ${result.coverage.includedPaths.length}.`,

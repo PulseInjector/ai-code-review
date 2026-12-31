@@ -10,7 +10,7 @@ export const scopeFallbackReasonSchema = z.enum([
 export const reviewFingerprintInputSchema = z.strictObject({
   productSourceDigest: digestSchema,
   sdkVersion: z.literal("2.2.7"),
-  fingerprintVersion: z.literal(2),
+  fingerprintVersion: z.literal(3),
   routing: modelRoutingSchema,
   orchestration: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("monolithic") }),
@@ -20,8 +20,9 @@ export const reviewFingerprintInputSchema = z.strictObject({
   discoverPromptDigest: digestSchema,
   verifyPromptDigest: digestSchema,
   baseRulesDigest: digestSchema.nullable(),
+  serviceContextDigest: digestSchema.nullable(),
   limits: z.strictObject({ maxChangedFiles: z.int().nonnegative(), maxPatchBytes: z.int().nonnegative(), maxSnapshotBytes: z.int().nonnegative() }),
-  budgetPolicyVersion: z.literal("segment-3-budget-v1"),
+  budgetPolicyVersion: z.literal("segment-8-budget-v1"),
   effectiveReviewMs: z.literal(600_000),
 })
 export type ReviewFingerprintInput = z.infer<typeof reviewFingerprintInputSchema>

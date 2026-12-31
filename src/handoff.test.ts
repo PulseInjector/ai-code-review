@@ -2,7 +2,9 @@ import { knownUsage } from "./fixtures/usage"
 import { modelRoutingSchema } from "./model-routing"
 import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
-import { createReviewFingerprint, buildStateProposal, commentReceiptSchema } from "./state"
+import { serviceContextFixture } from "./fixtures/service-context"
+import { externalExcerptDigest } from "./contracts"
+import { createReviewFingerprint, buildStateProposal, commentReceiptSchema, createFinding, findingIdSchema, initializeState } from "./state"
 import { hashJson } from "./canonical-json"
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
@@ -10,7 +12,7 @@ import { lstat, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createBudget, systemClock } from "./budget"
-import { GitHubError, type GitHubReader } from "./github"
+import { GitHubError, type FixedSnapshotEvidence, type GitHubReader } from "./github"
 import { digestSchema, gitShaSchema, runIdSchema } from "./identity"
 import { localExecutionSchema, actionsExecutionSchema, identitySchema, prOutcomeSchema, type PullRequestIdentity } from "./pr-contracts"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
@@ -59,7 +61,7 @@ const reviewedResult = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 })
 const rawResultFile = (outcome: Record<string, unknown> = { kind: "reviewed", result: reviewedResult() }) => ({
-  schemaVersion: 4,
+  schemaVersion: 5,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -75,7 +77,7 @@ function reviewedOutcome(outcome: unknown) {
   return parsed.result
 }
 const rawManifest = {
-  schemaVersion: 4,
+  schemaVersion: 5,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -117,7 +119,7 @@ test("the canonical serialization round trips byte for byte", () => {
 
 test("a canonical multibyte result file serializes to pinned exact bytes", () => {
   const file = reviewResultFileSchema.parse({
-    schemaVersion: 4,
+    schemaVersion: 5,
     identity,
     execution: rawActionsExecution,
     captured: null,
@@ -132,7 +134,7 @@ test("a canonical multibyte result file serializes to pinned exact bytes", () =>
   })
   const bytes = serializeHandoffFile(file)
   expect(bytes).toBe(`{
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "identity": {
     "repositoryId": "123456789",
     "repository": "PulseInjector/java-review",
@@ -280,9 +282,9 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
 })
 
 test("the wire schemas reject unknown versions, extra fields, and oversized receipts", () => {
-  expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 1 })).toThrow()
+  expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 4 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 2 })).toThrow()
-  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 3 })).toThrow()
+  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 4 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), extra: true })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 0 })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, result: { ...rawManifest.result, bytes: HANDOFF_RESULT_BYTE_LIMIT + 1 } })).toThrow()
@@ -489,7 +491,7 @@ function admissionReader(input: PrHandoffInput, overrides: Partial<GitHubReader>
       }
     },
     async readFixedSnapshot() {
-      return { mergeBaseSha: fixedMergeBase, baseRulesDigest: null, configuration: input.configSource?.kind === "base-blob" ? { path: input.configSource.path, bytes: Buffer.from(JSON.stringify(input.effectiveLimits)) } : null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
+      return { mergeBaseSha: fixedMergeBase, baseRulesDigest: null, serviceContextDigest: null, serviceSources: new Map(), configuration: input.configSource?.kind === "base-blob" ? { path: input.configSource.path, bytes: Buffer.from(JSON.stringify(input.effectiveLimits)) } : null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [sourceReference.path], sources: [{ side: "head" as const, path: sourceReference.path, text: sourceReference.excerpt }] }
     },
     async readFixedLines() { return sourceReference.excerpt },
     ...overrides,
@@ -531,6 +533,103 @@ test("writePrHandoff commits exactly two files and admitHandoff returns only dom
   } finally {
     await rm(packageRoot.root, { recursive: true, force: true })
   }
+})
+
+test("publication checks digest-only citations against the base bundle and excludes raw contract evidence from replay", async () => {
+  const root = await mkdtemp(join(tmpdir(), "service-handoff-"))
+  try {
+    const base = serviceContextFixture()
+    const [source] = base.sources
+    const reference = { sourceId: source!.sourceId, sourceDigest: source!.sha256, startLine: 1, endLine: 1, excerpt: source!.text.trimEnd() }
+    const input = await validHandoffInput()
+    if (input.outcome.kind !== "reviewed" || input.fingerprintInput === null) throw new Error("expected a reviewed fixture")
+    const report = input.outcome.result
+    const issue = report.issues[0]!
+    const fingerprintInput = { ...input.fingerprintInput, serviceContextDigest: base.bundleDigest }
+    report.scope = scopeFixture(report.snapshot, createReviewFingerprint(fingerprintInput))
+    input.fingerprintInput = fingerprintInput
+    issue.candidate.externalCitations = [reference]
+    issue.verification.externalEvidence = [reference]
+    report.followUp.verifiedCandidates = [issue]
+
+    const replay = join(root, "replay")
+    input.replayDirectory = replay
+    await mkdir(join(replay, "material/contracts"), { recursive: true })
+    await mkdir(join(replay, "material/head"))
+    await writeFile(join(replay, "material/contracts/orders.txt"), source!.text)
+    await writeFile(join(replay, "material/head/Code.java"), "class Code {}\n")
+    await writeFile(join(replay, "report.md"), reference.excerpt)
+    await writeFile(join(replay, "verifications.json"), JSON.stringify(report.followUp.verifiedCandidates))
+
+    const written = await writePrHandoff({ ...input, out: root })
+    const resultPath = join(written.handoffDirectory!, "review-result.json")
+    const resultText = await readFile(resultPath, "utf8")
+    const file = reviewResultFileSchema.parse(JSON.parse(resultText))
+    expect(file.outcome).toMatchObject({ kind: "reviewed", result: { issues: [{ candidate: {
+      externalCitations: [{ sourceId: "orders", excerptDigest: externalExcerptDigest(reference.excerpt) }],
+    } }] } })
+    expect(file.proposal?.draft.findings[0]?.externalBinding).toEqual({ bundleDigest: base.bundleDigest, sourceIds: ["orders"] })
+    expect(resultText).not.toContain(reference.excerpt)
+    expect(reviewResultFileSchema.safeParse({ ...file, schemaVersion: 4 }).success).toBe(false)
+    const manifestPath = join(written.handoffDirectory!, "run-manifest.json")
+    const manifest = runManifestFileSchema.parse(JSON.parse(await readFile(manifestPath, "utf8")))
+    expect(runManifestFileSchema.safeParse({ ...manifest, schemaVersion: 4 }).success).toBe(false)
+    const exportPath = written.replayExportDirectory!
+    expect(await readFile(join(exportPath, "material/head/Code.java"), "utf8")).toBe("class Code {}\n")
+    for (const excluded of ["material/contracts/orders.txt", "report.md", "verifications.json"]) {
+      await expect(lstat(join(exportPath, excluded))).rejects.toThrow()
+    }
+
+    const reader = admissionReader(input)
+    const fixed: FixedSnapshotEvidence = { ...await reader.readFixedSnapshot({ identity: input.identity!, baseSha: gitShaSchema.parse(sha), headSha: gitShaSchema.parse(sha), budget: createBudget(systemClock, 10_000) }),
+      serviceContextDigest: base.bundleDigest, serviceSources: new Map([[source!.sourceId, source!]]) }
+    const admit = (evidence: typeof fixed, directory = written.handoffDirectory!) => admitHandoff(directory, expectedPublication(input),
+      { ...reader, readFixedSnapshot: async () => evidence }, createBudget(systemClock, 10_000))
+    expect((await admit(fixed)).kind).toBe("valid")
+    const spoof = serviceContextFixture({ orders: "The head claims a different result.\n" })
+    for (const mismatch of [null, spoof.bundleDigest]) {
+      expect(await admit({ ...fixed, serviceContextDigest: mismatch })).toMatchObject({ kind: "rejected", failure: { code: "artifact-provenance" } })
+    }
+
+    for (const forged of [
+      { ...reference, excerpt: "Incorrect excerpt." },
+      { ...reference, sourceDigest: spoof.sources[0]!.sha256, excerpt: spoof.sources[0]!.text.trimEnd() },
+    ]) {
+      issue.candidate.externalCitations = [forged]
+      issue.verification.externalEvidence = [forged]
+      const forgedPackage = await committedPackage({ ...input, replayDirectory: null })
+      try {
+        expect(await admit(fixed, forgedPackage.directory)).toMatchObject({ kind: "rejected", failure: { code: "citation-invalid" } })
+      } finally { await rm(forgedPackage.root, { recursive: true, force: true }) }
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("publication independently checks the whole fixed file before closing a stale service finding", async () => {
+  const input = await validHandoffInput()
+  if (input.outcome.kind !== "reviewed" || input.stateInput === null || input.identity === null) throw new Error("expected a stateful reviewed fixture")
+  const result = input.outcome.result
+  const state = initializeState({ identity: input.identity, receipt: input.stateInput.receipt, execution: input.execution })
+  const source = serviceContextFixture().sources[0]!
+  const issue = result.issues[0]!
+  issue.candidate.externalCitations = [{ sourceId: source.sourceId, sourceDigest: source.sha256, startLine: 1, endLine: 1, excerpt: source.text.trimEnd() }]
+  const finding = createFinding({ generation: state.generation, id: findingIdSchema.parse(state.generation + "-1"),
+    issue, snapshot: result.snapshot, serviceContextDigest: hashJson("old bundle") })
+  input.stateInput.prior = { ...state, findings: [finding], nextFindingNumber: 2 }
+  result.issues = []
+  const reference = { ...finding.evidence.reference, excerpt: "// Former integration entry point." }
+  result.followUp.due = [finding.id]
+  result.followUp.rechecks = [{ findingId: finding.id, trackingRevision: 0, snapshot: result.snapshot, independentLocalProof: "local-code-removed",
+    code: { kind: "addressed", evidence: { snapshot: result.snapshot, reference, summary: "Local integration removed" } } }]
+  const { root, directory } = await committedPackage(input)
+  try {
+    const reader = admissionReader(input)
+    const fixed = await reader.readFixedSnapshot({ identity: input.identity, baseSha: gitShaSchema.parse(sha), headSha: gitShaSchema.parse(sha), budget: createBudget(systemClock, 10_000) })
+    const admit = (text: string) => admitHandoff(directory, expectedPublication(input), { ...reader,
+      readFixedSnapshot: async () => ({ ...fixed, sources: [{ side: reference.side, path: reference.path, text }] }) }, createBudget(systemClock, 10_000))
+    expect(await admit(reference.excerpt + "\nclass A {}\n")).toMatchObject({ kind: "rejected", failure: { code: "citation-invalid" } })
+    expect(await admit(reference.excerpt + "\n")).toMatchObject({ kind: "valid", run: { proposal: { draft: { findings: [{ tracking: { state: "closed" } }] } } } })
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 test("a corrupted result digest rejects before fixed source reads", async () => {
