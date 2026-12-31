@@ -159,7 +159,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
               if (checked.merge.incompleteRoles.length || checked.merge.dispositions.some(({ kind }) => kind === "candidate-cap")) terminal = "partial"
             }
             else if (first?.status === "complete") candidates = await validateDiscoveryText(first.text, prompts.phaseValidation, resolve(runDirectory, "material"))
-            if (runtime.status !== "complete") { failureCode = runtime.code; terminal = ["discovery-timeout", "read-budget", "request-budget"].includes(runtime.code) ? "budget-truncated" : "failed" }
+            if (runtime.status !== "complete") { failureCode = runtime.code; terminal = ["discovery-timeout", "read-budget", "request-budget", "step-budget-exhausted"].includes(runtime.code) ? "budget-truncated" : "failed" }
             else if (!hasDiscovery || !runtime.cleanup.hostClosed || runtime.cleanup.forced) { terminal = "failed"; failureCode = "cleanup-failed" }
             else if (runtime.readBudget.exhausted || runtime.readBudget.records.some(({ pending }) => pending)) terminal = "partial"
           }

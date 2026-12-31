@@ -9,7 +9,7 @@ import { runIsolatedWorker } from "./worker-process"
 import { deadlineClock } from "../budget"
 import { runtimeFailure, workerProgressSchema, type RuntimeResult } from "./contracts"
 import type { CodeReference } from "../contracts"
-import { resultToolResponse } from "./test-provider"
+import { resultToolResponse, resultToolsResponse } from "./test-provider"
 import { SPECIALISTS, specialistSessionName } from "../orchestration"
 
 function modelResponse(text: string) {
@@ -68,7 +68,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
   }
 }, 15_000)
 
-for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "late-invalid", "content-filter"] as const) {
+for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "step-submit", "late-invalid", "content-filter"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))
     const material = join(root, "material")
@@ -82,6 +82,15 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
       const choice = z.object({ tool_choice: z.string().optional() }).parse(JSON.parse(requests.at(-1)!)).tool_choice
       if (scenario === "required-choice" && choice !== "required") return modelResponse("Done")
       if (scenario === "step-cap") return choice === "none" ? modelResponse("Step limit reached") : resultToolResponse("read", JSON.stringify({ path: "head/change.txt" }))
+      if (scenario === "step-submit") {
+        const { messages } = JSON.parse(requests.at(-1)!) as { messages: { role: string }[] }
+        if (messages.at(-1)?.role === "assistant") return Response.json({ error: { message: "assistant-prefill rejected" } }, { status: 400 })
+        if (choice === "none") return modelResponse("Done")
+        if (index === 1) return resultToolsResponse([1, 2, 3].map((offset) => ({ name: "read", arguments: JSON.stringify({ path: "head/change.txt", offset }) })))
+        if (index === 10) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], changeLocation: { ...reference, excerpt: "bad" } }] }))
+        if (index === 11) return resultToolResponse("review_submit_discovery", JSON.stringify(valid))
+        return resultToolResponse("read", JSON.stringify({ path: "head/change.txt" }))
+      }
       if (scenario === "prose-only") return modelResponse(json)
       if (scenario === "wrong-phase" && index === 1) return resultToolResponse("review_submit_verification", '{"verifications":[]}')
       if (scenario === "malformed" && index === 1) return resultToolResponse("review_submit_discovery", json + "]}")
@@ -110,7 +119,8 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         runDirectory: root, materialDirectory: material, apiKey: "submission-test-key",
         routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "test-model" } }),
         phaseValidation: { deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
-        prompts: [{ name: "discover", text: "Discover the change through the result tool." }],
+        prompts: [{ name: "discover", text: "Discover the change through the result tool." },
+          ...(scenario === "step-cap" ? [{ name: "verify", text: "Verify the candidates." }] : [])],
       })
       const phase = result.sessions[0]
       if (["conflict", "wrong-phase", "prose-only", "truncated", "step-cap", "late-invalid", "content-filter"].includes(scenario)) {
@@ -122,15 +132,26 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         if (phase?.status !== "complete") throw new Error("expected complete discovery")
         expect(JSON.parse(phase.text)).toEqual(valid)
         expect(phase.outputSubmissions?.records.map((record) => record.status)).toEqual(scenario === "duplicate" ? ["accepted", "accepted"] : scenario === "required-choice" ? ["accepted"] : ["rejected", "accepted"])
-        expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
+        if (scenario !== "step-submit") expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
         expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests.at(-1)!)).tool_choice).toBe("none")
       }
       expect(result.requests.records).toHaveLength(requests.length)
       expect(result.requests.records.every((record) => record.status === 200 && record.outcome === "response")).toBe(true)
       expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests[0]!)).tool_choice).toBe("required")
       if (scenario === "step-cap") {
-        expect(requests).toHaveLength(12)
-        expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests.at(-1)!)).tool_choice).toBe("none")
+        expect(result).toMatchObject({ code: "step-budget-exhausted", acceptedOutputs: [], sessions: [{ name: "discover", code: "step-budget-exhausted" }] })
+        expect(requests).toHaveLength(11)
+        expect(requests.some((body) => body.includes("MAXIMUM STEPS REACHED"))).toBe(false)
+      }
+      if (scenario === "step-submit") {
+        const decoded = requests.map((body) => JSON.parse(body) as { messages: { role: string }[]; tools: { function: { name: string } }[] })
+        expect(requests[2]).not.toContain("Evidence checkpoint")
+        expect(requests[3]).toContain("Evidence checkpoint")
+        expect(decoded[8]?.tools.map(({ function: fn }) => fn.name)).toContain("read")
+        for (const request of decoded.slice(9, 11)) expect(request.tools.map(({ function: fn }) => fn.name)).toEqual(["review_submit_discovery"])
+        expect(decoded.at(-1)?.messages.at(-1)?.role).toBe("user")
+        expect(requests.at(-1)).not.toContain("MAXIMUM STEPS REACHED")
+        expect(result.acceptedOutputs).toHaveLength(1)
       }
       expect(result.cleanup).toEqual({ hostClosed: true, forced: false })
     } finally {

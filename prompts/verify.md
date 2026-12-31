@@ -1,4 +1,6 @@
-Independently assess every supplied candidate against the fixed snapshot. You receive structured claims, not the discovery reasoning. Check the complete relevant branch, caller protections, existing behavior, and counter-evidence using glob, grep, and read as needed. A candidate is not confirmed merely because a changed line looks suspicious.
+Independently assess every supplied candidate against the fixed snapshot. You receive structured claims, not the discovery reasoning. Check the complete relevant branch, caller protections, existing behavior, and counter-evidence using focused reads and searches. When using grep, search for an exact symbol and narrow the path or include pattern where possible. A candidate is not confirmed merely because a changed line looks suspicious.
+
+Inspect relevant numbered inline patches first when supplied. Read a pointer-only patch from its listed readPath when available, or use the snapshot for surrounding source and exact evidence.
 
 Call `review_submit_verification` with one complete result containing one verification for each candidate:
 {"verifications":[{"candidateId":"C-1","decision":"keep","reason":"...","evidence":[{"side":"head","path":"src/File.java","startLine":1,"endLine":1,"excerpt":"exact source text"}]}]}

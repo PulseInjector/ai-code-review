@@ -1864,7 +1864,7 @@ test.each(["verify", "discovery-complete-verification", "discovery-incomplete-ve
   expect(publication.exitCode).toBe(1)
 })
 
-test.each(["verification-timeout", "breaker-open"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
+test.each(["verification-timeout", "breaker-open", "step-budget-exhausted"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
   const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
   const { review, publication } = await partialPublicationJourney(`multi-batch-${code}`, async () => ({ ...completed(candidates, []), status: "timeout", code, error: "second batch stopped",
     sessions: [completed(candidates, []).sessions[0]!, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.slice(0, 4).map(({ id }) => ({ ...keep, candidateId: id })) }), usage: knownUsage(7, 3) }, { name: "verify-1", status: "timeout", code, error: "second batch stopped", usage: { kind: "unknown", reason: "deadline" } }] }))
@@ -1882,5 +1882,23 @@ test("review and publish agree on every recoverable partial exit code", async ()
     const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
     expect(review.exitCode).toBe(expected)
     expect(publication.exitCode).toBe(expected)
+  }
+})
+
+test("publication coverage accepts exact capacities and records each one-entry overflow", () => {
+  const paths = Array.from({ length: 2_000 }, (_, index) => "path-" + index)
+  const exact = {
+    includedPaths: paths, incompletePaths: paths.map((path) => ({ path, reason: "unfinished" as const })),
+    excludedPaths: paths.map((path) => ({ path, reason: "noise" as const, ruleId: "noise.fixture", source: "registry" as const, sourceSha: null })),
+    unverifiedCandidateIds: Array.from({ length: 8 }, (_, index) => "C-" + index),
+    unpublishedCandidateIds: Array.from({ length: 8 }, (_, index) => "U-" + index),
+    notes: Array.from({ length: 128 }, (_, index) => "note " + index),
+  } satisfies Parameters<typeof boundCoverageForPublication>[0]
+  expect(boundCoverageForPublication(exact)).toEqual({ coverage: exact, truncated: false })
+  for (const key of Object.keys(exact) as (keyof typeof exact)[]) {
+    const result = boundCoverageForPublication({ ...exact, [key]: [...exact[key], exact[key][0]] })
+    expect(result.truncated).toBe(true)
+    expect(result.coverage[key]).toHaveLength(exact[key].length)
+    expect(result.coverage.incompletePaths).toContainEqual({ path: "publication/" + key + "/" + (key === "incompletePaths" ? 2 : 1) + "-entries-in-replay", reason: "runtime-limit" })
   }
 })

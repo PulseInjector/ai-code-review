@@ -1,7 +1,35 @@
 import { readFile } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type CodeReference, type Verification } from "./contracts"
+import { codeReferenceSchema, parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type CodeReference, type Verification } from "./contracts"
+import type { PrOutcome } from "./pr-contracts"
 import type { PhaseValidation } from "./runtime/contracts"
+
+export const citedSourceFileBytes = 8 * 1024 * 1024
+export const citedSourceTotalBytes = 16 * 1024 * 1024
+
+type SourceLocation = Pick<CodeReference, "side" | "path">
+export function uniqueCitationSources<T extends SourceLocation>(sources: readonly T[], snapshot: Pick<PhaseValidation["snapshot"], "headSha" | "mergeBaseSha">): T[] {
+  return [...new Map(sources.map((source) => [
+    JSON.stringify([source.side === "head" ? snapshot.headSha : snapshot.mergeBaseSha, source.path]), source,
+  ])).values()]
+}
+
+export function checkCitationSourceBytes(sources: readonly (SourceLocation & { bytes: number })[], snapshot: Pick<PhaseValidation["snapshot"], "headSha" | "mergeBaseSha">): void {
+  let total = 0
+  for (const { bytes, path } of uniqueCitationSources(sources, snapshot)) {
+    if (bytes > citedSourceFileBytes) throw new Error("citation source exceeds per-file read cap: " + path)
+    total += bytes
+    if (total > citedSourceTotalBytes) throw new Error("citation sources exceed aggregate read cap")
+  }
+}
+
+export function publicationReferences(result: Extract<PrOutcome, { kind: "reviewed" }>["result"]): CodeReference[] {
+  return [
+    ...[...result.issues, ...result.followUp.verifiedCandidates].flatMap(({ candidate, verification }) =>
+      [candidate.changeLocation, ...candidate.citations, ...verification.evidence]),
+    ...result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [codeReferenceSchema.parse(code.evidence.reference)]),
+  ]
+}
 
 function within(root: string, target: string): boolean {
   const path = relative(root, target)

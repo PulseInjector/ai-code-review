@@ -157,7 +157,7 @@ const expectRejected = (reduction: ReviewReduction, code: Failure["code"], patte
 
 const recoverableCodes: ReadonlySet<Failure["code"]> = new Set([
   "breaker-open",
-  "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
+  "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout", "step-budget-exhausted",
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
 
@@ -184,7 +184,7 @@ test("trigger kinds stay isolated between local and Actions executions", () => {
 })
 
 test("the failure code enum is closed and the failure record is bounded", () => {
-  expect(failureCodeSchema.options).toHaveLength(41)
+  expect(failureCodeSchema.options).toHaveLength(42)
   expect(failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_000) }).message).toHaveLength(2_000)
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "input", message: "x".repeat(2_001) })).toThrow()
   expect(() => failureSchema.parse({ code: "input-invalid", stage: "report", message: "x" })).toThrow()

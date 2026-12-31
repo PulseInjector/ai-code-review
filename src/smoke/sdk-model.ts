@@ -16,7 +16,6 @@ try {
     materialDirectory,
     runDirectory,
     timeoutMs: 60_000,
-    readLimits: { perToolBytes: 32 * 1024, totalBytes: 512 * 1024, maxLines: 100 },
     prompts: [{ name: "smoke", text: "Reply with the single word OK. Do not use tools." }],
   })
   if (result.status !== "complete") throw new Error(result.error ?? `SDK model smoke ended with ${result.status}`)

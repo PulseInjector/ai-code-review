@@ -398,3 +398,54 @@ for (const action of ["delete", "modify", "rename-again"] as const) {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 }
+
+test("32 MiB admits the exact 2,000-file snapshot while 8 MiB reports omitted support", async () => {
+  const { root, repo } = await repository()
+  const limits = { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }
+  try {
+    await mkdir(join(repo, "src"))
+    for (let start = 0; start < 2_000; start += 100) {
+      await Promise.all(Array.from({ length: 100 }, (_, offset) => {
+        const id = String(start + offset).padStart(4, "0")
+        return writeFile(join(repo, "src", id + ".txt"), (id + "\n").padEnd(3_071, "a") + "\n")
+      }))
+    }
+    const base = commit(repo, "base")
+    await writeFile(join(repo, "src/1999.txt"), "changed\n".padEnd(3_071, "b") + "\n")
+    const input = { repo, base, head: commit(repo, "same size change") }
+    const full = (await analyzeContext(input)).manifest
+    const partial = (await analyzeContext(input, limits)).manifest
+    const snapshotBytes = (manifest: typeof full) => manifest.files.filter(({ included }) => included).reduce((sum, file) => sum + file.bytes, 0)
+    expect(full.limits.maxSnapshotBytes).toBe(33_554_432)
+    expect(full.status).toBe("complete")
+    expect(full.coverage.incompletePaths).toEqual([])
+    expect(snapshotBytes(full)).toBe(12_288_000)
+    expect(partial.status).toBe("partial")
+    expect(partial.coverage.incompletePaths).toHaveLength(635)
+    expect(partial.coverage.incompletePaths.every(({ reason }) => reason === "snapshot-limit")).toBe(true)
+    expect(snapshotBytes(partial)).toBe(8_386_560)
+    for (const manifest of [full, partial]) expect(manifest.changes[0]).toMatchObject({ newPath: "src/1999.txt", included: true })
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
+test("tight snapshots favor supporting code that calls a changed symbol", async () => {
+  const { root, repo } = await repository()
+  try {
+    await mkdir(join(repo, "src"))
+    await mkdir(join(repo, "integration"))
+    const changedPath = "src/core.ts", supportPath = "integration/entry.ts"
+    const original = "export function computeInvoice() { return 1; }\n"
+    const supporting = "export const total = computeInvoice();\n"
+    await writeFile(join(repo, changedPath), original)
+    await writeFile(join(repo, supportPath), supporting)
+    await writeFile(join(repo, "src/aaa.ts"), "export const irrelevant = true;\n")
+    const base = commit(repo, "base")
+    await writeFile(join(repo, changedPath), original.replace("return 1", "return 2"))
+    const head = commit(repo, "change")
+    const { manifest } = await analyzeContext({ repo, base, head }, {
+      maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 2 * (original.length + supporting.length),
+    })
+    expect(manifest.coverage.includedPaths).toEqual([supportPath, changedPath])
+    expect(manifest.coverage.incompletePaths).toContainEqual({ path: "src/aaa.ts", reason: "snapshot-limit" })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

@@ -2,6 +2,7 @@ import { specialistSessionNameSchema } from "../orchestration"
 import { Plugin } from "@opencode/plugin"
 import { z } from "zod"
 import type { SessionMessageInfo } from "@opencode/client"
+import type { SessionContext } from "@opencode/plugin/promise/session"
 import { discoveryOutputSchema, verificationOutputSchema, type Candidate } from "../contracts"
 import { validateDiscoveryValue, validateVerificationValue } from "../phase-validation"
 import type { OutputSubmissionTrace, PhaseValidation } from "./contracts"
@@ -20,8 +21,28 @@ const definitions = {
 
 export type ReviewPhase = { name: "discover" } | { name: "verify"; candidates: Candidate[] }
   | { name: "recheck"; due: Finding[]; snapshot: Snapshot }
-type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText> }
+type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText>; maxSteps: 6 | 12 }
+type SessionBinding = Binding & { completedToolRounds: number; checkpointReached: boolean; submitOnly: boolean; submitted: boolean }
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
+
+const wrapUpPrefix = "CRITICAL - MAXIMUM STEPS REACHED\n\nThe maximum number of steps allowed for this task has been reached."
+const isWrapUp = (text: string) => text.startsWith(wrapUpPrefix)
+const wireMessageSchema = z.looseObject({ role: z.string(), content: z.union([z.string(), z.array(z.looseObject({ text: z.string().optional() }))]).nullish() })
+
+function completedRounds(messages: SessionContext["messages"]): number {
+  const completed = new Set<string>()
+  let round: { messageId: string; pending: Set<string> } | undefined
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      round = message.id ? { messageId: message.id, pending: new Set(message.content.flatMap((part) => part.type === "tool-call" ? [part.id] : [])) } : undefined
+      if (round?.pending.size === 0) round = undefined
+    } else if (message.role !== "tool") round = undefined
+    if (!round || (message.role !== "assistant" && message.role !== "tool")) continue
+    for (const part of message.content) if (part.type === "tool-result") round.pending.delete(part.id)
+    if (!round.pending.size) completed.add(round.messageId)
+  }
+  return completed.size
+}
 
 export function reviewOutputTool(name: string): string | undefined {
   return name.startsWith("recheck-") ? definitions.recheck.name : name.startsWith("verify") ? definitions.verify.name
@@ -29,9 +50,10 @@ export function reviewOutputTool(name: string): string | undefined {
 }
 
 export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string; onChange?: () => void }) {
-  const bindings = new Map<string, Binding & { submitted: boolean }>()
+  const bindings = new Map<string, SessionBinding>()
   const acceptedOutputs: NonNullable<RuntimeResult["acceptedOutputs"]> = []
   const failures = new Map<string, string>()
+  const stops = new Map<string, "step-budget-exhausted">()
   let capped = false
   const plugin = Plugin.define({
     id: "review.structured-output",
@@ -89,21 +111,55 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
           })
         }
       })
+      const registrations = [registration]
       try {
+        registrations.push(await ctx.session.hook("context", (event) => {
+          const binding = bindings.get(event.sessionID)
+          if (!binding || binding.submitted) return
+          const last = event.messages.at(-1)
+          if (last?.role === "assistant" && !last.id && last.content.some((part) => part.type === "text" && isWrapUp(part.text))) return
+          const activeTool = definitions[binding.phase.name].name
+          const checkpointRound = binding.maxSteps === 12 ? 3 : 2
+          // The SDK reserves physical turn six for closing. Leave two tool turns for submission.
+          const submitRound = binding.maxSteps === 12 ? 9 : 3
+          binding.completedToolRounds = Math.max(binding.completedToolRounds, completedRounds(event.messages))
+          binding.checkpointReached ||= binding.completedToolRounds >= checkpointRound
+          binding.submitOnly ||= binding.completedToolRounds >= submitRound
+          if (binding.submitOnly) {
+            for (const name of Object.keys(event.tools)) if (name !== activeTool) delete event.tools[name]
+            event.messages.push({ role: "user", content: [{ type: "text", text: "Submit now with " + activeTool + " using the exact evidence already gathered. If the submission is rejected, correct the arguments and resubmit." }] })
+          } else if (binding.checkpointReached && binding.completedToolRounds === checkpointRound) {
+            event.messages.push({ role: "user", content: [{ type: "text", text: "Evidence checkpoint. Prepare your " + activeTool + " submission using exact excerpts from evidence already gathered. Use remaining reads only to resolve missing evidence." }] })
+          }
+        }))
         const requestHook = await ctx.session.hook("http.request", async (event) => {
           const binding = bindings.get(event.sessionID)
           if (event.kind !== "primary" || !binding) return
           const body = z.looseObject({ tools: z.array(z.unknown()).optional(), tool_choice: z.unknown().optional() }).parse(await event.request.clone().json())
-          if (!body.tools?.length || body.tool_choice === "none") return
+          if (body.tool_choice === "none" && Array.isArray(body.messages)) {
+            const last = wireMessageSchema.safeParse(body.messages.at(-1))
+            const content = last.data?.content
+            const text = typeof content === "string" ? content : content?.map((part) => part.text ?? "").join("")
+            if (last.data?.role !== "assistant" || !text || !isWrapUp(text)) return
+            if (!binding.submitted) {
+              stops.set(event.sessionID, "step-budget-exhausted")
+              throw new Error("The review step budget ended before a valid submission.")
+            }
+            body.messages[body.messages.length - 1] = { role: "user", content: "The review result was accepted. End the turn with a short acknowledgement." }
+          } else {
+            if (!body.tools?.length || body.tool_choice === "none") return
+            body.tool_choice = binding.submitted ? "none" : "required"
+          }
           const headers = new Headers(event.request.headers)
           headers.delete("content-length")
           event.request = new Request(event.request, {
-            headers, body: JSON.stringify({ ...body, tool_choice: binding.submitted ? "none" : "required" }),
+            headers, body: JSON.stringify(body),
           })
         })
-        return async () => { await Promise.all([registration.dispose(), requestHook.dispose()]) }
+        registrations.push(requestHook)
+        return async () => { await Promise.all(registrations.map((entry) => entry.dispose())) }
       } catch (error) {
-        await registration.dispose()
+        await Promise.all(registrations.map((entry) => entry.dispose()))
         throw error
       }
     },
@@ -112,8 +168,9 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
     plugin,
     evidence: () => ({ acceptedOutputs: [...acceptedOutputs], acceptedOutputsCapped: capped }),
     failures,
+    stops,
     bind(sessionID: string, binding: Binding): () => void {
-      bindings.set(sessionID, { ...binding, submitted: false })
+      bindings.set(sessionID, { ...binding, completedToolRounds: 0, checkpointReached: false, submitOnly: false, submitted: false })
       return () => { bindings.delete(sessionID) }
     },
   }

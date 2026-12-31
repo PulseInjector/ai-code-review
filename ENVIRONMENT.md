@@ -9,6 +9,8 @@
 
 The project uses the pinned OpenCode SDK and its embedded host API. A separately installed OpenCode CLI is not required.
 
+Discovery prompts are limited to 65,536 UTF-8 bytes, including specialist instructions. Numbered patches are inlined up to 40,960 bytes, and oversized patches use read pointers. Verification uses a 24,576-byte base prompt and allows at most 262,144 bytes after candidate substitution. Tool reads default to 200 lines and allow up to 250, and grep and glob each allow up to 100 results. Exact repeats can return pointers to prior complete output and still count toward the read allowance.
+
 The review runtime disables model HTTP redirects, optional title generation,
 and background compaction. A logical model call can make at most three wire
 attempts. Only transient failures can retry. Retries wait 1,000 ms and
@@ -28,6 +30,8 @@ session settles successfully. Response headers never close it. Cancellation of
 the probe's session, request, or body reopens the route with a fresh cooldown.
 Open routes reject sends without consuming a wire attempt. Other CLI processes
 start with independent closed breakers.
+
+Near the session step limit, the reviewer limits tools to the active submission tool. When the limit ends without a valid submission, the session reports `step-budget-exhausted`. Verification batches that finished can still contribute to a partial result.
 
 Validated structured output is saved at acceptance. A phase timeout can retain
 that output for remaining verification or a partial report. The session remains
@@ -150,7 +154,7 @@ bun run review -- --repo /path/to/repo --base <revision> --head <revision> --out
 
 `--repo` defaults to the current directory, and `--head` defaults to `HEAD`. `--base` is required. Omitted `--out` allocates a new private path under `<history-root>/runs/<YYYYMMDDTHHMMSSZ>-<shortRunId>`. The managed parent uses `0700`, rejects symlinks, and stays outside Git checkouts. An explicit output path keeps the existing new-directory and parent-directory requirements.
 
-The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
+The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 32 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
 
 PR reviews also record the selected discovery range, review fingerprint, fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
 

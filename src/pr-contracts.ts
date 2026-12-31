@@ -54,7 +54,7 @@ export const failureCodeSchema = z.enum([
   "breaker-open", "input-invalid", "github-auth", "github-forbidden", "github-not-found", "github-rate-limit", "github-unavailable",
   "snapshot-fetch", "config-invalid", "isolation-rejected", "prepare-timeout", "runtime-init", "model-auth", "model-config",
   "model-refusal", "model-format", "citation-invalid", "candidate-set-invalid", "retry-exhausted", "acceptance-unknown",
-  "discovery-timeout", "verification-timeout", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
+  "discovery-timeout", "verification-timeout", "step-budget-exhausted", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
   "artifact-missing", "artifact-invalid", "identity-mismatch", "attempt-mismatch", "artifact-provenance",
   "comment-state-invalid", "comment-list-limit", "comment-capacity", "comment-write", "comment-write-unknown", "postcheck-unavailable",
   "writer-context-required", "writer-attempt-inactive", "feedback-unavailable",
@@ -139,7 +139,7 @@ export const phaseCheckpointSchema = z.discriminatedUnion("kind", [
 export type PhaseCheckpoint = z.infer<typeof phaseCheckpointSchema>
 
 export const recoverableFailureCodes = new Set<Failure["code"]>([
-  "breaker-open", "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
+  "breaker-open", "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout", "step-budget-exhausted",
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
 

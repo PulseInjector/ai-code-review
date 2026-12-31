@@ -940,6 +940,27 @@ test("fixed snapshot evidence validates ancestry, base rules, and admitted paths
   } finally { await fixture.dispose() }
 })
 
+test("fixed snapshot reads keep rules and configuration outside the citation allowance", async () => {
+  const fileBytes = 8 * 1024 * 1024
+  const fixture = await repositoryFixture({ files: {
+    "src/one.txt": "a".repeat(fileBytes), "src/two.txt": "b".repeat(fileBytes),
+    "src/extra.txt": "c", "src/oversized.txt": "x".repeat(fileBytes + 1), "REVIEW.md": "base rules\n",
+    "review.config.json": '{"maxChangedFiles":50,"maxPatchBytes":262144,"maxSnapshotBytes":33554432}\n',
+  }, headFiles: { "src/extra.txt": "d" } })
+  try {
+    const adapter = reader({ origin: fixture.origin })
+    const base = { identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), configurationPath: "review.config.json" }
+    const one = { path: "src/one.txt", side: "head" } as const
+    const two = { path: "src/two.txt", side: "merge-base" } as const
+    const result = await adapter.readFixedSnapshot({ ...base, sources: [one, two, one], budget: budget() })
+    expect(result.sources.map(({ text }) => text.length)).toEqual([fileBytes, fileBytes, fileBytes])
+    expect(result.configuration?.path).toBe("review.config.json")
+    expect(result.baseRulesDigest).not.toBeNull()
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [one, two, { ...one, path: "src/extra.txt" }], budget: budget() }), "citation-invalid")
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [{ ...one, path: "src/oversized.txt" }], budget: budget() }), "citation-invalid")
+  } finally { await fixture.dispose() }
+}, 30_000)
+
 const actionsEnv = (eventPath: string, overrides: Record<string, string> = {}): NodeJS.ProcessEnv => ({
   GITHUB_REPOSITORY: "PulseInjector/java-review",
   GITHUB_REPOSITORY_ID: "123456789",

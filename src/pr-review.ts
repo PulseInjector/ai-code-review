@@ -1,3 +1,4 @@
+import { checkCitationSourceBytes, publicationReferences } from "./phase-validation"
 import { modelRoutingSchema, type ModelRouting } from "./model-routing"
 import { redactFloor } from "./redact"
 import { applyFeedback, applyRecheck, buildStateProposal, coreOf, initializeState, matchVerifiedFindings } from "./state"
@@ -548,6 +549,19 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
                 ...(unknown.length === 0 ? [] : [`Old findings have inconclusive rechecks: ${unknown.map(({ findingId }) => findingId).join(", ")}.`]),
                 ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates have unresolved root-cause matches.`]),
               ].slice(0, 128) }).coverage } })
+          }
+          if (outcome.kind === "reviewed") {
+            const sizes = new Map(preparedRun.context.files.filter(({ included }) => included)
+              .map(({ side, path, bytes }) => [JSON.stringify([side, path]), bytes]))
+            try {
+              checkCitationSourceBytes(publicationReferences(outcome.result).map(({ side, path }) => {
+                const bytes = sizes.get(JSON.stringify([side, path]))
+                if (bytes === undefined) throw new Error("citation source is absent from prepared material: " + path)
+                return { side, path, bytes }
+              }), preparedRun.context.snapshot)
+            } catch (error) {
+              outcome = { kind: "failed", snapshot: preparedRun.context.snapshot, failure: { code: "citation-invalid", stage: "verification", message: boundedMessage(error) } }
+            }
           }
           outcome = scrubOutcome(outcome)
           if (outcome.kind === "reviewed" && backup.stateInput) {

@@ -79,7 +79,7 @@ try {
   git(["switch", "--quiet", "--detach", commits.baseSha])
   const caller = join(repo, "src/example/OrderSummary.java")
   const original = await readFile(caller, "utf8")
-  await writeFile(caller, `${original}\n/*${" ".repeat(8 * 1024 * 1024)}*/\n`)
+  await writeFile(caller, `${original}\n/*${" ".repeat(32 * 1024 * 1024)}*/\n`)
   git(["add", "src/example/OrderSummary.java"])
   git(["-c", "user.name=Review Acceptance", "-c", "user.email=acceptance@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "test oversized supporting caller"])
   const incompleteBase = git(["rev-parse", "HEAD"])

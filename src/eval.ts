@@ -965,6 +965,7 @@ export async function runEvaluation(
             "verification-timeout",
             "read-budget",
             "request-budget",
+            "step-budget-exhausted",
             "prepare-timeout"
           ].includes(run.failure?.failure.code ?? "")
           const replay = Object.fromEntries(

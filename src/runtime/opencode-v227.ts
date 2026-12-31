@@ -1,3 +1,4 @@
+import { verificationBatchBytes } from "../prompt-limits"
 import { hashText } from "../canonical-json"
 import { canonicalizeCandidates, discoveryOutputSchema } from "../contracts"
 import { createMetering } from "./metering"
@@ -8,7 +9,7 @@ import { OpenCode } from "@opencode/sdk"
 import type { SessionMessageInfo } from "@opencode/client"
 import { withinDeadline } from "../budget"
 import { canStartBatch, requestLimits } from "../budget-policy"
-import { batchesOfFour, validateRecheckValue } from "../rechecks"
+import { batchesOfFour, canContinueRecheckBatches, validateRecheckValue } from "../rechecks"
 import type { Sha256 } from "../identity"
 import type { Failure } from "../pr-contracts"
 import { recoverableFailureCodes } from "../pr-contracts"
@@ -238,7 +239,7 @@ async function runSession(options: {
     error: "runtime stopped before the session settled", code: interruptedCode(), usage: unsettledUsage("runtime stopped before the session settled"),
   })
   try {
-    if (options.reviewPhase) releaseOutput = options.reviewOutput.bind(sessionID, { phase: options.reviewPhase, signal, deadlineEpochMs: phase.deadlineEpochMs, promptDigest: hashText(prompt.text) })
+    if (options.reviewPhase) releaseOutput = options.reviewOutput.bind(sessionID, { phase: options.reviewPhase, signal, deadlineEpochMs: phase.deadlineEpochMs, promptDigest: hashText(prompt.text), maxSteps: options.maxSteps })
     if (signal.aborted) onAbort()
     if (interruptRequested) return interruptedResult()
     // The baseline read happens before submission, so recovery can tell a new user message from
@@ -275,6 +276,8 @@ async function runSession(options: {
         if (completed.assistants.some((assistant) => assistant.finish === "content-filter")) {
           return { name: prompt.name, sessionID, status: "failed", error: "the model stopped on the provider content filter", code: "model-refusal", usage, steps, outputSubmissions }
         }
+        const outputStop = options.reviewOutput.stops.get(sessionID)
+        if (outputStop) return { name: prompt.name, sessionID, status: "failed", code: outputStop, error: "The review step budget ended before a valid submission.", usage, steps, outputSubmissions }
         if (terminalError || idle.outcome !== "succeeded") {
           const code = sessionFailureCode(terminalError, policy, sessionID)
           if (terminalError?.type === "provider.timeout" || terminalError?.type === "provider.transport" || code === stageTimeoutCode(phase.phase)) usage = unsettledUsage("the interrupted request did not settle provider usage")
@@ -435,6 +438,12 @@ export async function runRuntime(
         return undefined
       }
       const kind = reviewPhase?.name === "discover" ? "discovery" : "verification"
+      if (reviewPhase?.name === "verify" && Buffer.byteLength(prompt.text) > verificationBatchBytes) {
+        const result = { name: prompt.name, status: "failed", code: "request-budget",
+          error: "rendered verification batch exceeds the serialized prompt byte limit", usage: unknownUsage("verification did not start") } as const
+        sessions.push(result)
+        return result
+      }
       const activeDeadline = Math.min(deadline, input.phaseDeadlines.analysisStopEpochMs,
         batch ? Date.now() + limits.batchMs : deadline)
       const phase: PhaseState = { phase: kind, deadlineEpochMs: activeDeadline }
@@ -504,7 +513,7 @@ export async function runRuntime(
         const name = `recheck-${oldIndex++}`
         const result = await runPhase({ name, text: `${input.recheck!.prompt}\n\n${JSON.stringify({ snapshot: input.recheck!.snapshot, findings: due })}` },
           { name: "recheck", due, snapshot: input.recheck!.snapshot }, deadline, true)
-        if (!result || result.status !== "complete" && !["verification-timeout", "read-budget", "request-budget"].includes(result.code)) break
+        if (!result || result.status !== "complete" && !canContinueRecheckBatches(result.code)) break
       }
     }
     await runOld(input.phaseDeadlines.recheckEpochMs ?? input.phaseDeadlines.analysisStopEpochMs)
@@ -537,7 +546,7 @@ export async function runRuntime(
           const result = slot.status === "fulfilled" ? slot.value : undefined
           const acceptedText = acceptedPhaseText(result, outputEvidence())
           if (acceptedText) observations.push({ kind: "complete", role: job.role, candidates: await validateDiscoveryText(acceptedText, validation, input.materialDirectory) })
-          else observations.push({ kind: "incomplete", role: job.role, cause: !result ? "not-started" : result.status !== "complete" && result.code === "request-budget" ? "request-limit" : result.status === "timeout" ? "timeout" : "invalid-output", message: result && result.status !== "complete" ? result.error : "specialist did not return a result" })
+          else observations.push({ kind: "incomplete", role: job.role, cause: !result ? "not-started" : result.status !== "complete" && ["request-budget", "step-budget-exhausted"].includes(result.code) ? "request-limit" : result.status === "timeout" ? "timeout" : "invalid-output", message: result && result.status !== "complete" ? result.error : "specialist did not return a result" })
         }
         const merge = mergeDiscovery({ snapshot: group.snapshot, planned: group.plan, observations })
         discoveryIdentities = merge.identities

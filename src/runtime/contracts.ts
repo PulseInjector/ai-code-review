@@ -83,7 +83,9 @@ export const emptyRequestLedger = (): RequestLedger => ({ records: [], capped: f
 export const readLimitsSchema = z.strictObject({
   perToolBytes: z.int().min(256).max(32 * 1024).default(32 * 1024),
   totalBytes: z.int().min(256).max(512 * 1024).default(512 * 1024),
-  maxLines: z.int().min(1).max(100).default(100),
+  readLines: z.int().min(1).max(250).default(200),
+  grepMatches: z.int().min(1).max(100).default(100),
+  globMatches: z.int().min(1).max(100).default(100),
 })
 export const promptSchema = z.strictObject({ name: z.string().refine((value) => ["discover", "verify", "smoke"].includes(value), "unsupported worker prompt"), text: z.string().min(1).max(256 * 1024) })
 export const phaseValidationSchema = z.strictObject({

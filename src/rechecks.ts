@@ -3,6 +3,7 @@ import { codeReferenceSchema, snapshotSchema, verifiedIssueSchema, type Snapshot
 import { findingIdSchema, findingSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 import { canonicalJson, compareInstants } from "./canonical-json"
 import { validateReferences } from "./phase-validation"
+import type { Failure } from "./pr-contracts"
 import type { PhaseValidation } from "./runtime/contracts"
 import { readFile } from "node:fs/promises"
 import { resolve } from "node:path"
@@ -36,6 +37,10 @@ export function planDueFindings(findings: readonly Finding[], touchedPaths: read
     Number(left.code.kind === "addressed") - Number(right.code.kind === "addressed") ||
     (left.lastRecheckedAt === null ? right.lastRecheckedAt === null ? 0 : -1 : right.lastRecheckedAt === null ? 1 : compareInstants(left.lastRecheckedAt, right.lastRecheckedAt)) ||
     Number(left.id.slice(left.id.lastIndexOf("-") + 1)) - Number(right.id.slice(right.id.lastIndexOf("-") + 1)))
+}
+
+export function canContinueRecheckBatches(code: Failure["code"]): boolean {
+  return ["verification-timeout", "read-budget", "request-budget", "step-budget-exhausted"].includes(code)
 }
 
 export function batchesOfFour<T>(values: readonly T[]): T[][] {

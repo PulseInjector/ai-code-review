@@ -10,7 +10,7 @@ import { open, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/pr
 import { dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { z } from "zod"
-import { codeReferenceSchema, relativePathSchema } from "./contracts"
+import { relativePathSchema } from "./contracts"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema } from "./identity"
 import { BudgetExhaustedError, createBudget, systemClock, withinStage, type ExecutionBudget } from "./budget"
 import { GitHubError, type GitHubReader } from "./github"
@@ -19,8 +19,7 @@ import {
   prOutcomeSchema, type ActionsExecution, type Execution, type Failure, type JobResult, type PrOutcome,
   type PullRequestIdentity,
 } from "./pr-contracts"
-import { validateReferences, validateChangeAnchor } from "./phase-validation"
-import type { CodeReference } from "./contracts"
+import { checkCitationSourceBytes, publicationReferences, validateReferences, validateChangeAnchor } from "./phase-validation"
 import type { FixedSnapshotEvidence, FixedRepository } from "./github"
 import { hashProductSources, hashPromptTemplates } from "./product-identity"
 import type { Sha256, GitSha } from "./identity"
@@ -761,25 +760,20 @@ function classifyAdmissionError(error: unknown): Admission {
   return admissionForFailure("artifact-invalid", error instanceof Error ? error.message : "the handoff could not be read")
 }
 
-function runReferences(outcome: PrOutcome): CodeReference[] {
-  return outcome.kind === "reviewed" ? [
-    ...outcome.result.issues.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
-    ...outcome.result.followUp.verifiedCandidates.flatMap((issue) => [issue.candidate.changeLocation, ...issue.candidate.citations, ...issue.verification.evidence]),
-    ...outcome.result.followUp.rechecks.flatMap(({ code }) => code.kind === "unknown" ? [] : [codeReferenceSchema.parse(code.evidence.reference)]),
-  ] : []
-}
-
 async function verifyCitations(run: AdmittedRun, evidence: FixedSnapshotEvidence, budget: ExecutionBudget): Promise<void> {
   if (run.outcome.kind !== "reviewed") return
   try {
     for (const issue of [...run.outcome.result.issues, ...run.outcome.result.followUp.verifiedCandidates]) {
       validateChangeAnchor(issue.candidate.changeLocation, { ...evidence, snapshot: run.outcome.result.snapshot })
     }
-    await validateReferences(runReferences(run.outcome), async (ref) => {
+    const references = publicationReferences(run.outcome.result)
+    const fixedSources = new Map(evidence.sources.map((source) => [JSON.stringify([source.side, source.path]), source.text]))
+    checkCitationSourceBytes(evidence.sources.map(({ side, path, text }) => ({ side, path, bytes: Buffer.byteLength(text) })), run.outcome.result.snapshot)
+    await validateReferences(references, async (ref) => {
       budget.assertRemaining("publish")
-      const file = evidence.sources.find((source) => source.side === ref.side && source.path === ref.path)
-      if (file === undefined) throw new Error(`the fixed citation source is absent: ${ref.path}`)
-      return file.text
+      const text = fixedSources.get(JSON.stringify([ref.side, ref.path]))
+      if (text === undefined) throw new Error(`the fixed citation source is absent: ${ref.path}`)
+      return text
     })
   } catch (error) {
     throw new GitHubError(error instanceof Error ? error.message : "citation validation failed", "citation-invalid")
@@ -874,7 +868,7 @@ export async function admitHandoff(directory: string, expected: ExpectedPublicat
         headSha: manifest.captured.headSha,
         ...(result.proposal === null ? {} : { discoveryFromSha: gitShaSchema.parse(result.proposal.scope.fromSha) }),
         ...(manifest.config?.kind === "base-blob" ? { configurationPath: manifest.config.path } : {}),
-        sources: runReferences(result.outcome).map(({ side, path }) => ({ side, path })),
+        sources: (result.outcome.kind === "reviewed" ? publicationReferences(result.outcome.result) : []).map(({ side, path }) => ({ side, path })),
         budget,
         stage: "publish",
       })

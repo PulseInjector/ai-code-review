@@ -1,3 +1,4 @@
+import { loadReviewLimits } from "./context"
 import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
@@ -234,7 +235,8 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   const programHash = await hashProductSources()
   const prompts = await hashPromptTemplates()
   const configDigest = hashText(await readFile(new URL("../review.config.json", import.meta.url), "utf8"))
-  const fingerprintInput = fingerprintFixture({ productSourceDigest: programHash, discoverPromptDigest: prompts.discoverPrompt, verifyPromptDigest: prompts.verifyPrompt, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1" } }) })
+  const limits = await loadReviewLimits()
+  const fingerprintInput = fingerprintFixture({ limits, productSourceDigest: programHash, discoverPromptDigest: prompts.discoverPrompt, verifyPromptDigest: prompts.verifyPrompt, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1" } }) })
   const raw = reviewed(ex, outcomeKind === "partial" || outcomeKind === "partial-timeout" ? "partial" : "complete")
   if (raw.kind !== "reviewed") throw new Error("fixture needs a usable result")
   if (outcomeKind === "partial-timeout") raw.result.stageErrors.push({ code: "verification-timeout", stage: "verification", message: "verification exceeded its deadline" })
@@ -252,7 +254,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   let packageDirectory = join(directory, "missing")
   if (outcomeKind !== "missing") {
     const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
-      backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "fake" } }),
+      backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: limits, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "fake" } }),
       artifactName: null, replayArtifactName: null, completedAt, replayDirectory: null, productCommit })
     if (written.handoffDirectory === null) throw new Error(`handoff fixture failed: ${canonicalJson(written)}`)
     packageDirectory = written.handoffDirectory

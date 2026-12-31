@@ -25,7 +25,7 @@ describe("controlled model runtime", () => {
   })
   test("limits UTF-8 output by whole lines and includes a truncation marker", () => {
     const budget = emptyReadBudget()
-    const limits = { perToolBytes: 256, totalBytes: 512, maxLines: 100 }
+    const limits = { perToolBytes: 256, totalBytes: 512, readLines: 200, grepMatches: 50, globMatches: 50 }
     const output = applyReadBudget(`header\n${"界".repeat(100)}\nsecond line\n`, limits, budget)
     expect(Buffer.byteLength(output)).toBeLessThanOrEqual(256)
     expect(output).toContain("Review output truncated")
@@ -35,7 +35,7 @@ describe("controlled model runtime", () => {
   })
   test("reserves the remaining aggregate budget for markers and never exceeds the cap", () => {
     const budget = emptyReadBudget()
-    const limits = { perToolBytes: 256, totalBytes: 512, maxLines: 100 }
+    const limits = { perToolBytes: 256, totalBytes: 512, readLines: 200, grepMatches: 50, globMatches: 50 }
     const outputs = [applyReadBudget("a".repeat(240), limits, budget), applyReadBudget("b".repeat(240), limits, budget), applyReadBudget("界".repeat(100), limits, budget)]
     expect(outputs.reduce((total, text) => total + Buffer.byteLength(text), 0)).toBeLessThanOrEqual(512)
     expect(budget.exhausted).toBe(true)
@@ -63,7 +63,7 @@ describe("controlled model runtime", () => {
     const callbacks = new Map<string, Hook>()
     const budget = emptyReadBudget()
     const plugin = createContextLimitsPlugin({
-      limits: { perToolBytes: 256, totalBytes: 4_096, maxLines: 100 },
+      limits: { perToolBytes: 256, totalBytes: 4_096, readLines: 200, grepMatches: 50, globMatches: 50 },
       budget,
       materialDirectory: process.cwd(),
       onChange: () => {},
@@ -73,7 +73,7 @@ describe("controlled model runtime", () => {
       callbacks.set(name, callback)
       return { dispose: async () => {} }
     }
-    await plugin.setup({ tool: { hook: registerHook } } as never)
+    await plugin.setup({ tool: { hook: registerHook, transform: async () => ({ dispose: async () => {} }) } } as never)
     const after = callbacks.get("execute.after")
     if (after === undefined) throw new Error("context limits did not register the after hook")
     const record = (input: Omit<ToolEvent, "sessionID" | "status">) => {

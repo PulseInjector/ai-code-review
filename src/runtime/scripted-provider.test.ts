@@ -403,7 +403,12 @@ test("one host sends discovery and verification to their configured model IDs", 
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
 
-test("verification batches receive occurrence IDs from the complete discovery set", async () => {
+const batchScenarios = [
+  { name: "verification batches receive occurrence IDs from the complete discovery set", mode: "normal" },
+  { name: "step exhaustion in a second verification batch retains the first batch", mode: "step" },
+  { name: "a rendered verification batch over its UTF-8 limit sends no model request", mode: "bytes" },
+] as const
+for (const scenario of batchScenarios) test(scenario.name, async () => {
   const root = await mkdtemp(join(tmpdir(), "global-occurrence-")), material = join(root, "material")
   await mkdir(join(material, "head"), { recursive: true })
   await writeFile(join(material, "head/change.txt"), "change\n")
@@ -421,6 +426,9 @@ test("verification batches receive occurrence IDs from the complete discovery se
     const text = messages.map(({ content }) => typeof content === "string" ? content : content?.map(({ text }) => text ?? "").join("\n") ?? "").find((value) => value.includes("Batch candidates: ")) ?? ""
     const batchText = text.slice(text.indexOf("Batch candidates: ") + "Batch candidates: ".length)
     const batch = z.object({ candidates: z.array(z.object({ id: z.string() })), identities: z.array(z.object({ occurrenceId: z.string(), canonicalId: z.string(), modelId: z.string() })) }).parse(JSON.parse(batchText))
+    if (scenario.mode === "step" && batch.candidates[0]?.id === "C-5") {
+      return resultToolResponse("read", JSON.stringify({ path: "head/change.txt" }))
+    }
     seen.push(batch.identities)
     return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: batch.candidates.map(({ id }) => ({ candidateId: id, decision: "reject", reason: "guarded", evidence: [reference] })) }))
   } })
@@ -430,8 +438,26 @@ test("verification batches receive occurrence IDs from the complete discovery se
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }),
       apiKey: "scripted-provider-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
       phaseValidation: { deletedAnchors: [], snapshot, changedHeadPaths: [reference.path], includedFiles: [{ side: reference.side, path: reference.path }] },
-      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Batch candidates: {{PREVIOUS_PHASE_OUTPUT}}" }],
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify",
+        text: "Batch candidates: {{PREVIOUS_PHASE_OUTPUT}}" + (scenario.mode === "bytes" ? "\n" + "雪".repeat(87_300) : "") }],
     })
+    if (scenario.mode === "bytes") {
+      expect(result).toMatchObject({ status: "failed", code: "request-budget" })
+      expect(result.sessions.slice(1)).toMatchObject([{ name: "verify", code: "request-budget" }, { name: "verify-1", code: "request-budget" }])
+      expect(result.submissions).toHaveLength(1)
+      expect(result.acceptedOutputs?.map(({ phase }) => phase)).toEqual(["discover"])
+      expect(seen).toEqual([])
+      return
+    }
+    if (scenario.mode === "step") {
+      expect(result).toMatchObject({ status: "failed", code: "step-budget-exhausted", sessions: [
+        { name: "discover", status: "complete" }, { name: "verify", status: "complete" },
+        { name: "verify-1", status: "failed", code: "step-budget-exhausted" },
+      ] })
+      expect(result.acceptedOutputs?.map(({ phase }) => phase)).toEqual(["discover", "verify"])
+      expect(result.requests.records.every(({ status }) => status === 200)).toBe(true)
+      return
+    }
     expect(result.status).toBe("complete")
     expect(result).toMatchObject({ acceptedOutputsCapped: false, breakerEvents: [], breakerEventsCapped: false })
     expect(result.acceptedOutputs).toHaveLength(3)
