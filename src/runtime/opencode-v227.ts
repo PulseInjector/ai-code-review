@@ -1,6 +1,6 @@
 import { verificationBatchBytes } from "../prompt-limits"
 import { hashText } from "../canonical-json"
-import { canonicalizeCandidates, discoveryOutputSchema } from "../contracts"
+import { canonicalizeCandidates, discoveryOutputSchema, normalizeDiscoveryCandidates } from "../contracts"
 import { createMetering } from "./metering"
 import { mergeDiscovery, specialistSessionName, specialistSessionNameSchema, type SpecialistObservation } from "../orchestration"
 import { openSessionEventBus, type SessionEventBus } from "./session-events"
@@ -489,7 +489,9 @@ export async function runRuntime(
             phase: reviewPhase.name, candidateIds: reviewPhase.name === "verify" ? reviewPhase.candidates.map(({ id }) => id)
               : reviewPhase.name === "recheck" ? reviewPhase.due.map(({ id }) => id) : [] })
           const text = acceptedPhaseText(result, outputEvidence())
-          if (text && reviewPhase.name === "discover" && prompt.name === "discover") discovered = discoveryOutputSchema.parse(JSON.parse(text)).candidates
+          if (text && reviewPhase.name === "discover" && prompt.name === "discover") {
+            discovered = normalizeDiscoveryCandidates(discoveryOutputSchema.parse(JSON.parse(text)).candidates)
+          }
         }
         if (result.status !== "complete" && (!specialistSessionNameSchema.safeParse(prompt.name).success ? !recoverableFailureCodes.has(result.code) : ["model-auth", "model-config", "model-refusal"].includes(result.code))) {
           fatal = true

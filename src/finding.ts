@@ -62,6 +62,7 @@ export const trackingStateSchema = z.discriminatedUnion("state", [
 
 export const externalBindingSchema = z.strictObject({
   bundleDigest: digestSchema,
+  integrationPath: relativePathSchema,
   sourceIds: z.array(serviceSourceIdSchema).min(1).max(32)
     .refine((ids) => ids.every((id, index) => index === 0 || ids[index - 1]! < id), "expected sorted, unique source IDs"),
 })

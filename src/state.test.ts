@@ -302,7 +302,7 @@ test("matching preserves moved roots, suppresses human closures, and reopens onl
 
 test("an independently verified service recurrence reopens its original finding under the new bundle", async () => {
   const { matchVerifiedFindings } = await import("./state")
-  const original = { ...finding(), externalBinding: { bundleDigest: hashText("old bundle"), sourceIds: ["orders"] } }
+  const original = { ...finding(), externalBinding: { bundleDigest: hashText("old bundle"), integrationPath: "Service.java", sourceIds: ["orders"] } }
   const prior = applyRecheck({ finding: original, result: { findingId: original.id, trackingRevision: 0, snapshot,
     code: { kind: "addressed", evidence: original.evidence } }, closedAt: instant, serviceContextDigest: original.externalBinding.bundleDigest })
   const updatedBundle = hashText("new bundle")
@@ -313,8 +313,21 @@ test("an independently verified service recurrence reopens its original finding 
   } }
   const result = matchVerifiedFindings({ state: { ...baseCore(), findings: [prior], nextFindingNumber: 2 }, issues: [verified],
     snapshot: { ...snapshot, headSha: "e".repeat(40) }, serviceContextDigest: updatedBundle })
-  expect(result.findings[0]).toMatchObject({ id: prior.id, tracking: { state: "open" }, externalBinding: { bundleDigest: updatedBundle, sourceIds: ["stock"] } })
+  expect(result.findings[0]).toMatchObject({ id: prior.id, tracking: { state: "open" }, externalBinding: { bundleDigest: updatedBundle, integrationPath: "src/Example.java", sourceIds: ["stock"] } })
   expect(result.newIssues).toEqual([])
+})
+
+test("matching an open finding refreshes or removes its external binding", async () => {
+  const { matchVerifiedFindings } = await import("./state")
+  const source = { sourceId: "orders", sourceDigest: digest, startLine: 1, endLine: 1, excerpt: "Current contract" }
+  const externalIssue = { ...issue(), candidate: { ...issue().candidate, externalCitations: [source] }, verification: { ...issue().verification, externalEvidence: [source] } }
+  const prior = createFinding({ id: findingIdSchema.parse(`${baseCore().generation}-1`), generation: baseCore().generation, issue: externalIssue, snapshot, serviceContextDigest: digest })
+  const local = { ...issue("src/Local.java", "C-local"), verification: { ...issue("src/Local.java", "C-local").verification, match: { kind: "existing" as const, findingId: prior.id, reason: "Local recheck" } } }
+  const cleared = matchVerifiedFindings({ state: { ...baseCore(), findings: [prior], nextFindingNumber: 2 }, issues: [local], snapshot, serviceContextDigest: null })
+  expect("externalBinding" in cleared.findings[0]!).toBe(false)
+  const refreshedIssue = { ...externalIssue, candidate: { ...externalIssue.candidate, changeLocation: { ...reference, path: "src/New.java" } }, verification: { ...externalIssue.verification, match: { kind: "existing" as const, findingId: prior.id, reason: "New integration path" } } }
+  const refreshed = matchVerifiedFindings({ state: { ...baseCore(), findings: [prior], nextFindingNumber: 2 }, issues: [refreshedIssue], snapshot, serviceContextDigest: digest })
+  expect(refreshed.findings[0]?.externalBinding).toMatchObject({ bundleDigest: digest, integrationPath: "src/New.java", sourceIds: ["orders"] })
 })
 
 test("the proposal rejects forged publication selection and missing excess-candidate coverage", () => {

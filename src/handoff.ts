@@ -379,8 +379,14 @@ async function listReplayEntries(replayDirectory: string, hasPinnedContext: bool
   const root = resolve(replayDirectory)
   for (const name of REPLAY_FILES) {
     assertActive()
-    if (hasPinnedContext && !PINNED_CONTEXT_REPLAY_FILES.has(name)) continue
     const sourcePath = join(root, name)
+    if (hasPinnedContext && !PINNED_CONTEXT_REPLAY_FILES.has(name)) {
+      try { await lstat(sourcePath); excluded += 1 }
+      catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error
+      }
+      continue
+    }
     let info
     try {
       info = await lstat(sourcePath)
@@ -419,7 +425,7 @@ async function listReplayEntries(replayDirectory: string, hasPinnedContext: bool
       assertActive()
       const sourcePath = join(directory, entry.name)
       const relativePath = `${prefix}/${entry.name}`
-      if (relativePath === "material/contracts") continue
+      if (relativePath === "material/contracts") { excluded += 1; continue }
       const info = await lstat(sourcePath)
       if (info.isSymbolicLink()) {
         excluded += 1

@@ -1,4 +1,4 @@
-import { canonicalizeCandidates } from "../contracts"
+import { canonicalizeCandidates, normalizeDiscoveryCandidates } from "../contracts"
 import { serviceContextFixture } from "../fixtures/service-context"
 import { serviceContextCatalog, serviceSourcePath } from "../service-context"
 import { resolveModelRouting } from "../model-routing"
@@ -10,6 +10,9 @@ import { join } from "node:path"
 import { buildWorkerEnvironment, runIsolatedWorker } from "./worker-process"
 import type { RequestLedger, Submission } from "./contracts"
 import { resultToolResponse } from "./test-provider"
+import { resolvePhasePrompt } from "./opencode-v227"
+import { verifySalvagedPhase } from "./review-output"
+import { hashText } from "../canonical-json"
 
 type Scenario =
   | "kinds"
@@ -408,9 +411,12 @@ test("one host sends discovery and verification to their configured model IDs", 
 test("the worker rejects invalid external citations in both phases before accepting corrected submissions", async () => {
   const root = await mkdtemp(join(tmpdir(), "service-citation-worker-"))
   const material = join(root, "material")
-  const bundle = serviceContextFixture()
+  const bundle = serviceContextFixture({ orders: "x".repeat(500) + "\n", stock: "x".repeat(499) + "\ny\n" })
   const source = bundle.sources[0]!
   const external = { sourceId: source.sourceId, sourceDigest: source.sha256, startLine: 1, endLine: 1, excerpt: source.text.trimEnd() }
+  const tooLongSource = bundle.sources[1]!
+  const tooLong = { sourceId: tooLongSource.sourceId, sourceDigest: tooLongSource.sha256, startLine: 1, endLine: 2, excerpt: tooLongSource.text.trimEnd() }
+  const blank = { ...external, excerpt: " \t" }
   const local = { side: "head", path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" } as const
   const calls = new Map<string, number>()
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -420,10 +426,10 @@ test("the worker rejects invalid external citations in both phases before accept
     if (call > 2) return streamResponse("Done")
     if (model === "discovery") return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{
       id: "C-1", changeLocation: local, trigger: "request", consequence: "wrong response", rootCause: "incompatible change", citations: [local],
-      externalCitations: [call === 1 ? { ...external, excerpt: "wrong lines" } : external],
+      externalCitations: [call === 1 ? blank : external],
     }] }))
     return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{
-      candidateId: "C-1", decision: "keep", reason: "The contract applies", evidence: [local], externalEvidence: call === 1 ? [] : [external],
+      candidateId: "C-1", decision: "keep", reason: "The contract applies", evidence: [local], externalEvidence: call === 1 ? [tooLong] : [external],
     }] }))
   } })
   try {
@@ -443,6 +449,55 @@ test("the worker rejects invalid external citations in both phases before accept
       .toEqual([["discover", ["rejected", "accepted"]], ["verify", ["rejected", "accepted"]]])
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
+
+test("normalized discovery candidates survive accepted verification salvage before idle", async () => {
+  const root = await mkdtemp(join(tmpdir(), "normalized-salvage-"))
+  const material = join(root, "material")
+  const bundle = serviceContextFixture({ orders: "Orders contract.\n", stock: "Stock contract.\n" })
+  const [orders, stock] = bundle.sources
+  const local = { side: "head" as const, path: "change.txt", startLine: 1, endLine: 1, excerpt: "change" }
+  const external = (source: NonNullable<typeof orders>) => ({ sourceId: source.sourceId, sourceDigest: source.sha256, startLine: 1, endLine: 1, excerpt: source.text.trimEnd() })
+  const candidates = [{ id: "C-1", changeLocation: local, trigger: "empty", consequence: "bad result", rootCause: "empty result", citations: [local], externalCitations: [] },
+    { id: "C-2", changeLocation: local, trigger: "stock", consequence: "bad result", rootCause: "stock contract", citations: [local], externalCitations: [external(stock!), external(orders!)] }]
+  const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
+  let verifyCalls = 0
+  let verificationBody = ""
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = await request.text()
+    if (body.includes("Verification phase")) {
+      verifyCalls += 1
+      verificationBody = body
+      if (verifyCalls > 1) return new Response(new ReadableStream<Uint8Array>({ start() {} }), { headers: { "content-type": "text/event-stream" } })
+      return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: candidates.map(({ id }) => ({ candidateId: id, decision: "reject", reason: "guarded", evidence: [local] })) }))
+    }
+    return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates }))
+  } })
+  try {
+    await mkdir(join(material, "head"), { recursive: true })
+    await mkdir(join(material, "contracts"), { recursive: true })
+    await writeFile(join(material, "head/change.txt"), "change\n")
+    for (const source of bundle.sources) await writeFile(join(material, serviceSourcePath(source.sourceId)), source.text)
+    const started = Date.now()
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "scripted-provider-key", timeoutMs: 12_000, cleanupGraceMs: 1_000,
+      phaseDeadlines: { prepareInitEpochMs: started + 2_000, discoveryEpochMs: started + 3_000, analysisStopEpochMs: started + 6_000, workerKillEpochMs: started + 9_000, finalEpochMs: started + 12_000, requestLimits: { requestMs: 3_000, batchMs: 3_000, batchAdmissionMs: 100, sendAdmissionMs: 100 } },
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "scripted-model" } }),
+      phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [local.path], includedFiles: [{ side: local.side, path: local.path }], serviceContext: serviceContextCatalog(bundle) },
+      prompts: [{ name: "discover", text: "Discovery phase" }, { name: "verify", text: "Verification phase: {{PREVIOUS_PHASE_OUTPUT}}" }],
+    })
+    expect(result.status).toBe("timeout")
+    const session = result.sessions.find(({ name }) => name === "verify")
+    expect(session).toMatchObject({ status: "timeout", salvage: { kind: "accepted" } })
+    const discoveryReceipt = result.acceptedOutputs?.find(({ phase }) => phase === "discover")
+    expect(discoveryReceipt && JSON.parse(discoveryReceipt.text).candidates).toEqual(candidates)
+    const normalized = normalizeDiscoveryCandidates(candidates)
+    const expectedPrompt = resolvePhasePrompt("Verification phase: {{PREVIOUS_PHASE_OUTPUT}}", JSON.stringify({ candidates: normalized, identities: canonicalizeCandidates(normalized, snapshot).occurrences }))
+    const request = z.object({ messages: z.array(z.looseObject({ content: z.union([z.string(), z.array(z.looseObject({ text: z.string().optional() }))]).nullish() })) }).parse(JSON.parse(verificationBody))
+    const promptText = request.messages.map(({ content }) => typeof content === "string" ? content : content?.map(({ text }) => text ?? "").join("\n") ?? "").join("\n")
+    expect(promptText).toContain(JSON.stringify({ candidates: normalized, identities: canonicalizeCandidates(normalized, snapshot).occurrences }))
+    expect(promptText).not.toContain("externalCitations\":[]")
+    expect(session && verifySalvagedPhase(session, result, { promptDigest: hashText(expectedPrompt), snapshot, phase: "verify", candidateIds: normalized.map(({ id }) => id) })).toBeDefined()
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 20_000)
 
 const batchScenarios = [
   { name: "verification batches receive occurrence IDs from the complete discovery set", mode: "normal" },

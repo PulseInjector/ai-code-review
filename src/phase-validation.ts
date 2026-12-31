@@ -2,7 +2,7 @@ import { hashText } from "./canonical-json"
 import { decodeServiceText, serviceSourcePath, type ServiceContext } from "./service-context"
 import { readFile } from "node:fs/promises"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { codeReferenceSchema, coversExternalReferences, externalExcerptDigest, sortExternalReferences, parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type ExternalReference, type PublicationExternalReference, type CodeReference, type Verification } from "./contracts"
+import { codeReferenceSchema, coversExternalReferences, externalExcerpt, externalExcerptDigest, normalizeDiscoveryCandidates, sortExternalReferences, parseDiscoveryOutput, parseVerificationOutput, splitLines, type Candidate, type ExternalReference, type PublicationExternalReference, type CodeReference, type Verification } from "./contracts"
 import type { PrOutcome, PublicationPrOutcome } from "./pr-contracts"
 import type { PhaseValidation } from "./runtime/contracts"
 
@@ -77,12 +77,6 @@ function materialReader(validation: PhaseValidation, materialDirectory: string):
   }
 }
 
-function externalExcerpt(reference: ExternalReference | PublicationExternalReference, text: string): string {
-  const lines = splitLines(text)
-  if (reference.endLine > lines.length) throw new CitationError("out-of-range", reference.sourceDigest, reference.sourceId)
-  return lines.slice(reference.startLine - 1, reference.endLine).join("\n")
-}
-
 async function validateExternalReferences(references: readonly ExternalReference[], validation: PhaseValidation, materialDirectory: string): Promise<void> {
   const sources = new Map<string, string>()
   for (const reference of references) {
@@ -96,7 +90,9 @@ async function validateExternalReferences(references: readonly ExternalReference
       text = decodeServiceText(bytes)
       sources.set(source.sourceId, text)
     }
-    if (externalExcerpt(reference, text) !== reference.excerpt) throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
+    if (reference.endLine > splitLines(text).length) throw new CitationError("out-of-range", reference.sourceDigest, reference.sourceId)
+    const excerpt = externalExcerpt(reference, text)
+    if (excerpt.length > 500 || excerpt.trim().length === 0 || excerpt.trim() !== reference.excerpt.trim()) throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
   }
 }
 
@@ -104,7 +100,10 @@ export function verifyPublicationExternalReference(reference: PublicationExterna
   const source = sources.get(reference.sourceId)
   if (!source) throw new CitationError("absent-source", reference.sourceDigest, reference.sourceId)
   if (source.sha256 !== reference.sourceDigest) throw new CitationError("external-source-digest", reference.sourceDigest, reference.sourceId)
-  if (externalExcerptDigest(externalExcerpt(reference, source.text)) !== reference.excerptDigest) {
+  if (reference.endLine > splitLines(source.text).length) throw new CitationError("out-of-range", reference.sourceDigest, reference.sourceId)
+  const excerpt = externalExcerpt(reference, source.text)
+  if (excerpt.length > 500 || excerpt.trim().length === 0) throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
+  if (externalExcerptDigest(excerpt) !== reference.excerptDigest) {
     throw new CitationError("excerpt-mismatch", reference.sourceDigest, reference.sourceId)
   }
 }
@@ -122,9 +121,7 @@ export async function validateDiscoveryValue(raw: unknown, validation: PhaseVali
     await validateReferences([candidate.changeLocation, ...candidate.citations], materialReader(validation, materialDirectory), validation.snapshot)
     await validateExternalReferences(candidate.externalCitations ?? [], validation, materialDirectory)
   }
-  return candidates.map(({ externalCitations, ...candidate }) => ({
-    ...candidate, ...(externalCitations?.length ? { externalCitations: sortExternalReferences(externalCitations) } : {}),
-  }))
+  return normalizeDiscoveryCandidates(candidates)
 }
 
 export async function validateVerificationText(text: string, candidates: Candidate[], validation: PhaseValidation, materialDirectory: string): Promise<Verification[]> {

@@ -568,13 +568,14 @@ test("publication checks digest-only citations against the base bundle and exclu
     expect(file.outcome).toMatchObject({ kind: "reviewed", result: { issues: [{ candidate: {
       externalCitations: [{ sourceId: "orders", excerptDigest: externalExcerptDigest(reference.excerpt) }],
     } }] } })
-    expect(file.proposal?.draft.findings[0]?.externalBinding).toEqual({ bundleDigest: base.bundleDigest, sourceIds: ["orders"] })
+    expect(file.proposal?.draft.findings[0]?.externalBinding).toEqual({ bundleDigest: base.bundleDigest, integrationPath: "src/A.java", sourceIds: ["orders"] })
     expect(resultText).not.toContain(reference.excerpt)
     expect(reviewResultFileSchema.safeParse({ ...file, schemaVersion: 4 }).success).toBe(false)
     const manifestPath = join(written.handoffDirectory!, "run-manifest.json")
     const manifest = runManifestFileSchema.parse(JSON.parse(await readFile(manifestPath, "utf8")))
     expect(runManifestFileSchema.safeParse({ ...manifest, schemaVersion: 4 }).success).toBe(false)
     const exportPath = written.replayExportDirectory!
+    expect(JSON.parse(await readFile(join(exportPath, "artifact-omissions.json"), "utf8"))).toMatchObject({ excludedEntries: 4 })
     expect(await readFile(join(exportPath, "material/head/Code.java"), "utf8")).toBe("class Code {}\n")
     for (const excluded of ["material/contracts/orders.txt", "report.md", "verifications.json"]) {
       await expect(lstat(join(exportPath, excluded))).rejects.toThrow()
@@ -613,11 +614,12 @@ test("publication independently checks the whole fixed file before closing a sta
   const source = serviceContextFixture().sources[0]!
   const issue = result.issues[0]!
   issue.candidate.externalCitations = [{ sourceId: source.sourceId, sourceDigest: source.sha256, startLine: 1, endLine: 1, excerpt: source.text.trimEnd() }]
+  issue.verification.evidence = [{ side: "head", path: "src/B.java", startLine: 1, endLine: 1, excerpt: "class B { void helper() {} }" }]
   const finding = createFinding({ generation: state.generation, id: findingIdSchema.parse(state.generation + "-1"),
     issue, snapshot: result.snapshot, serviceContextDigest: hashJson("old bundle") })
   input.stateInput.prior = { ...state, findings: [finding], nextFindingNumber: 2 }
   result.issues = []
-  const reference = { ...finding.evidence.reference, excerpt: "// Former integration entry point." }
+  const reference = { ...issue.candidate.changeLocation, excerpt: "// Former integration entry point." }
   result.followUp.due = [finding.id]
   result.followUp.rechecks = [{ findingId: finding.id, trackingRevision: 0, snapshot: result.snapshot, independentLocalProof: "local-code-removed",
     code: { kind: "addressed", evidence: { snapshot: result.snapshot, reference, summary: "Local integration removed" } } }]

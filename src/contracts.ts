@@ -39,11 +39,16 @@ const externalReferenceFields = {
   endLine: z.int().positive(),
 }
 const validExternalRange = ({ startLine, endLine }: { startLine: number; endLine: number }) => startLine <= endLine
-export const externalReferenceSchema = z.strictObject({ ...externalReferenceFields, excerpt: z.string().min(1).max(500) }).refine(validExternalRange)
+export const externalReferenceSchema = z.strictObject({ ...externalReferenceFields, excerpt: z.string().max(500).refine((excerpt) => excerpt.trim().length >= 1, "excerpt requires non-whitespace text") }).refine(validExternalRange)
 export const publicationExternalReferenceSchema = z.strictObject({ ...externalReferenceFields, excerptDigest: digestSchema }).refine(validExternalRange)
 export type ExternalReference = z.infer<typeof externalReferenceSchema>
 export type PublicationExternalReference = z.infer<typeof publicationExternalReferenceSchema>
 export const externalExcerptDigest = (excerpt: string) => hashText(excerpt.trim())
+export const normalizeCandidate = (candidate: Candidate): Candidate => {
+  const { externalCitations, ...rest } = candidate
+  return { ...rest, ...(externalCitations?.length ? { externalCitations: sortExternalReferences(externalCitations) } : {}) }
+}
+export const normalizeDiscoveryCandidates = (candidates: readonly Candidate[]): Candidate[] => candidates.map(normalizeCandidate)
 export const toPublicationExternalReference = ({ excerpt, ...reference }: ExternalReference): PublicationExternalReference => ({
   ...reference, excerptDigest: externalExcerptDigest(excerpt),
 })
@@ -284,6 +289,11 @@ export function deriveKeepPublication(candidates: readonly Candidate[], verifica
 // An empty file has zero lines, and a trailing newline does not add one.
 export const splitLines = (source: string): string[] =>
   source === "" ? [] : source.replace(/\r?\n$/u, "").split(/\r?\n/u)
+
+export function externalExcerpt(reference: ExternalReference | PublicationExternalReference, text: string): string {
+  const lines = splitLines(text)
+  return lines.slice(reference.startLine - 1, reference.endLine).join("\n")
+}
 
 export const parseSnapshot = (value: unknown): Snapshot => snapshotSchema.parse(value)
 export const parseCandidate = (value: unknown): Candidate => candidateSchema.parse(value)

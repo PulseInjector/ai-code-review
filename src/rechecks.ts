@@ -37,7 +37,7 @@ export const emptyFollowUp = () => ({ due: [], rechecks: [], feedback: emptyFeed
 export function planDueFindings(findings: readonly Finding[], touchedPaths: readonly string[]): Finding[] {
   const touched = new Set(touchedPaths)
   return findings.filter(({ tracking }) => tracking.state === "open").sort((left, right) =>
-    Number(touched.has(right.path)) - Number(touched.has(left.path)) ||
+    Number(touched.has(right.path) || touched.has(right.externalBinding?.integrationPath ?? "")) - Number(touched.has(left.path) || touched.has(left.externalBinding?.integrationPath ?? "")) ||
     Number(left.code.kind === "addressed") - Number(right.code.kind === "addressed") ||
     (left.lastRecheckedAt === null ? right.lastRecheckedAt === null ? 0 : -1 : right.lastRecheckedAt === null ? 1 : compareInstants(left.lastRecheckedAt, right.lastRecheckedAt)) ||
     Number(left.id.slice(left.id.lastIndexOf("-") + 1)) - Number(right.id.slice(right.id.lastIndexOf("-") + 1)))
@@ -60,7 +60,7 @@ export function missingRecheck(finding: Finding, snapshot: Snapshot, reason: str
 }
 
 export function provesIndependentLocalRemoval(finding: Finding, reference: z.infer<typeof codeReferenceSchema>, text: string): boolean {
-  if (reference.side !== "head" || reference.path !== finding.path || reference.path !== finding.evidence.reference.path) return false
+  if (finding.externalBinding === undefined || reference.side !== "head" || reference.path !== finding.externalBinding.integrationPath) return false
   const lines = splitLines(text)
   const comment = reference.path.endsWith(".py") ? /^[ \t]*(?:#[^\\\r]*)?$/u :
     /\.(?:java|[cm]?[jt]sx?)$/u.test(reference.path) ? /^[ \t]*(?:\/\/[^\\\r\u2028\u2029]*)?$/u : null

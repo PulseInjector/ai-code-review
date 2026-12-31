@@ -12,13 +12,13 @@
   ],
   "variants": {
     "code": [
-      "fae5de7ea047207dc1d4354a5aa00b8e0b980b8d1fd64c1b60e6ea4fbaf79990"
+      "8f7a318493c4d91308b1aad33484e51bcf92982d3bcc45e9c740d1b24586cfbb"
     ],
     "discovery-prompt": [
       "0ee2bba2aa90284557b69d4ee050cf4322d833cd19a61e4ab8ff6de7499d6f68"
     ],
     "verification-prompt": [
-      "e0b98a157a7f1f63b13f4d108dcc008ac06ecd6281457112f1a2df748c6edede"
+      "a20ff78e8f685e09b14be566c044cc574accaf341f0a310df05062a775fa7e57"
     ],
     "routing": [
       "aa97d1a4caf808e079206d6ba49d7091d45f4e16d8e68967a6b1d2dd3ae49fda",

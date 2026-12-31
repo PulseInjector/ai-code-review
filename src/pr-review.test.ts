@@ -18,7 +18,7 @@ import { createBudget, systemClock, type Clock } from "./budget"
 import { createGitHubReader, readExecutionContext, type FetchLike, type FixedRepository, type GitHubReader, type GitObservation } from "./github"
 import { createJavaReviewRepository, type JavaReviewCommits } from "./fixtures/java-review"
 import { dispatchCommand, parseCommand } from "./cli"
-import { boundCoverageForPublication, runPrReview } from "./pr-review"
+import { boundCoverageForPublication, requiredFindingPaths, runPrReview } from "./pr-review"
 import { backupReceiptSchema, reviewResultFileSchema, runManifestFileSchema } from "./handoff"
 import { runReview } from "./review"
 import type { Candidate, Verification } from "./contracts"
@@ -26,6 +26,7 @@ import type { Failure } from "./pr-contracts"
 import type { Sha256 } from "./identity"
 import { emptyReadBudget, type RuntimeResult } from "./runtime/contracts"
 import type { ProgressEvent } from "./progress"
+import type { Finding } from "./finding"
 
 const REPOSITORY = "PulseInjector/java-review"
 const REPO_URL = "https://api.github.com/repos/PulseInjector/java-review"
@@ -55,6 +56,13 @@ function manualClock(): Clock {
   }
 }
 const freshBudget = () => createBudget(manualClock(), 300_000)
+
+test("required snapshot paths exclude closed findings and retain open integration anchors once", () => {
+  const closed = { path: "deleted/Closed.java", tracking: { state: "closed" }, externalBinding: { integrationPath: "deleted/Closed.java" } } as Finding
+  const open = { path: "src/Evidence.java", tracking: { state: "open" }, externalBinding: { integrationPath: "src/Integration.java" } } as Finding
+  expect(requiredFindingPaths([closed, open, open])).toEqual(["src/Evidence.java", "src/Integration.java"])
+  expect(requiredFindingPaths([closed])).toEqual([])
+})
 
 const failingFetch: FetchLike = async (input) => {
   throw new Error(`the local path must not call GitHub: ${String(input)}`)

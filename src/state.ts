@@ -271,7 +271,7 @@ export function allocateFindingIds<Issue extends PublishedIssue | PublicationIss
 
 function externalBinding(issue: PublishedIssue | PublicationIssue, bundleDigest: Sha256 | null) {
   const sourceIds = [...new Set([...(issue.candidate.externalCitations ?? []), ...(issue.verification.externalEvidence ?? [])].map(({ sourceId }) => sourceId))].sort()
-  return sourceIds.length ? externalBindingSchema.parse({ sourceIds, bundleDigest }) : undefined
+  return sourceIds.length ? externalBindingSchema.parse({ sourceIds, bundleDigest, integrationPath: issue.candidate.changeLocation.path }) : undefined
 }
 
 export function createFinding(input: {
@@ -499,9 +499,12 @@ export function matchVerifiedFindings<Issue extends PublishedIssue | Publication
         }
       } else {
         const binding = externalBinding(issue, input.serviceContextDigest ?? null)
-        findings = findings.map((finding) => finding.id === primary.id ? {
-          ...primary, path: issue.candidate.changeLocation.path, ...(binding ? { externalBinding: binding } : {}),
-        } : finding)
+        findings = findings.map((finding) => {
+          if (finding.id !== primary.id) return finding
+          if (binding !== undefined) return { ...primary, path: issue.candidate.changeLocation.path, externalBinding: binding }
+          const { externalBinding: _oldBinding, ...withoutBinding } = primary
+          return { ...withoutBinding, path: issue.candidate.changeLocation.path }
+        })
       }
       continue
     }

@@ -99,7 +99,7 @@ test("publication bounds visible service labels and preserves compact binding wi
   expect(issue?.verification).toContain(sources[0]!.sourceId)
   expect(issue?.verification).not.toContain(sources[2]!.sourceId)
   expect(decision.body).not.toContain(sources[0]!.excerpt)
-  expect(parseStateBlock(decision.body, identity).findings[0]?.externalBinding).toEqual({ bundleDigest: digest, sourceIds: sources.map(({ sourceId }) => sourceId) })
+  expect(parseStateBlock(decision.body, identity).findings[0]?.externalBinding).toEqual({ bundleDigest: digest, integrationPath: "src/Example.java", sourceIds: sources.map(({ sourceId }) => sourceId) })
 })
 
 test("review and publication entry times may differ without changing workflow provenance", () => {

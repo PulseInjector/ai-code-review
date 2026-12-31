@@ -28,6 +28,7 @@ import type { ReviewFingerprintInput } from "./scope"
 import { completeRechecks, emptyFollowUp } from "./rechecks"
 import { collectFeedback, emptyFeedback, type FeedbackComment } from "./feedback"
 import { canRebuildOwnedComment } from "./comment"
+import type { Finding } from "./finding"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -174,6 +175,12 @@ export function boundCoverageForPublication(coverage: ReviewResult["coverage"]):
     includedPaths: coverage.includedPaths.slice(0, caps.includedPaths), excludedPaths: coverage.excludedPaths.slice(0, caps.excludedPaths), incompletePaths,
     unverifiedCandidateIds: coverage.unverifiedCandidateIds.slice(0, caps.unverifiedCandidateIds), unpublishedCandidateIds: coverage.unpublishedCandidateIds.slice(0, caps.unpublishedCandidateIds), notes: coverage.notes.slice(0, caps.notes),
   } }
+}
+
+export function requiredFindingPaths(findings: readonly Finding[]): string[] {
+  return [...new Set(findings.filter(({ tracking }) => tracking.state === "open").flatMap(({ path, externalBinding }) => [
+    path, ...(externalBinding ? [externalBinding.integrationPath] : []),
+  ]))]
 }
 
 function pendingToolPages(run: ReviewRun): number {
@@ -492,7 +499,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         findings: workingState?.findings ?? [],
         scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
           rebuildReceiptPresent: backup.stateInput.prior === null ? backup.stateInput.receipt.kind === "captured" : backup.stateInput.prior.rebuildReceipt !== null,
-          requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
+          requiredPaths: workingState == null ? [] : requiredFindingPaths(workingState.findings), fingerprint },
         progress: reviewProgress,
         model: () => {
           const connection = deps.model()
