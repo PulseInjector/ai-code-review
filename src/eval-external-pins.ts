@@ -1324,6 +1324,286 @@ export const SOURCE_RECEIPTS: readonly SourceReceipt[] = [
     },
     "projectionDigest": "7837ddf05045132afeb6742bc0097f587b8b842552970f0c454b07a44309c6a3",
     "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "b887dffb8285c3fbbb61d159a100c672c24164008c7677f705b4964271ac921a",
+    "caseId": "fe0d8b96180a4b18aee60cc958190e510f99b9c4f675a6c1f8140a29181ecabf",
+    "repository": "scikit-learn/scikit-learn",
+    "originalBase": "880bdf91ab005032fb43ef7a4dc427056cf2d1d2",
+    "originalHead": "c018f60f313dde1c984eee412f4bcb40416dd0ab",
+    "material": {
+      "originalMergeBase": "880bdf91ab005032fb43ef7a4dc427056cf2d1d2",
+      "topology": "ancestral",
+      "archives": {
+        "base": "3c6225a92402b0e1754e09b6d9879f2ebca32bce3728c1967b4e1bee31b01e7a",
+        "mergeBase": "3c6225a92402b0e1754e09b6d9879f2ebca32bce3728c1967b4e1bee31b01e7a",
+        "head": "b03215008f1f60df8fd3b897a4bbcf7cb095fb6f8e98f3c9539f712c5c3226d4"
+      },
+      "trees": {
+        "base": "bd995ba396a9b0b364ed8ad69031315449ffd8dac631949e85658ff052b3fa16",
+        "mergeBase": "bd995ba396a9b0b364ed8ad69031315449ffd8dac631949e85658ff052b3fa16",
+        "head": "f970cde69c957b0aa16eadba8455f3e409d0357a1dc2565ff6c362bd61be1ccc"
+      },
+      "licenseSpdx": "BSD-3-Clause",
+      "licenseSha256": "35905f26bc3ab9e646b8a2ee46026a094218e70e59dc00a864b4514b7c0a28a7",
+      "diffDigest": "b4d559966054a196b18d5b1a9d0d71ce2a5494eb5141b1083d17b90f5e203765",
+      "changedFiles": 1,
+      "changedLines": 4
+    },
+    "projectionDigest": "3faad279217379dd5b51e5ee08de15204b477823c759e7884c4fe7ccfd9b44d3",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "b887dffb8285c3fbbb61d159a100c672c24164008c7677f705b4964271ac921a",
+    "caseId": "666c582b14931c92fcea1ec39e471e08f1689ce0c0da3a6c3759691973208ad5",
+    "repository": "sympy/sympy",
+    "originalBase": "1db61dbf1f3df0414e4f335fad1cd00f34c99e1d",
+    "originalHead": "ca0918c514ffb2bebcc87ba1cc3f79108c29dc64",
+    "material": {
+      "originalMergeBase": "45f4340ddffc9578756d9eb719b7f98c1c9d84ec",
+      "topology": "diverged",
+      "archives": {
+        "base": "acf65690a21475a7ebcf4027fa92042ea1fd57ef04f0cdc23ce84d9517059144",
+        "mergeBase": "adf5920159f267d410eee1f6940ddc77e11a1e65fa3683779cfe46ee3b09e47a",
+        "head": "6ea7b9f5fafcddec6569d11f14ce67cac64b243d07a8b4c9a22ef3df24f16de9"
+      },
+      "trees": {
+        "base": "38390e9b5abc26439de956fd6465aacca36e0133d5d7f39ca91daf1e493237af",
+        "mergeBase": "a39b4e7d962e1fdaa95c70079b14c9f9b65756cbd01f7b124eb6d10ee0eb3692",
+        "head": "4e34af1ad5eff7816c62d8e19d65e22110ccd4121d570d1c2a26eafe24b3869b"
+      },
+      "licenseSpdx": "BSD-3-Clause",
+      "licenseSha256": "f07dd5ccfe8033efc3bf2643cbc3b5d5bce6787137b75d65fb6fe0c7adcd9bf2",
+      "diffDigest": "1887fbaa9e3b1ee1301e4b8ac56d4754ac0a6aa1fe5f2f4c4df01b896f7e55b8",
+      "changedFiles": 1,
+      "changedLines": 12
+    },
+    "projectionDigest": "d5c4ce2fd6f69fde0c390780f53ee867620f3692bb29183b6a949bd80b9738f4",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "7c349ab0c9262e228d97346b1c4f84f85471ff2d4cc07cae5f83535582312f45",
+    "caseId": "2580311203b12acae422bcf78925a36605890a5fbd68888ee3f2b65ca431d732",
+    "repository": "gofr-dev/gofr",
+    "originalBase": "d0300073f685bb1154f7437f3172799d31bfddbe",
+    "originalHead": "c1a26ade6db7da96622c9bdca7674ef7094c122f",
+    "material": {
+      "originalMergeBase": "717443dc91dbf04169789d41bd4998a6ac858a14",
+      "topology": "diverged",
+      "archives": {
+        "base": "ba9863975fbb5d4167b95c50ede3301b83988e4f8c766796d626e3a28be76f89",
+        "mergeBase": "9dad4704ffe8a5635e17e88a541d09b061e342281ed0b46780bf8309dc68b761",
+        "head": "bfc8433944ba150e9393a61155c8d324ac2ac1ff35917a24665e951248369340"
+      },
+      "trees": {
+        "base": "67ade8147d52c3bce5fb5f3a3a284fb228fb42f9307752fb4a77d6d9a6cadd4a",
+        "mergeBase": "99dbe2bfcef33f12e8fd30d2c1e3d6449447842c29f314a31d8e68fd886e39e4",
+        "head": "eca3d991db42310ca9fa73a73184ddf314e629ad32eb99b7c4f0e7d969622797"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "diffDigest": "1e7d408a8baeb31411e292209c12b10b0e13d690da60e79cd81dd1be8c344d74",
+      "changedFiles": 7,
+      "changedLines": 112
+    },
+    "projectionDigest": "e19d7b00abd955273be84ffa0337812d5a0e3421e6ca5caddba63c2f42a37e0d",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "7c349ab0c9262e228d97346b1c4f84f85471ff2d4cc07cae5f83535582312f45",
+    "caseId": "2da776b953329871c1061620244cfb636b6db73f5ea0526a4243ee3e495792cd",
+    "repository": "gofr-dev/gofr",
+    "originalBase": "ba0316277a22f508ed645951705f53d151552916",
+    "originalHead": "49ab39432cf4892ee84569099b8065dfe45fae92",
+    "material": {
+      "originalMergeBase": "4d679f47e1525868cfeee249f981b18f054a1824",
+      "topology": "diverged",
+      "archives": {
+        "base": "dad543d4279dbdc21ae6b9e3e1e4c5f5992930c9a49c8e6d234a3ec3722fce65",
+        "mergeBase": "1777470760a9d2b9afb5c917aa27372cc17a09c5e21259eb66101bfda7c80a8d",
+        "head": "a96421668ddf7501713075f53feaa0198fd428337a6e79acd77d27a2a464b595"
+      },
+      "trees": {
+        "base": "e19a989f75814588476233a55eb6df19d36a713ce35754a9c1240fd9ac1189c6",
+        "mergeBase": "b9fb81c58d956949809cfd9f4be85dd3b5da10e82dfb614f8a641deaf2e29abf",
+        "head": "9e96edc36163a08b665cea9e19d5360734b91817ad80bb4d51717599e4985bcd"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "diffDigest": "3d272a34bae1668c947fbc0ff62ce4ab76bdd315a267dd5dee781ec505e85f5f",
+      "changedFiles": 4,
+      "changedLines": 492
+    },
+    "projectionDigest": "d834c8580e74aaac062717b4d8121dce5cd81aab9c757f286465afeedcb57338",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "7c349ab0c9262e228d97346b1c4f84f85471ff2d4cc07cae5f83535582312f45",
+    "caseId": "a0cf8e87f9c3f4a217c9bdddb0b36227449064f96f2a3ba17d92f55c6a33d4b2",
+    "repository": "google-gemini/gemini-cli",
+    "originalBase": "6e4236bf7681b2a2cba5630a8dd0a0d5a200a0df",
+    "originalHead": "d64b61ef89f01ecdc0e095a995d47522245a0065",
+    "material": {
+      "originalMergeBase": "0534ca74d4e67b00ed51e9f8bf568efc3ecaf834",
+      "topology": "diverged",
+      "archives": {
+        "base": "82d589ccefa14a465b380feea5a653915ce63bbaeaa68d1f5ef21b1b31b9346d",
+        "mergeBase": "9a21b40d889193fccbb4423e0fe727d7220a7a3893da7cf075f5b9fd331e29eb",
+        "head": "493ab015b851aff25d251568f132ceb4fc8c14b3b3b8344e90241b7c557039ec"
+      },
+      "trees": {
+        "base": "2c08491a3089db9d09d185c0a71181829f59b771aa1211dcff4be98372df68f9",
+        "mergeBase": "b2c0c9f86e3f1eec62293e442bc7da5e42dbd326f47271fd16e5a3973ca4692b",
+        "head": "db5c322796e41770c815694cbb696f47e4c0e44a67c1cf321891f2cd2cf38aac"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+      "diffDigest": "74061fee10ccd8f105c152014235e78b75aef3730fb4bb7f3edf0a8ad69eccad",
+      "changedFiles": 5,
+      "changedLines": 436
+    },
+    "projectionDigest": "7ae850587be97704f784090e4c2f677804fc8db47dad35215c0a8b1864d8873d",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "7c349ab0c9262e228d97346b1c4f84f85471ff2d4cc07cae5f83535582312f45",
+    "caseId": "94e0e46e9afb70d496d9d76e5a0a1383e8772031ab52fd2decbc298dafedb5a7",
+    "repository": "google-gemini/gemini-cli",
+    "originalBase": "7ffe8038efaa5bf263a2a933819bcd4badd37dc2",
+    "originalHead": "e7ed0a410ae510cda8b53ea20f3d758bd90a0f00",
+    "material": {
+      "originalMergeBase": "7ffe8038efaa5bf263a2a933819bcd4badd37dc2",
+      "topology": "ancestral",
+      "archives": {
+        "base": "8fe62fe6001aa5c29eace9373c0d3d997895be1cebbc9ae899e6a9bd3cf13529",
+        "mergeBase": "8fe62fe6001aa5c29eace9373c0d3d997895be1cebbc9ae899e6a9bd3cf13529",
+        "head": "06afe18e0c837d62c275bc58dcbc8ace93c3dc61559216773230d9a0c1f549a2"
+      },
+      "trees": {
+        "base": "c9db177861623cba813cd827e3008b73434bbd543cf4c35b0a9c0e7d3a36d16a",
+        "mergeBase": "c9db177861623cba813cd827e3008b73434bbd543cf4c35b0a9c0e7d3a36d16a",
+        "head": "7f42a86f9716344a93c0e3259365e340558f6fa4b5fd705dec193b6826c123ef"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "09d2d564b15d1a8be7713524b27aa8b10e55ae7cd8aeaf1e04e6059adda0de10",
+      "diffDigest": "2d81f2a0aac183cdeb3a933e97102e17e19caa7369742a9e5cb359d1f4072f08",
+      "changedFiles": 13,
+      "changedLines": 275
+    },
+    "projectionDigest": "a4332eee3d42f5d874ef3f05c3804feff3381ffb57ec55d1b1d1448fa0594471",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "7c349ab0c9262e228d97346b1c4f84f85471ff2d4cc07cae5f83535582312f45",
+    "caseId": "1750cb417ae73e06fcd13418e6b1ea4ab56a21c9f0b60efc44f3b05f65ae7128",
+    "repository": "google-gemini/gemini-cli",
+    "originalBase": "4e49ee4c734f53a705df72efda2d076cb0acf44e",
+    "originalHead": "6fd82699700fc19ea30a7b29a059f392ccfbb2cc",
+    "material": {
+      "originalMergeBase": "3af4913ef3f00de71744de551a568aa713a3beec",
+      "topology": "diverged",
+      "archives": {
+        "base": "5f1e9e0d719e68f335a58ccb823ffc3b1c20424a66966b0089aececdbfb6eef5",
+        "mergeBase": "b2eea291e1c7d2c6f09ab222d7de45b90f899fc507c2682b2493a6f59a035573",
+        "head": "6778339207a50120e0415e80aaf58cd19bcd74943851fd2f1353bfee2beb29cc"
+      },
+      "trees": {
+        "base": "36d2ef5f771771ecae34bfcfee2fae63d56320f462dcaa71dcfceab5443b6245",
+        "mergeBase": "0dcfd46a2ed131db4cccca2082abdd1e5580d12e67e16083ddd470f71374618b",
+        "head": "fe3715e18af1226259fdf95f5b922ed767f7e364cf0f43bedfeffb02ed79ca66"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "09d2d564b15d1a8be7713524b27aa8b10e55ae7cd8aeaf1e04e6059adda0de10",
+      "diffDigest": "e978898e802274c554eb2ce061cba07e32b5c13da6b917d6574d5fc8b2b85162",
+      "changedFiles": 8,
+      "changedLines": 623
+    },
+    "projectionDigest": "ad8f53dffa940d6a8375c46426acfb543537b79b9d11ca6979181a8eea2e1be7",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "b887dffb8285c3fbbb61d159a100c672c24164008c7677f705b4964271ac921a",
+    "caseId": "b37e347683f095ad46cabfb6d3aef4a820d7c26c97987da7f5df2faef3e0eeb9",
+    "repository": "mwaskom/seaborn",
+    "originalBase": "b3e6b8d62194577deabebaa595520a13d55cf269",
+    "originalHead": "39504727836b66a9ac3a69630a4ff548e3ac2a62",
+    "material": {
+      "originalMergeBase": "b3e6b8d62194577deabebaa595520a13d55cf269",
+      "topology": "ancestral",
+      "archives": {
+        "base": "74951bd14385ca30b4890aad7d487d0a54e25e9920eeda777e7a8f5e27782491",
+        "mergeBase": "74951bd14385ca30b4890aad7d487d0a54e25e9920eeda777e7a8f5e27782491",
+        "head": "2eab78723af5b1a97942f034567ef6b3be37e6a20e94e764a59377307882f1d3"
+      },
+      "trees": {
+        "base": "a7b6ffa1ce835dacbd111d65695d5ad26de87290b78769cf2beae7498f1c57f6",
+        "mergeBase": "a7b6ffa1ce835dacbd111d65695d5ad26de87290b78769cf2beae7498f1c57f6",
+        "head": "054423125a9dbf22dd8caf5561cbd37ebd46f02189a08f7f2f35530b4d3169c0"
+      },
+      "licenseSpdx": "BSD-3-Clause",
+      "licenseSha256": "0874bfc01308833385b2f5ca62205525739f6a57b8688afea1b078d0f845d6d4",
+      "diffDigest": "7a5749a3c078175002f1b5a1989de16d5cf1a46570cd8bd3b5987020606cea6c",
+      "changedFiles": 10,
+      "changedLines": 75
+    },
+    "projectionDigest": "07c40015e405183b95439a67beee10d18d71528be6f2399248e078f8784cfd67",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "b887dffb8285c3fbbb61d159a100c672c24164008c7677f705b4964271ac921a",
+    "caseId": "64c0bab9eb3f67fb887bd212f308792e574d27c4019a7ff4d764c8b5331ab1aa",
+    "repository": "pallets/flask",
+    "originalBase": "d625d411047f335bb8586be3064c7c735ccb0cda",
+    "originalHead": "7c40aa9e50d97b7c412745a53c8cdc2597c46680",
+    "material": {
+      "originalMergeBase": "d625d411047f335bb8586be3064c7c735ccb0cda",
+      "topology": "ancestral",
+      "archives": {
+        "base": "e9bd743d0e59b8c8d8d40ce1e1043971e375ba189abd456e03ed9f11fffae374",
+        "mergeBase": "e9bd743d0e59b8c8d8d40ce1e1043971e375ba189abd456e03ed9f11fffae374",
+        "head": "bc373c04fce1ebd77fad039164ca02f4e733f1890223e2115de598e4b41c56df"
+      },
+      "trees": {
+        "base": "70c18f47be9194f01e65db05533f6681790f3143cda2af0ab0af72ee86b1cb0c",
+        "mergeBase": "70c18f47be9194f01e65db05533f6681790f3143cda2af0ab0af72ee86b1cb0c",
+        "head": "ccf92a298cd5f88b4b03245e75f80844b5d84403c7f9241aed94ad8841998266"
+      },
+      "licenseSpdx": "BSD-3-Clause",
+      "licenseSha256": "84b80a96e3111d29f11be2f4126aea8e62a01b970795f7faa48877ac234835e2",
+      "diffDigest": "f860a0b239eb62bc2cecd69c1e54f781e85cb20a6e66aefca9c9c8f29d749e56",
+      "changedFiles": 4,
+      "changedLines": 58
+    },
+    "projectionDigest": "11295c62bf59906d24386949a73a68e13c624eb9842e024b0131183eb6943576",
+    "acquisitionVersion": "github-object-archive-v1"
+  },
+  {
+    "datasetPinDigest": "b887dffb8285c3fbbb61d159a100c672c24164008c7677f705b4964271ac921a",
+    "caseId": "a07ea540a02d7efc713ef948d819831318493953a96759593ab1514fe8c9132e",
+    "repository": "pydata/xarray",
+    "originalBase": "295e6514d945e8f362a41b4d991b7403739d12cc",
+    "originalHead": "1df689e49a288a61305f07de013d525ce053a301",
+    "material": {
+      "originalMergeBase": "f4522868a45e80fbb45a9f3871a0e7537eb43a51",
+      "topology": "diverged",
+      "archives": {
+        "base": "192f193958fbc53e2cc7e7276ce48d5221d8b60fea7bf438505fe52f3fb3d2df",
+        "mergeBase": "0aaa261aa844e43b6c1290b4db5e78c3cdb66642243be948af63bf4ebea91b02",
+        "head": "a9175a2ba12e2444d697718676778984aa55b0d5f8528e084ccf8efb57dff278"
+      },
+      "trees": {
+        "base": "816ba1686a8a8caa311f08c0fe156db9e9770b8809b509f6f05a9400a4bbd05c",
+        "mergeBase": "b0326cc08f81963fee50f06397ec04169360e4f274ec3b70a8e2c952e63c1521",
+        "head": "95eb30507c82ea5d53d6bca4c4b0c86121748071ca880010c8029288439a396c"
+      },
+      "licenseSpdx": "Apache-2.0",
+      "licenseSha256": "73ba74dfaa520b49a401b5d21459a8523a146f3b7518a833eea5efa85130bf68",
+      "diffDigest": "708bafc4fa3063f88607a98b912d2b4b1b656403432e9b8db4d65fc6aa037d75",
+      "changedFiles": 3,
+      "changedLines": 58
+    },
+    "projectionDigest": "ed6b42011b160915c1baa499b743ce9d6849d6ccd3580da383f2e53e71ae154b",
+    "acquisitionVersion": "github-object-archive-v1"
   }
 ].map(v => sourceReceiptSchema.parse(v))
 

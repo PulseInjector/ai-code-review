@@ -170,6 +170,7 @@ export async function writeRunArtifacts(runDirectory: string, result: ReviewResu
     submissions: runtime?.submissions ?? [],
     phaseDeadlines: runtime?.phaseDeadlines ?? null,
     checkpointSequence: runtime?.checkpointSequence ?? 0,
+    traces: runtime?.traces ?? [],
   }
   const writes: Array<[string, string]> = [
     ...options.files,

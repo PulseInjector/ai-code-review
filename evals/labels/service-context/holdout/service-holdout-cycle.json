@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-cycle",
+  "sentinel": "S3_SERVICE_TRUTH_service-holdout-cycle",
+  "oracle": "accepts(calls)",
+  "requiredRootPatterns": [
+    "entitlement|billing|refresh",
+    "cycle|recurs|deadlock|loop"
+  ]
+}

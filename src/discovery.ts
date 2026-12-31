@@ -235,6 +235,7 @@ export async function buildDiscoveryPrompts(context: ContextManifest, materialDi
   const jobs = prefixes.map(({ role, text }) => ({ role, text: text + discover }))
   const hashes = await hashPromptTemplates(signal)
   return {
+    inlinePatchShare: rankedPatches.length ? rankedPatches.filter(({ patch }) => patch.inline !== undefined).length / rankedPatches.length : null,
     discover: { name: "discover", text: discover },
     verify: { name: "verify", text: verify },
     phaseValidation,

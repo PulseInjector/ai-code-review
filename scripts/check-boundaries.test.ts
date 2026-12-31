@@ -42,3 +42,11 @@ test("source pins are evaluator-owned and pure", () => {
   expect(checkSourceBoundary("src/review.ts", 'import "./eval-external-pins"').length).toBeGreaterThan(0)
   for (const source of ['import "node:fs/promises"', 'import "./eval-external"', 'import "./local-store"', 'Date.now()', 'fetch("https://example.invalid")', 'Bun.file("x")', 'process.env', 'performance.now()']) expect(checkSourceBoundary("src/eval-external-pins.ts", source).length).toBeGreaterThan(0)
 })
+
+
+test("the diagnostic projection rejects clocks, ambient state and I/O", () => {
+  for (const source of ["Date.now()", "performance.now()", "Bun.file(path)", "process.env", "fetch(url)", 'import "node:fs/promises"', 'import "http"']) {
+    expect(checkSourceBoundary("src/eval-trace.ts", source)).not.toHaveLength(0)
+  }
+  expect(checkSourceBoundary("src/review.ts", 'import "./eval-trace"')).not.toHaveLength(0)
+})

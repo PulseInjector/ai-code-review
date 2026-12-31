@@ -215,6 +215,8 @@ test.each(["swr-bench", "aacr-bench-v2"] as const)("%s runner uses the shared en
     await reportEvaluation({ batchId: outcome.batchId, out: join(root, "replayed"), location })
     expect(await canonicalFiles(join(root, "replayed"))).toEqual(canonical)
     expect(canonical["judgements.jsonl"]).toBe("")
+    expect(JSON.parse(canonical["external-diagnostics.json"]!).execution).toMatchObject({ scheduled: 1, strictCompletionRate: 1,
+      discoverySubmissionState: { empty: 1, nonempty: 0, failed: 0 }, repoFileCount: { count: 1 }, simulatedPublicationAdmitted: 1 })
     expect(canonical["summary.md"]).toContain("Displayed-card locator agreement (strict):")
     const data = await readEvaluation(outcome.batchId, location)
     expect(data.batch.evidenceClass).toBe("automated-locator-proxy")

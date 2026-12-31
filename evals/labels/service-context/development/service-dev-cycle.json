@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-cycle",
+  "sentinel": "S3_SERVICE_TRUTH_service-dev-cycle",
+  "oracle": "accepts(calls)",
+  "requiredRootPatterns": [
+    "rates|shipping",
+    "cycle|recurs|deadlock|loop"
+  ]
+}

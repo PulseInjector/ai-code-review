@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-loop",
+  "sentinel": "S3_SERVICE_TRUTH_service-dev-loop",
+  "oracle": "accepts(calls)",
+  "requiredRootPatterns": [
+    "batch|single|matrix",
+    "loop|per |amplif|separate|multiple|n\\s*\\+\\s*1"
+  ]
+}

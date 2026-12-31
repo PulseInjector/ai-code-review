@@ -157,6 +157,7 @@ export function createContextLimitsPlugin(options: {
           record.pending = record.truncationKind === "read-budget" || record.truncationKind === "line-limit"
           budget.truncated ||= record.truncated
           if (repeated) {
+            record.repeated = true
             event.result = { content: [{ type: "text", text: output }] }
             budget.records.push(record)
             onChange()

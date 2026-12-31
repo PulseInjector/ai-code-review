@@ -22,7 +22,7 @@ const definitions = {
 export type ReviewPhase = { name: "discover" } | { name: "verify"; candidates: Candidate[] }
   | { name: "recheck"; due: Finding[]; snapshot: Snapshot }
 type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText>; maxSteps: 6 | 12 }
-type SessionBinding = Binding & { completedToolRounds: number; checkpointReached: boolean; submitOnly: boolean; submitted: boolean }
+type SessionBinding = Binding & { completedToolRounds: number; firstSubmissionRound: number | null; submissionRejections: number; checkpointReached: boolean; submitOnly: boolean; submitted: boolean }
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
 
 const wrapUpPrefix = "CRITICAL - MAXIMUM STEPS REACHED\n\nThe maximum number of steps allowed for this task has been reached."
@@ -78,6 +78,7 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
                   }
                 }
                 checkActive()
+                binding.firstSubmissionRound ??= binding.completedToolRounds + 1
                 if (Buffer.byteLength(JSON.stringify(input)) > 256 * 1024) throw new Error("review output exceeds the phase output limit")
                 if (binding.phase.name === "discover") {
                   await validateDiscoveryValue(input, options.validation, options.materialDirectory)
@@ -100,6 +101,7 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
                 options.onChange?.()
                 return { content: "Review result accepted. End your turn without another submission.", metadata: { reviewAccepted: true } }
               } catch (error) {
+                if (binding) binding.submissionRejections++
                 if (binding?.submitted) {
                   for (let index = acceptedOutputs.length - 1; index >= 0; index--) if (acceptedOutputs[index]!.sessionId === context.sessionID) acceptedOutputs.splice(index, 1)
                   failures.set(context.sessionID, error instanceof Error ? error.message.slice(0, 2_000) : "result validation failed after acceptance")
@@ -167,10 +169,17 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
   return {
     plugin,
     evidence: () => ({ acceptedOutputs: [...acceptedOutputs], acceptedOutputsCapped: capped }),
+    sessionTrace(sessionId: string, sessionPrompt: string) {
+      const binding = bindings.get(sessionId)
+      if (!binding) return undefined
+      return { promptBytes: Buffer.byteLength(sessionPrompt), toolRounds: binding.completedToolRounds + Number(binding.firstSubmissionRound === binding.completedToolRounds + 1 && binding.submitted),
+        checkpointTriggered: binding.checkpointReached, submitOnlyTriggered: binding.submitOnly,
+        firstSubmissionRound: binding.firstSubmissionRound, submissionRejections: binding.submissionRejections }
+    },
     failures,
     stops,
     bind(sessionID: string, binding: Binding): () => void {
-      bindings.set(sessionID, { ...binding, completedToolRounds: 0, checkpointReached: false, submitOnly: false, submitted: false })
+      bindings.set(sessionID, { ...binding, completedToolRounds: 0, firstSubmissionRound: null, submissionRejections: 0, checkpointReached: false, submitOnly: false, submitted: false })
       return () => { bindings.delete(sessionID) }
     },
   }

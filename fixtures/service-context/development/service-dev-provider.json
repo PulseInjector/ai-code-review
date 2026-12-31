@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-provider",
+  "split": "development",
+  "category": "provider",
+  "service": "notifications",
+  "sibling": "relay",
+  "symbol": "queueNotice",
+  "targetPath": "src/notifications.js",
+  "base": "export function queueNotice(value, api) {\n  return api.send({to: value, channel: \"email\"})\n}\n",
+  "defect": "export function queueNotice(value, api) {\n  return api.send({to: value})\n}\n",
+  "normal": "export function queueNotice(value, api) {\n  return api.send({channel: \"email\", to: value})\n}\n",
+  "fix": "export function queueNotice(value, api) {\n  return api.send({to: value, channel: \"email\"})\n}\n",
+  "contract": "export const accepts = request => request.channel === \"email\"\n"
+}

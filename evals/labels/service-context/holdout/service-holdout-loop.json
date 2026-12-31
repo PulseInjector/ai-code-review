@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-loop",
+  "sentinel": "S3_SERVICE_TRUTH_service-holdout-loop",
+  "oracle": "accepts(calls)",
+  "requiredRootPatterns": [
+    "station|readMany|read",
+    "loop|per |amplif|separate|multiple|n\\s*\\+\\s*1"
+  ]
+}

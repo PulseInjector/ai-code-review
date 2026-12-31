@@ -163,6 +163,7 @@ const matrix: Record<string, () => void | Promise<void>> = {
       await mkdir(join(dir, "src"))
       await mkdir(join(dir, "evals"))
       await mkdir(join(dir, "fixtures/java-eval"), { recursive: true })
+      await mkdir(join(dir, "fixtures/service-context"))
       for (const p of ["package.json", "bun.lock", "scripts/check-boundaries.ts"]) {
         await mkdir(join(dir, p, ".."), { recursive: true })
         await writeFile(join(dir, p), "baseline")

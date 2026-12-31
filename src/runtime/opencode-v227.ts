@@ -225,18 +225,20 @@ async function runSession(options: {
     if (interruptRequested) return
     interruptRequested = true
     policy.cancelSession(sessionID)
+    options.metering?.cancelSession(sessionID)
     settleInterrupt?.()
     void host.sessions.interrupt({ sessionID }).catch(() => undefined)
   }
   signal.addEventListener("abort", onAbort, { once: true })
   let usage = unknownUsage("session usage was not settled")
   let releaseOutput = () => {}
+  const sessionTrace = () => options.reviewOutput.sessionTrace(sessionID, prompt.text)
   const interruptedCode = (): Failure["code"] => stopped() === "read-budget-exhausted" ? "read-budget"
     : signal.reason === "discovery-timeout" || signal.reason === "verification-timeout" ? stageTimeoutCode(phase.phase) : "run-interrupted"
   const unsettledUsage = (reason: string) => options.metering?.unsettledUsage(sessionID, reason) ?? unknownUsage(reason)
   const interruptedResult = (): PhaseResult => ({
     name: prompt.name, sessionID, status: signal.reason === "discovery-timeout" || signal.reason === "verification-timeout" ? "timeout" : stopped(),
-    error: "runtime stopped before the session settled", code: interruptedCode(), usage: unsettledUsage("runtime stopped before the session settled"),
+    reviewTrace: sessionTrace(), error: "runtime stopped before the session settled", code: interruptedCode(), usage: unsettledUsage("runtime stopped before the session settled"),
   })
   try {
     if (options.reviewPhase) releaseOutput = options.reviewOutput.bind(sessionID, { phase: options.reviewPhase, signal, deadlineEpochMs: phase.deadlineEpochMs, promptDigest: hashText(prompt.text), maxSteps: options.maxSteps })
@@ -274,24 +276,24 @@ async function runSession(options: {
         const outputSubmissions = output?.trace
         const text = output?.kind === "complete" ? output.text : last?.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").trim()
         if (completed.assistants.some((assistant) => assistant.finish === "content-filter")) {
-          return { name: prompt.name, sessionID, status: "failed", error: "the model stopped on the provider content filter", code: "model-refusal", usage, steps, outputSubmissions }
+          return { name: prompt.name, sessionID, status: "failed", error: "the model stopped on the provider content filter", code: "model-refusal", usage, steps, outputSubmissions, reviewTrace: sessionTrace() }
         }
         const outputStop = options.reviewOutput.stops.get(sessionID)
-        if (outputStop) return { name: prompt.name, sessionID, status: "failed", code: outputStop, error: "The review step budget ended before a valid submission.", usage, steps, outputSubmissions }
+        if (outputStop) return { name: prompt.name, sessionID, status: "failed", code: outputStop, error: "The review step budget ended before a valid submission.", usage, steps, outputSubmissions, reviewTrace: sessionTrace() }
         if (terminalError || idle.outcome !== "succeeded") {
           const code = sessionFailureCode(terminalError, policy, sessionID)
           if (terminalError?.type === "provider.timeout" || terminalError?.type === "provider.transport" || code === stageTimeoutCode(phase.phase)) usage = unsettledUsage("the interrupted request did not settle provider usage")
-          return { name: prompt.name, sessionID, status: code === stageTimeoutCode(phase.phase) ? "timeout" : "failed", error: terminalError?.message ?? "model session failed", code, usage, steps, outputSubmissions }
+          return { name: prompt.name, sessionID, status: code === stageTimeoutCode(phase.phase) ? "timeout" : "failed", error: terminalError?.message ?? "model session failed", code, usage, steps, outputSubmissions, reviewTrace: sessionTrace() }
         }
         if (output?.kind === "failed") {
           const error = boundedErrorText(output.error)
-          return { name: prompt.name, sessionID, status: "failed", error, code: validationFailureCode(error), usage, steps, outputSubmissions, rawText: output.rawText ?? text?.slice(0, 256 * 1024) }
+          return { name: prompt.name, sessionID, status: "failed", error, code: validationFailureCode(error), usage, steps, outputSubmissions, reviewTrace: sessionTrace(), rawText: output.rawText ?? text?.slice(0, 256 * 1024) }
         }
         if (!text || completed.assistants.some((assistant) => assistant.finish === "length" || assistant.finish === "error") || Buffer.byteLength(text) > 256 * 1024) {
-          return { name: prompt.name, sessionID, status: "failed", error: "model returned no usable complete assistant text", code: "model-format", usage, steps, outputSubmissions }
+          return { name: prompt.name, sessionID, status: "failed", error: "model returned no usable complete assistant text", code: "model-format", usage, steps, outputSubmissions, reviewTrace: sessionTrace() }
         }
         policy.settleSession(sessionID)
-        return { name: prompt.name, sessionID, status: "complete", text, usage, steps, outputSubmissions }
+        return { name: prompt.name, sessionID, status: "complete", text, usage, steps, outputSubmissions, reviewTrace: sessionTrace() }
       }
       if (now() >= phase.deadlineEpochMs) {
         return { name: prompt.name, sessionID, status: "timeout", error: "the phase deadline elapsed before the session settled",
@@ -351,7 +353,7 @@ export async function runRuntime(
   let activePhases = 0
   const outputEvidence = () => reviewOutput?.evidence() ?? { acceptedOutputs: [], acceptedOutputsCapped: false }
   const emitProgress = () => {
-    const checkpoint = { sessions: [...sessions], readBudget: budget, cleanup: { ...cleanup }, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, ...outputEvidence(), ...policy?.evidence(), phaseDeadlines: { ...echoedDeadlines } }
+    const checkpoint = { sessions: [...sessions], readBudget: budget, cleanup: { ...cleanup }, checkpointSequence: ++checkpointSequence, submissions, requests: ledger, traces: metering.traces(), ...outputEvidence(), ...policy?.evidence(), phaseDeadlines: { ...echoedDeadlines } }
     if (outcome) onProgress({ kind: "terminal", record: { ...outcome, ...checkpoint } })
     else {
       const activeUsages = [...activeSessions].map((id) => metering.unsettledUsage(id, "active session usage is not settled"))
@@ -381,6 +383,7 @@ export async function runRuntime(
     policy = createRequestPolicyPlugin({
       ledger,
       onChange: emitProgress,
+      onAttempt: metering.registerAttempt,
       limits: input.phaseDeadlines.requestLimits ?? requestLimits,
     })
     reviewOutput = createReviewOutput({
@@ -461,7 +464,7 @@ export async function runRuntime(
           reportSubmission: (sessionId, value) => { const registration = submissions.find((item) => item.sessionId === sessionId); if (!registration) throw new Error("unregistered prompt submission"); registration.submission = value; emitProgress() } }), activeDeadline)
         let result: PhaseResult = attempted.kind === "completed" ? attempted.value : {
           name: prompt.name, status: "timeout", code: stageTimeoutCode(kind),
-          sessionID: registeredSessionId,
+          sessionID: registeredSessionId, reviewTrace: registeredSessionId ? reviewOutput!.sessionTrace(registeredSessionId, prompt.text) : undefined,
           error: "the session exceeded its batch or stage deadline", usage: registeredSessionId === undefined ? unknownUsage("session did not settle before its deadline") : metering.unsettledUsage(registeredSessionId, "session did not settle before its deadline"),
         }
         if (result.status === "complete") {
@@ -607,5 +610,5 @@ export async function runRuntime(
       emitProgress()
     }
   }
-  return { ...outcome, checkpointSequence: ++checkpointSequence }
+  return { ...outcome, traces: metering.traces(), checkpointSequence: ++checkpointSequence }
 }

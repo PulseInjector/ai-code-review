@@ -86,6 +86,7 @@ export type RequestPolicy = {
 export function createRequestPolicyPlugin(options: {
   ledger: RequestLedger
   onChange: () => void
+  onAttempt?: (request: object, record: RequestRecord) => void
   wallTime?: () => string
   now?: () => number
   suppressTitle?: boolean
@@ -241,7 +242,10 @@ export function createRequestPolicyPlugin(options: {
       activeRetryKind.set(event.sessionID, event.kind)
       stops.delete(event.sessionID)
     }
-    if (typeof event.request === "object" && event.request !== null) openRecords.set(event.request, record)
+    if (typeof event.request === "object" && event.request !== null) {
+      openRecords.set(event.request, record)
+      options.onAttempt?.(event.request, record)
+    }
     if (event.request instanceof Request) {
       event.request.headers.set(DEADLINE_HEADER, String(attemptDeadline))
       event.request.signal.addEventListener("abort", () => releaseProbe(record, false), { once: true })

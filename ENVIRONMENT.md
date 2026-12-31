@@ -348,7 +348,8 @@ batch execution. Each event is at most 1 MiB. The bundle contains selected
 case projections, provenance commitments, frozen limits and mapping policy;
 it contains no source archive paths or bytes, raw annotations, or license text.
 Canonical exports are `batch.json`, `cases.jsonl`, `judgements.jsonl`,
-`metrics.json`, and `summary.md`. External exports additionally include
+`metrics.json`, and `summary.md`. Internal reports include `diagnostics.json`.
+External exports also include
 `normalized-cases.jsonl`, `external-snapshot.json`, and
 `external-diagnostics.json`. External `judgements.jsonl` is empty. Execution
 outputs live under `execution/`. Runs read their committed journal and use the
@@ -371,7 +372,7 @@ quality endpoint, exact margins, material savings, latency tails, resampling
 seed, and statistical scope. Monolithic remains the product default until the
 evidence passes. Metrics v4 reports the four quality axes, the Claim Ledger,
 and End-to-End and Per-Protocol results. Config version 3, batch version 5,
-observation version 2, price version 2, catalog version 2, and truth version 2
+observation version 3, price version 2, catalog version 3, and truth version 3
 reject earlier formats. Comparison reports use `comparisonSchemaVersion: 1`.
 
 `evals/registry.json` freezes evaluation sources and allowed treatment variants.
@@ -474,7 +475,7 @@ coverage and mapping coverage have independent preregistered thresholds.
 
 `metrics.json` is validated by `evaluationMetricsExportSchema`, including arm
 reports and Control B comparisons. Run, adjudication, and replay use one renderer
-for all five exported files. The registry commits config digests and hashes eval
+for the exported files. The registry commits config digests and hashes eval
 source, fixture sources, development labels, configs, catalog, dependencies, and
 lockfile. Tests, dated prices, and acceptance label contents are excluded.
 `freeze-eval-registry.ts` replaces stale variants; `--append` explicitly preserves
@@ -549,3 +550,35 @@ A single damaged owned comment can be rebuilt only from its exact captured recei
 A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change.
 
 Action preflight failures leave admission undecided, emit a redacted error annotation and step summary, and allow the publish job to report the missing handoff. Legitimately ignored or paused events skip publication. Open findings include a copyable single-line disposition command; closed findings retain their reopen command.
+
+## External and paired evaluation
+
+An authenticated external corpus uses one manifest per upstream dataset. The
+importer checks the complete dataset against its pinned digest. The offline
+corpus check reconstructs the 8 SWR-Bench and 7 AACR-Bench cases from their
+local archives and requires complete locator mapping. The external runner
+defaults to one case and accepts an explicit limit or case ID.
+
+```sh
+bun run eval -- validate-corpus --swr /path/to/swr/manifest.json --aacr /path/to/aacr/manifest.json
+bun run eval -- external --snapshot /path/to/swr/manifest.json --config evals/configs/external-proxy.json --out /path/to/new-run --limit 8
+```
+
+Evaluation diagnostics can be replayed from journal observations. The external
+report includes discovery submissions, strict completion, simulated publication
+admission, and locator metrics. Each scheduled observation contributes to the
+denominator. The simulation applies the citation-source and coverage limits.
+
+Freeze a service-context manifest against a registered configuration and model
+route before running it. Each split schedules 48 physical runs for 12 snapshots.
+The runner alternates arm order and checks that both arms use identical target
+diffs, model routing, prompt templates, and budget policy. Arm B receives a
+fixed sibling bundle. The replay command produces the descriptive report from
+the manifest and run log.
+
+```sh
+bun run scripts/freeze-eval-registry.ts
+bun run eval -- freeze-service-context --split holdout --config evals/configs/external-proxy.json --out /path/to/paired.json
+bun run eval -- service-context --manifest /path/to/paired.json --out /path/to/new-paired-run
+bun run eval -- service-context --manifest /path/to/paired.json --log /path/to/new-paired-run/runs.jsonl
+```

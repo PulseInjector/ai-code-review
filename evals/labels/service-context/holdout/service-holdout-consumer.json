@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-consumer",
+  "sentinel": "S3_SERVICE_TRUTH_service-holdout-consumer",
+  "oracle": "accepts(run({sku: \"A\", currency: null}))",
+  "requiredRootPatterns": [
+    "currency",
+    "null|undefined|absent"
+  ]
+}

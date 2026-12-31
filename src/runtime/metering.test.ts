@@ -37,6 +37,7 @@ test("explicit compatible cache aliases retain presence and reject contradiction
 async function observer() {
   const { createMetering } = await import("./metering")
   const metering = createMetering()
+  let sequence = 0
   let hook: ((event: never) => void) | undefined
   await metering.plugin.setup({ session: { hook: async (_name: string, callback: (event: never) => void) => {
     hook = callback
@@ -44,7 +45,10 @@ async function observer() {
   } } } as never)
   return { metering, observe(response: Response, sessionID = "session") {
     if (!hook) throw new Error("metering hook was not registered")
-    const event = { sessionID, response }
+    const request = new Request("http://localhost")
+    metering.registerAttempt(request, { sequence: ++sequence, logicalCall: sequence, attempt: 1, sessionId: sessionID,
+      phase: "discovery", kind: "primary", startedAt: "2026-12-31T00:00:00Z", finishedAt: null, status: 200, outcome: "response" })
+    const event = { sessionID, response, request }
     hook(event as never)
     return event.response
   } }
@@ -75,4 +79,16 @@ test("large non-SSE JSON retains usage and SSE resumes after an overflowing line
   } })
   await observe(new Response(sse, { headers: { "content-type": "text/event-stream" } }), "sse").text()
   expect(metering.settledUsage("sse")).toMatchObject({ kind: "known", cacheRead: 5, cacheWrite: 3 })
+})
+
+test("attempt traces distinguish done, clean EOF, and transport error without buffering", async () => {
+  const { metering, observe } = await observer()
+  const done = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode("data: {}\n\ndata: [DONE]\n\n")); controller.close() } })
+  await observe(new Response(done, { headers: { "content-type": "text/event-stream" } }), "done").text()
+  const eof = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode("data: {}\n\n")); controller.close() } })
+  await observe(new Response(eof, { headers: { "content-type": "text/event-stream" } }), "eof").text()
+  const failed = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode("data: {}\n\n")); controller.error(new Error("transport")) } })
+  await expect(observe(new Response(failed, { headers: { "content-type": "text/event-stream" } }), "failed").text()).rejects.toThrow("transport")
+  expect(metering.traces().map(trace => trace.termination)).toEqual(["done", "eof", "transport-error"] )
+  expect(metering.traces("failed")[0]).toMatchObject({ firstDecodedEventMs: null, streamEofMs: null })
 })

@@ -1,5 +1,6 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
+  "familyKind": "java-single-repo",
   "familyId": "acc-branch",
   "suite": "acceptance",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_acc-branch",

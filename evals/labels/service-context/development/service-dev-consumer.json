@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-consumer",
+  "sentinel": "S3_SERVICE_TRUTH_service-dev-consumer",
+  "oracle": "accepts(run({id: 1, zone: \"west\"}))",
+  "requiredRootPatterns": [
+    "zone",
+    "missing|omits?|removed|undefined|drops?"
+  ]
+}

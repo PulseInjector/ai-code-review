@@ -1,13 +1,25 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
+  "familyKind": "java-single-repo",
   "observedTruthDigests": [
     "09c83378b55a2c3bfb11f4196f81375eec3582f80266111598fb7bb4fb338a61",
-    "6915bd6956e4460d21a93f082cf393ff202637ae7fe8f559ac825f26cfeb6ff2"
+    "6915bd6956e4460d21a93f082cf393ff202637ae7fe8f559ac825f26cfeb6ff2",
+    "3ef342c099b5d6ec6869209c1c4ab7d133a3175700da10851ba6968aa0b2da2b"
   ],
   "truthDigests": {
-    "dev": "6a8879e4b7cb615d202ef7512a9cf399633fe09f03f3b5187fbc409e37289076",
-    "acceptance": "6915bd6956e4460d21a93f082cf393ff202637ae7fe8f559ac825f26cfeb6ff2"
+    "dev": "d0a9f31cc90d15ab1ce52fcb71d7fd01f54b7c36a3815709c5c9ab2ba6a0d8f0",
+    "acceptance": "3ef342c099b5d6ec6869209c1c4ab7d133a3175700da10851ba6968aa0b2da2b"
   },
+  "serviceFamilies": [
+    {"familyId": "service-dev-consumer", "split": "development"},
+    {"familyId": "service-dev-provider", "split": "development"},
+    {"familyId": "service-dev-cycle", "split": "development"},
+    {"familyId": "service-dev-loop", "split": "development"},
+    {"familyId": "service-holdout-consumer", "split": "holdout"},
+    {"familyId": "service-holdout-provider", "split": "holdout"},
+    {"familyId": "service-holdout-cycle", "split": "holdout"},
+    {"familyId": "service-holdout-loop", "split": "holdout"}
+  ],
   "families": [
     {
       "familyId": "dev-null",

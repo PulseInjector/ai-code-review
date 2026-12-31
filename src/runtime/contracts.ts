@@ -1,3 +1,4 @@
+import { reviewSessionTraceSchema, runtimeTraceSchema } from "../history-wire"
 import { serviceContextCatalogSchema } from "../service-context"
 import { usageSchema, aggregateUsage } from "../usage"
 export { usageSchema } from "../usage"
@@ -118,7 +119,7 @@ export const workerInputSchema = z.discriminatedUnion("purpose", [
 export const readRecordSchema = z.strictObject({
   sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]),
   path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
-  firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(),
+  repeated: z.literal(true).optional(), firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(),
   status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
   truncated: z.boolean(), pending: z.boolean(), truncationKind: truncationKindSchema.optional(),
   nextOffset: z.int().positive().optional(),
@@ -139,6 +140,7 @@ export type OutputSubmissionTrace = z.infer<typeof outputSubmissionTraceSchema>
 const phaseCommon = {
   name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: usageSchema, durationMs: z.int().nonnegative().optional(),
   outputSubmissions: outputSubmissionTraceSchema.optional(),
+  reviewTrace: reviewSessionTraceSchema.optional(),
   steps: z.strictObject({ count: z.int().nonnegative().nullable(), source: z.enum(["assistant-messages", "unavailable"]) }).optional(),
   salvage: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("none") }), z.strictObject({ kind: z.literal("accepted"), sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, candidateIds: z.array(z.string()), callIds: z.array(z.string()), textDigest: digestSchema })]).optional(),
 }
@@ -156,6 +158,7 @@ export const phaseResultSchema = z.discriminatedUnion("status", [
 ])
 const runCommon = {
   sessions: z.array(phaseResultSchema), usage: usageSchema, readBudget: readBudgetSchema,
+  traces: z.array(runtimeTraceSchema).max(256).optional(),
   // A close failure is recorded beside the primary terminal outcome instead of replacing it, so
   // an outright model failure keeps its own code and a clean run keeps its settled usage.
   cleanup: z.strictObject({ hostClosed: z.boolean(), forced: z.boolean(), closeFailure: z.string().min(1).max(2_000).optional() }),
@@ -215,6 +218,6 @@ export function runtimeFailure(
   return {
     status, error, code, sessions: [], usage: unknownUsage("worker usage was not settled"),
     readBudget: emptyReadBudget(), cleanup: { hostClosed: false, forced },
-    acceptedOutputs: [], acceptedOutputsCapped: false, breakerPolicy: { failureThreshold: 3, failureWindowMs: 30_000, cooldownMs: 30_000 }, breakerEvents: [], breakerEventsCapped: false, checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
+    acceptedOutputs: [], acceptedOutputsCapped: false, breakerPolicy: { failureThreshold: 3, failureWindowMs: 30_000, cooldownMs: 30_000 }, breakerEvents: [], breakerEventsCapped: false, traces: [], checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
   }
 }

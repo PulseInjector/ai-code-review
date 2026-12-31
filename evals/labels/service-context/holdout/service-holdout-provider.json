@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-provider",
+  "sentinel": "S3_SERVICE_TRUTH_service-holdout-provider",
+  "oracle": "run(\"next\", {list: accepts})",
+  "requiredRootPatterns": [
+    "page.?size|100",
+    "50|maximum|limit|exceed"
+  ]
+}

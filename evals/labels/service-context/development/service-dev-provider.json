@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-provider",
+  "sentinel": "S3_SERVICE_TRUTH_service-dev-provider",
+  "oracle": "run(\"sample\", {send: accepts})",
+  "requiredRootPatterns": [
+    "channel",
+    "missing|omit|requir|undefined"
+  ]
+}

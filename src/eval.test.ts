@@ -116,8 +116,11 @@ test("paired Control A shares candidate digests and physical cost without leakin
         expect(observation.sessionWorkMs).toBe(observation.stages.reduce((sum,s)=>sum+s.ms,0))
       }
     }
+    const originalDiagnostics = await readFile(join(scratch, "batch", "diagnostics.json"), "utf8")
+    expect(JSON.parse(originalDiagnostics).firstDecodedEventMs.count).toBeGreaterThan(0)
     await rm(join(scratch, "batch"), { recursive: true })
     await expect(reportEvaluation({ batchId: summary.batchId, location, out: join(scratch, "report") })).resolves.toHaveProperty("inputsDigest")
+    expect(await readFile(join(scratch, "report", "diagnostics.json"), "utf8")).toBe(originalDiagnostics)
     const full = await runEvaluation({ suite: "dev", configPath: "evals/configs/control-a-full-flow.json", out: join(scratch, "full"), selection: { kind: "case", id: "dev-null:defect" } }, { env })
     expect(full.failed).toBe(0)
     const fullData = await readEvaluation(full.batchId, location)

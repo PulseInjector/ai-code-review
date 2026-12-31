@@ -95,7 +95,7 @@ export function vector() {
   })
   const observation = (index: number, patch: Partial<Observation> = {}) => {
     const body = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       batchId: batch.batchId,
       observationId: batch.schedule[index]!.observationId,
       at: batch.at,
@@ -115,6 +115,9 @@ export function vector() {
       usage: knownUsage(10, 5),
       physicalUsage: knownUsage(10, 5),
       evidence: {},
+      traces: [],
+      diagnostics: { repoFileCount: null, admittedSnapshotBytes: null, omittedPathsByReason: {}, inlinePatchShare: null, sessions: [],
+        duplicateCallsBlocked: null, logicalCalls: null, wireAttempts: null, discoverySubmissionState: "failed", simulatedPublicationAdmitted: false },
       rechecks: [],
       ...patch
     }
