@@ -154,7 +154,7 @@ export function createContextLimitsPlugin(options: {
               : nativeTruncated ? "search-limit" : undefined
           record.truncationKind = truncationKind
           record.truncated = record.truncationKind !== undefined && record.truncationKind !== "pagination"
-          record.pending = record.truncated
+          record.pending = record.truncationKind === "read-budget" || record.truncationKind === "line-limit"
           budget.truncated ||= record.truncated
           if (repeated) {
             event.result = { content: [{ type: "text", text: output }] }

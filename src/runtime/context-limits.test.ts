@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { resolveModelRouting } from "../model-routing"
 import { runIsolatedWorker } from "./worker-process"
-import { resultToolResponse } from "./test-provider"
+import { resultToolResponse, resultToolsResponse } from "./test-provider"
 
 test("completed tool repeats use charged pointers while options and clipped reads stay distinct", async () => {
   const root = await mkdtemp(join(tmpdir(), "review-completed-tools-"))
@@ -27,6 +27,10 @@ test("completed tool repeats use charged pointers while options and clipped read
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     requests.push(await request.text())
     const call = calls[requests.length - 1]
+    if (call?.[0] === "grep") return resultToolsResponse([
+      { name: "grep", arguments: JSON.stringify(call[1]) },
+      { name: "glob", arguments: JSON.stringify({ path: "head", pattern: "**/*.txt", limit: 1 }) },
+    ])
     if (call) return resultToolResponse(call[0], JSON.stringify(call[1]))
     if (requests.length === 10) return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
     return new Response('data: {"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
@@ -41,17 +45,28 @@ test("completed tool repeats use charged pointers while options and clipped read
     })
     expect(result.status).toBe("complete")
     const records = result.readBudget.records
-    expect(records).toHaveLength(calls.length)
-    expect(records[0]).toMatchObject({ limit: 200, lastLine: 200, truncationKind: "pagination" })
-    expect(records[1]!.returnedBytes).toBeLessThan(200)
+    const reads = records.filter(({ tool }) => tool === "read")
+    const completedGlobs = records.filter(({ tool, limit }) => tool === "glob" && limit === 50)
+    expect(records).toHaveLength(calls.length + 2)
+    expect(reads[0]).toMatchObject({ limit: 200, lastLine: 200, truncationKind: "pagination" })
+    expect(reads[1]!.returnedBytes).toBeLessThan(200)
     expect(requests[2]).toContain("Exact repeat of completed read call")
     expect(requests[2]).toContain("Continue with offset 201")
-    expect(records[2]).toMatchObject({ limit: 250, firstLine: 201, lastLine: 260 })
-    for (const record of records.slice(3, 5)) expect(record).toMatchObject({ limit: 50, truncated: true })
-    expect(records[5]!.returnedBytes).toBe(records[6]!.returnedBytes)
-    expect(requests[7]?.match(/Exact repeat of completed glob call/gu)).toBeNull()
-    expect(records[7]!.truncated).toBe(true)
-    expect(records[8]).toMatchObject({ truncated: true, returnedBytes: records[7]!.returnedBytes })
+    expect(reads[2]).toMatchObject({ limit: 250, firstLine: 201, lastLine: 260 })
+    for (const [tool, limit] of [["grep", 50], ["glob", 1]] as const) {
+      const searches = records.filter((record) => record.tool === tool && record.limit === limit)
+      expect(searches).toHaveLength(2)
+      for (const record of searches) expect(record).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: false })
+      expect(searches[1]!.returnedBytes).toBe(searches[0]!.returnedBytes)
+      expect(requests[5]).not.toContain("Exact repeat of completed " + tool + " call")
+    }
+    expect(requests[5]?.match(/Consider using a more specific path or pattern\./gu)).toHaveLength(4)
+    expect(completedGlobs[0]!.returnedBytes).toBe(completedGlobs[1]!.returnedBytes)
+    expect(requests[7]).not.toContain("Exact repeat of completed glob call")
+    expect(reads[3]!.truncated).toBe(true)
+    expect(reads[4]).toMatchObject({ truncated: true, returnedBytes: reads[3]!.returnedBytes })
+    expect(records.every(({ returnedBytes }) => returnedBytes <= 2_500)).toBe(true)
     expect(records.reduce((sum, { returnedBytes }) => sum + returnedBytes, 0)).toBe(result.readBudget.consumedBytes)
+    expect(result.readBudget.consumedBytes).toBeLessThanOrEqual(32_768)
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 25_000)

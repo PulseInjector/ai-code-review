@@ -3,12 +3,13 @@ import { validateChangeAnchor } from "./phase-validation"
 import { gitShaSchema } from "./identity"
 import { completeCheckpointSchema } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { parseReviewInput } from "./cli"
 import { analyzeContext, prepareContext, type ReviewLimits } from "./context"
+import * as gitBlobs from "./git-blobs"
 
 function git(repo: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", repo, ...args], {
@@ -140,6 +141,59 @@ test("oversized supporting files remain visible in partial coverage", async () =
     expect(manifest.coverage.incompletePaths.map(({ path }) => path)).toEqual(["caller.txt"])
     expect(manifest.files.filter(({ path }) => path === "caller.txt").every(({ reason }) => reason === "snapshot-limit")).toBe(true)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("change-only analysis keeps incremental rename anchors and content-based admission", async () => {
+  const { root, repo } = await repository()
+  const blobReads = spyOn(gitBlobs, "readGitBlobs")
+  try {
+    await mkdir(join(repo, "vendor"))
+    await writeFile(join(repo, "vendor/original.yaml"), "apiVersion: v1\nkind: Service\nspec: {}\n")
+    await writeFile(join(repo, "vendor/changed.json"), '{"apiVersion":"v1","kind":"Service","spec":{}}\n')
+    await writeFile(join(repo, "vendor/plain.json"), "{}\n")
+    await writeFile(join(repo, "changed.ts"), "export const value = 1;\n")
+    const supportingPaths = ["support.ts", "oversized.ts", "vendor/stable.yaml", "vendor/stable.json"]
+    await writeFile(join(repo, "support.ts"), "console.log(value);\n" + " ".repeat(800))
+    await writeFile(join(repo, "oversized.ts"), "x".repeat(1_025))
+    await writeFile(join(repo, "vendor/stable.yaml"), "kind: Service\napiVersion: v1\n")
+    await writeFile(join(repo, "vendor/stable.json"), '{"kind":"Service","apiVersion":"v1"}\n')
+    const base = commit(repo, "base")
+    git(repo, "mv", "vendor/original.yaml", "vendor/renamed.yaml")
+    const discoveryFromSha = commit(repo, "checkpoint rename")
+    git(repo, "rm", "vendor/renamed.yaml")
+    await writeFile(join(repo, "vendor/changed.json"), '{"apiVersion":"v1","kind":"Service","spec":{"ports":[]}}\n')
+    await writeFile(join(repo, "vendor/plain.json"), '{"x":1}\n')
+    await writeFile(join(repo, "changed.ts"), "export const value = 2;\n")
+    const head = commit(repo, "head")
+    const limits = { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 1_024 }
+    const full = await analyzeContext({ repo, base, head }, limits, undefined, { discoveryFromSha })
+    const requestedOids = () => blobReads.mock.calls.flatMap(([{ objects }]) => objects.map(({ oid }) => oid))
+    const supportingOids = supportingPaths.map((path) => git(repo, "rev-parse", base + ":" + path))
+    expect(requestedOids()).toEqual(expect.arrayContaining([supportingOids[0], supportingOids[2], supportingOids[3]]))
+    blobReads.mockClear()
+    const changesOnly = await analyzeContext({ repo, base, head }, limits, undefined, { discoveryFromSha, includeSupportingFiles: false })
+
+    expect(changesOnly.manifest.changes).toEqual(full.manifest.changes)
+    expect(changesOnly.manifest.changes.find(({ newPath }) => newPath === "vendor/changed.json")).toMatchObject({
+      included: true, admission: [{ kind: "admitted", forceRules: ["force.kubernetes"], noiseRules: ["noise.vendored"] }],
+    })
+    expect(changesOnly.manifest.changes.find(({ oldPath }) => oldPath === "vendor/renamed.yaml")).toMatchObject({
+      included: true, fullDeletedPath: "vendor/original.yaml", fullDeletedLines: [{ startLine: 1, endLine: 3 }],
+    })
+    expect(changesOnly.manifest.changes.find(({ newPath }) => newPath === "vendor/plain.json")?.reason).toBe("excluded-path")
+    expect(full.manifest.coverage.incompletePaths).toContainEqual({ path: "support.ts", reason: "snapshot-limit" })
+    expect(full.materialFiles.has("head/vendor/stable.yaml")).toBe(true)
+    expect(changesOnly.manifest.status).toBe("complete")
+    const changesOnlyOids = requestedOids()
+    for (const [index, path] of supportingPaths.entries()) {
+      expect(changesOnlyOids).not.toContain(supportingOids[index]!)
+      expect(changesOnly.materialFiles.has("head/" + path)).toBe(false)
+      expect(changesOnly.materialFiles.has("merge-base/" + path)).toBe(false)
+    }
+  } finally {
+    blobReads.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test("preparation refuses Git work after the shared deadline", async () => {

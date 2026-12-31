@@ -661,7 +661,9 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         const blobEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
         const limits = configuration === null ? undefined : parseReviewConfiguration(JSON.parse(strictDecoder.decode(configuration.bytes)))
         const { manifest: prepared } = await analyzeContext({ repo: directory, base, head }, limits,
-          Date.now() + Math.min(budget.stageRemainingMs(stage), budget.remainingMs()), { gitEnvironment: blobEnv, ...(from ? { discoveryFromSha: from } : {}) })
+          Date.now() + Math.min(budget.stageRemainingMs(stage), budget.remainingMs()), {
+            gitEnvironment: blobEnv, includeSupportingFiles: false, ...(from ? { discoveryFromSha: from } : {}),
+          })
         const paths = prepared.changes.flatMap(({ included, newPath }) => included && newPath ? [newPath] : [])
         const deletedAnchors = prepared.changes.filter(({ included }) => included).map((change) => ({ path: change.fullDeletedPath ?? change.oldPath ?? change.newPath ?? "", sourceSha: mergeBase, intervals: change.fullDeletedLines })).filter(({ path }) => path !== "")
         return {

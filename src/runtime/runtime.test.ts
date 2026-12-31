@@ -101,9 +101,19 @@ describe("controlled model runtime", () => {
     expect(budget.records.at(-1)).toMatchObject({ firstLine: null, lastLine: null })
     expect(budget.records.find(({ callID }) => callID === "line")?.pending).toBe(false)
 
-    record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
+    const search = record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: "matching output\n" }], metadata: { truncated: true } } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: true, firstLine: null, lastLine: null })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: false, firstLine: null, lastLine: null })
+    expect(search.result.metadata?.truncated).toBe(true)
+
+    const clippedSearch = record({ id: "clipped-search", tool: "grep", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: "界".repeat(100) }], metadata: { truncated: true } } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "read-budget", truncated: true, pending: true })
+    expect(Buffer.byteLength(clippedSearch.result.content[0]!.text)).toBeLessThanOrEqual(256)
+    expect(clippedSearch.result.content[0]!.text).toContain("narrow the search")
+    record({ id: "retry-search", tool: "grep", input: { path: ".", limit: 1 },
+      result: { content: [{ type: "text", text: "matching output\n" }] } })
+    expect(budget.records.find(({ callID }) => callID === "clipped-search")?.pending).toBe(false)
 
     record({ id: "budget", tool: "read", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: `1: ${"x".repeat(500)}\n` }] } })

@@ -1,7 +1,7 @@
 import { validateChangeAnchor } from "./phase-validation"
 import { hashJson } from "./canonical-json"
 import { initializeState } from "./state"
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { createHash } from "node:crypto"
@@ -10,6 +10,7 @@ import { dirname, join } from "node:path"
 import { BudgetExhaustedError, createBudget, type Clock, type ExecutionBudget } from "./budget"
 import { commentStateSchema, parseStateBlock, renderCommentBody, runUrl } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema } from "./context"
+import * as gitBlobs from "./git-blobs"
 import { commentIdSchema, digestSchema, gitShaSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema, type ActionsExecution, type Failure, type PullRequestIdentity } from "./pr-contracts"
 import {
@@ -912,6 +913,45 @@ test("readFixedSnapshot recomputes the merge base and changed head paths from fi
     expect(String(evidence.mergeBaseSha)).toBe(fixture.baseSha)
     expect(evidence.changedHeadPaths).toEqual(["src/A.java", "src/New.java"])
   } finally {
+    await fixture.dispose()
+  }
+})
+
+test("readFixedSnapshot preserves exact anchors without reading supporting blobs", async () => {
+  const snapshotLimit = 256 * 1024
+  const supportingFiles = {
+    "src/caller.ts": "console.log(value);\n" + " ".repeat(192 * 1024),
+    "src/oversized.ts": "x".repeat(snapshotLimit + 1),
+    "vendor/stable.yaml": "apiVersion: v1\nkind: Service\n# " + "x".repeat(96 * 1024),
+  }
+  const fixture = await repositoryFixture({
+    files: { ...supportingFiles,
+      "src/changed.ts": "export const value = 1;\n",
+      "src/removed.ts": "const removed = 0;\nconsole.log(removed);\n",
+      "review.config.json": JSON.stringify({ maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: snapshotLimit }),
+    },
+    headFiles: { "src/changed.ts": "export const value = 2;\n", "src/removed.ts": null },
+  })
+  const blobReads = spyOn(gitBlobs, "readGitBlobs")
+  try {
+    const baseSha = gitShaSchema.parse(fixture.baseSha)
+    const evidence = await reader({ origin: fixture.origin }).readFixedSnapshot({
+      identity, baseSha, headSha: gitShaSchema.parse(fixture.headSha), configurationPath: "review.config.json", budget: budget(),
+      sources: [{ side: "head", path: "src/changed.ts" }],
+    })
+    expect(evidence.changedHeadPaths).toEqual(["src/changed.ts"])
+    expect(evidence.deletedAnchors).toEqual([
+      { path: "src/changed.ts", sourceSha: baseSha, intervals: [{ startLine: 1, endLine: 1 }] },
+      { path: "src/removed.ts", sourceSha: baseSha, intervals: [{ startLine: 1, endLine: 2 }] },
+    ])
+    expect(evidence.sources).toEqual([{ side: "head", path: "src/changed.ts", text: "export const value = 2;\n" }])
+    const requestedOids = blobReads.mock.calls.flatMap(([{ objects }]) => objects.map(({ oid }) => oid))
+    expect(requestedOids).toContain(git(fixture.origin, "rev-parse", baseSha + ":src/removed.ts"))
+    for (const path of Object.keys(supportingFiles)) {
+      expect(requestedOids).not.toContain(git(fixture.origin, "rev-parse", baseSha + ":" + path))
+    }
+  } finally {
+    blobReads.mockRestore()
     await fixture.dispose()
   }
 })
