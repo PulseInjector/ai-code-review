@@ -365,7 +365,7 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
       : sub === "reserve" ? ["--suite","--config","--slots"]
       : sub === "import" ? ["--source", "--input", "--repos", "--out"]
       : sub === "validate-corpus" ? ["--swr", "--aacr"]
-      : sub === "service-context" ? ["--manifest", "--log", "--out"]
+      : sub === "service-context" ? ["--manifest", "--log", "--adjudications", "--out"]
       : sub === "freeze-service-context" ? ["--split", "--config", "--out"]
       : sub === "external" ? ["--snapshot", "--config", "--out", "--case", "--limit"]
       : sub === "pending"
@@ -408,8 +408,9 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
   }
   if (sub === "service-context") {
     const { replayPairedReport, runServiceContextEvaluation } = await import("./eval-service-context")
-    const manifestPath = required("--manifest"), log = values.get("--log")
-    const report = log ? await replayPairedReport(manifestPath, log) : await runServiceContextEvaluation({ manifestPath, out: required("--out") }, { env })
+    const manifestPath = required("--manifest"), log = values.get("--log"), adjudications = values.get("--adjudications")
+    if (adjudications && !log) throw new Error("--adjudications requires --log")
+    const report = log ? await replayPairedReport(manifestPath, log, adjudications) : await runServiceContextEvaluation({ manifestPath, out: required("--out") }, { env })
     const out = values.get("--out")
     if (log && out) await writeFile(resolve(out), canonicalJson(report) + "\n", { flag: "wx", mode: 0o600 })
     return { ...report, exitCode: report.complete === report.scheduled ? 0 : 1 }

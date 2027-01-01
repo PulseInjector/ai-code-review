@@ -588,13 +588,17 @@ Freeze a service-context manifest against a registered configuration and model
 route before running it. Each split schedules 48 physical runs for 12 snapshots.
 The runner alternates arm order and checks that both arms use identical target
 diffs, model routing, prompt templates, and budget policy. Arm B receives a
-fixed sibling bundle. Paired manifests, execution rows, and reports use version
-2. The budget digest binds the step policy, read limits, and effective snapshot
-limits. Replay
-recomputes scores from the bounded execution rows and frozen version 4 service
-truths. A dual-source keep requires one displayed finding anchored on the defect
-lines, with both its citation and verification evidence overlapping the decisive
-sibling contract lines. External-corpus diagnostics use version 3.
+fixed sibling bundle. Paired manifests and execution rows use version 2;
+paired reports use version 3 and record `scoringMode` (`regex` or
+`adjudicated`) plus `adjudicationDigest`. The budget digest binds the step
+policy, read limits, and effective snapshot limits. Replay recomputes scores
+from the bounded execution rows and frozen version 4 service truths. Passing
+`--adjudications` binds blinded causal judgements to sealed `(outcomeDigest,
+candidateId)` pairs while still enforcing target defect-line overlap and
+decisive sibling contract-line overlap. A dual-source keep requires one
+displayed finding anchored on the defect lines, with both its citation and
+verification evidence overlapping the decisive sibling contract lines.
+External-corpus diagnostics use version 3.
 
 Holdout exposure follows the fixture lineage across scoring edits and provider
 changes. The runner claims first-observation exposure after a model response.
@@ -606,5 +610,5 @@ holdout records zero-response unburned exposure.
 bun run scripts/freeze-eval-registry.ts
 bun run eval -- freeze-service-context --split holdout --config evals/configs/external-proxy.json --out /path/to/paired.json
 bun run eval -- service-context --manifest /path/to/paired.json --out /path/to/new-paired-run
-bun run eval -- service-context --manifest /path/to/paired.json --log /path/to/new-paired-run/runs.jsonl
+bun run eval -- service-context --manifest /path/to/paired.json --log /path/to/new-paired-run/runs.jsonl [--adjudications /path/to/paired-adjudications.json]
 ```

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { freezePairedManifest, parsePairedManifest, replayPairedReport, runServiceContextEvaluation, scorePairedRuns, type PairedManifest } from "./eval-service-context"
+import { buildPairedBlindPackets, freezePairedManifest, parsePairedManifest, replayPairedReport, runServiceContextEvaluation, scorePairedRuns, type PairedManifest } from "./eval-service-context"
 import { reserveAcceptance } from "./eval-acceptance"
 import { resolveStoreLocation } from "./local-store"
 import { canonicalJson, hashJson } from "./canonical-json"
@@ -41,7 +41,7 @@ test("replay recomputes improvement from epistemic unknowns and misses on settle
   } : slot.execution }))
   expect(manifest.schedule.slice(0, 4).map(({ arm }) => arm)).toEqual(["a", "b", "b", "a"])
   const score = scorePairedRuns(manifest, rows)
-  expect(score).toMatchObject({ scheduled: 48, complete: 3, defectFamiliesPassing: 1, defectFamiliesImproved: 1 })
+  expect(score).toMatchObject({ schemaVersion: 3, scoringMode: "regex", adjudicationDigest: null, scheduled: 48, complete: 3, defectFamiliesPassing: 1, defectFamiliesImproved: 1 })
   expect(score.runs.filter(run => run.status === "missing")).toHaveLength(44)
   expect(score.runs.find(run => run.caseId === rows[0]!.caseId && run.arm === "a" && run.repeat === 1)?.expectedRootOutcome).toBe("epistemic-unknown")
   expect(scorePairedRuns(manifest, rows.filter(slot => slot.arm === "a" || slot.repeat === 1)).defectFamiliesPassing).toBe(0)
@@ -183,3 +183,77 @@ test("a reservation from the original holdout still blocks a fresh first-observa
   expect(await Bun.file(join(out, "exposure.json")).json()).toEqual({ acceptance: "previously-observed", exposureReceipt: null })
   expect(await Bun.file(join(REVIEW_HISTORY_DIRECTORY, "acceptance-reservations", manifest.holdoutLineage, "reservation.json")).exists()).toBe(false)
 }, 15_000)
+
+test("blinded adjudication replay accepts synonym wording only when structural anchors hold", async () => {
+  const cycleRows = manifest.schedule.filter(({ caseId }) => caseId === "service-holdout-cycle:defect").map(slot => {
+    const r = row(slot)
+    if (r.arm === "b") r.execution.displayedFindings[0]!.rootCause = "The refresh operation calls into billing directly."
+    return seal(r)
+  })
+  const loopRows = manifest.schedule.filter(({ caseId }) => caseId === "service-holdout-loop:defect").map(slot => {
+    const r = row(slot)
+    if (r.arm === "b") {
+      r.execution.displayedFindings[0]!.rootCause = "Calls read once for each station instead of batching."
+      r.execution.displayedFindings[0]!.consequence = "Extra RPC calls."
+      r.execution.displayedFindings[0]!.verificationReason = "Confirmed."
+    }
+    return seal(r)
+  })
+  const combined = [...cycleRows, ...loopRows].sort((x, y) => {
+    const order = (s: { caseId: string; repeat: number; arm: string }) => manifest.schedule.findIndex(item => item.caseId === s.caseId && item.repeat === s.repeat && item.arm === s.arm)
+    return order(x) - order(y)
+  })
+  expect(scorePairedRuns(manifest, combined).defectFamiliesPassing).toBe(0)
+  const { packets, bindings } = buildPairedBlindPackets(manifest, combined)
+  expect(packets).toHaveLength(4)
+  for (const packet of packets) {
+    expect(packet).not.toHaveProperty("arm")
+    expect(packet).not.toHaveProperty("familyId")
+    expect(packet).not.toHaveProperty("caseId")
+    expect(packet).not.toHaveProperty("repeat")
+  }
+  const sealAdj = (judgements: { outcomeDigest: string; candidateId: string; decision: "root-cause-correct" | "unrelated" | "undecidable"; reason: string }[]) =>
+    seal({ schemaVersion: 1, manifestDigest: manifest.digest, rubricDigest: hashJson("rubric"), judgements })
+  const adj = sealAdj(bindings.map(b => ({ outcomeDigest: b.outcomeDigest, candidateId: b.candidateId, decision: "root-cause-correct", reason: "Matches root cause." })))
+  const log = join(dir, "adjudicated.jsonl"), adjPath = join(dir, "adjudications.json")
+  await writeFile(log, combined.map(canonicalJson).join("\n") + "\n")
+  await writeFile(adjPath, canonicalJson(adj) + "\n")
+  const replayed = await replayPairedReport(manifestPath, log, adjPath)
+  expect(replayed).toMatchObject({ schemaVersion: 3, scoringMode: "adjudicated", adjudicationDigest: adj.digest, defectFamiliesPassing: 2, defectFamiliesImproved: 2 })
+
+  // Adjudication cannot override missing decisive contract line (line 1) or wrong target line (line 2).
+  const badCycle = combined.map(entry => {
+    if (entry.caseId === "service-holdout-cycle:defect" && entry.arm === "b") {
+      const { digest: _, ...rest } = entry
+      const f = rest.execution.displayedFindings[0]!
+      const line2Only = { ...f.externalCitations[0]!, startLine: 2, endLine: 2 }
+      return seal({ ...rest, execution: { ...rest.execution, displayedFindings: [{ ...f, externalCitations: [line2Only], verifiedExternalEvidence: [line2Only] }] } })
+    }
+    return entry
+  })
+  const badBindings = buildPairedBlindPackets(manifest, badCycle).bindings
+  const badAdj = sealAdj(badBindings.map(b => ({ outcomeDigest: b.outcomeDigest, candidateId: b.candidateId, decision: "root-cause-correct", reason: "Even if judged correct." })))
+  const badScore = scorePairedRuns(manifest, badCycle, badAdj)
+  expect(badScore.defectResults.find(r => r.familyId === "service-holdout-cycle")?.pass).toBe(false)
+  expect(badScore.defectFamiliesPassing).toBe(1)
+
+  const wrongTarget = combined.map(entry => {
+    if (entry.caseId === "service-holdout-loop:defect" && entry.arm === "b") {
+      const { digest: _, ...rest } = entry
+      const f = rest.execution.displayedFindings[0]!
+      return seal({ ...rest, execution: { ...rest.execution, displayedFindings: [{ ...f, changeLocation: { ...f.changeLocation, startLine: 1, endLine: 1 } }] } })
+    }
+    return entry
+  })
+  const wtBindings = buildPairedBlindPackets(manifest, wrongTarget).bindings
+  const wtAdj = sealAdj(wtBindings.map(b => ({ outcomeDigest: b.outcomeDigest, candidateId: b.candidateId, decision: "root-cause-correct", reason: "Even if judged correct." })))
+  expect(scorePairedRuns(manifest, wrongTarget, wtAdj).defectFamiliesPassing).toBe(1)
+
+  // Fail closed on missing, duplicate, foreign, wrong manifest, or tampered digest.
+  expect(() => scorePairedRuns(manifest, combined, sealAdj(adj.judgements.slice(1)))).toThrow("missing paired adjudication")
+  expect(() => scorePairedRuns(manifest, combined, sealAdj([...adj.judgements, adj.judgements[0]!]))).toThrow("duplicate paired adjudication")
+  expect(() => scorePairedRuns(manifest, combined, sealAdj([...adj.judgements, { outcomeDigest: hashJson("foreign"), candidateId: "C-1", decision: "unrelated", reason: "Foreign." }]))).toThrow("foreign paired adjudication")
+  const { digest: _adjDigest, ...adjBody } = adj
+  expect(() => scorePairedRuns(manifest, combined, seal({ ...adjBody, manifestDigest: hashJson("other") }))).toThrow("do not match this manifest")
+  expect(() => scorePairedRuns(manifest, combined, { ...adj, rubricDigest: hashJson("tampered") })).toThrow("commitment")
+})

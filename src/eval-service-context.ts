@@ -3,7 +3,7 @@ import { resolveStoreLocation } from "./local-store"
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { randomUUID } from "node:crypto"
+import { randomInt, randomUUID } from "node:crypto"
 import { z } from "zod"
 import { canonicalJson, hashJson } from "./canonical-json"
 import { BUDGET_POLICY_VERSION, requestLimits, REVIEW_TIMEOUT_MS, sessionStepPolicy, stageOffsets } from "./budget-policy"
@@ -20,6 +20,7 @@ import { failureCodeSchema } from "./pr-contracts"
 import { createServiceContextRepositories, readServiceFamilies, readServiceTruth, serviceCaseKindSchema, serviceFamilyIdSchema, serviceSplitSchema, serviceTruthSchema, type ServiceSplit } from "./fixtures/service-context-eval"
 
 const pairedSchemaVersion = 2
+const pairedReportVersion = 3
 const armSchema = z.enum(["a", "b"])
 const rangeSchema = z.strictObject({ arm: armSchema, baseSha: gitShaSchema, headSha: gitShaSchema, targetDiffDigest: digestSchema })
 const snapshotSchema = z.strictObject({ caseId: z.string(), familyId: serviceFamilyIdSchema, kind: serviceCaseKindSchema, siblingSha: gitShaSchema,
@@ -78,17 +79,90 @@ const outcomeSchema = slotSchema.extend({ schemaVersion: z.literal(pairedSchemaV
   bundleDigest: digestSchema.nullable(), routeDigest: digestSchema, promptDigest: digestSchema, budgetDigest: digestSchema, execution: executionSchema })
 const sealedOutcome = outcomeSchema.extend({ digest: digestSchema }).refine(({ digest, ...value }) => hashJson(value) === digest, "invalid paired outcome commitment")
 type Outcome = z.infer<typeof outcomeSchema>
+type SealedOutcome = z.infer<typeof sealedOutcome>
 type Execution = Outcome["execution"]
+const pairedJudgementSchema = z.strictObject({
+  outcomeDigest: digestSchema,
+  candidateId: candidateSchema.shape.id,
+  decision: z.enum(["root-cause-correct", "unrelated", "undecidable"]),
+  reason: z.string().min(1).max(1_000),
+})
+const pairedAdjudicationsBodySchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  manifestDigest: digestSchema,
+  rubricDigest: digestSchema,
+  judgements: z.array(pairedJudgementSchema),
+})
+const pairedAdjudicationsSchema = pairedAdjudicationsBodySchema.extend({ digest: digestSchema })
+  .refine(({ digest, ...body }) => hashJson(body) === digest, "invalid paired adjudication commitment")
+export type PairedAdjudications = z.infer<typeof pairedAdjudicationsSchema>
+export function parsePairedAdjudications(raw: unknown): PairedAdjudications {
+  return pairedAdjudicationsSchema.parse(raw)
+}
 const slotKey = (slot: z.infer<typeof slotSchema>) => JSON.stringify([slot.caseId, slot.repeat, slot.arm])
+const judgementKey = (outcomeDigest: string, candidateId: string) => JSON.stringify([outcomeDigest, candidateId])
 const overlaps = (a: { startLine: number; endLine: number }, b: { startLine: number; endLine: number }) => a.startLine <= b.endLine && a.endLine >= b.startLine
 
-function scoreRun(row: Outcome, snapshot: PairedManifest["snapshots"][number], truth: PairedManifest["truths"][number]) {
+function parseSealedOutcomes(manifest: PairedManifest, raw: readonly unknown[]) {
+  const parsed = parsePairedManifest(manifest), indices = new Map(parsed.schedule.map((slot, index) => [slotKey(slot), index]))
+  const items: { row: SealedOutcome; key: string; snapshot: PairedManifest["snapshots"][number] }[] = []
+  const seen = new Set<string>(), runIds = new Set<string>()
+  let lastIndex = -1, authHalt = false
+  for (const entry of raw) {
+    const row = sealedOutcome.parse(entry), key = slotKey(row), index = indices.get(key)
+    const snapshot = parsed.snapshots.find(({ caseId }) => caseId === row.caseId)
+    const range = snapshot?.ranges.find(({ arm }) => arm === row.arm)
+    const { physicalRunId, failureCode } = row.execution
+    if (!snapshot || !range || index === undefined || index <= lastIndex || seen.has(key) || (physicalRunId !== null && runIds.has(physicalRunId)) || row.manifestDigest !== parsed.digest ||
+      row.routeDigest !== hashJson(parsed.routing) || row.promptDigest !== parsed.promptDigest || row.budgetDigest !== parsed.budgetDigest ||
+      row.targetDiffDigest !== range.targetDiffDigest || row.bundleDigest !== (row.arm === "b" ? snapshot.bundleDigest : null) ||
+      authHalt !== (failureCode === "halted-after-model-auth")) throw new Error("paired outcome is outside its frozen run slot")
+    validateExecution(row, range)
+    items.push({ row, key, snapshot })
+    seen.add(key)
+    if (physicalRunId !== null) runIds.add(physicalRunId)
+    lastIndex = index
+    authHalt ||= failureCode === "model-auth"
+  }
+  return { parsed, items }
+}
+
+export function buildPairedBlindPackets(manifest: PairedManifest, raw: readonly unknown[]) {
+  const { items } = parseSealedOutcomes(manifest, raw)
+  const packets: {
+    packetId: string; targetPath: string; changeLocation: z.infer<typeof candidateSchema>["changeLocation"]
+    externalCitations: z.infer<typeof externalReferenceSchema>[]; verifiedExternalEvidence: z.infer<typeof externalReferenceSchema>[]
+    rootCause: string; consequence: string; verificationReason: string
+  }[] = []
+  const bindings: { packetId: string; outcomeDigest: string; candidateId: string; caseId: string; arm: "a" | "b"; repeat: number }[] = []
+  for (const { row, snapshot } of items) {
+    if (snapshot.kind !== "defect") continue
+    for (const finding of row.execution.displayedFindings) {
+      const packetId = randomUUID()
+      packets.push({
+        packetId, targetPath: snapshot.targetPath, changeLocation: finding.changeLocation,
+        externalCitations: finding.externalCitations, verifiedExternalEvidence: finding.verifiedExternalEvidence,
+        rootCause: finding.rootCause, consequence: finding.consequence, verificationReason: finding.verificationReason,
+      })
+      bindings.push({ packetId, outcomeDigest: row.digest, candidateId: finding.candidateId, caseId: row.caseId, arm: row.arm, repeat: row.repeat })
+    }
+  }
+  for (let i = packets.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1)
+    ;[packets[i], packets[j]] = [packets[j]!, packets[i]!]
+  }
+  return { packets, bindings }
+}
+
+function scoreRun(row: SealedOutcome, snapshot: PairedManifest["snapshots"][number], truth: PairedManifest["truths"][number],
+  judgements?: ReadonlyMap<string, z.infer<typeof pairedJudgementSchema>>) {
   const execution = row.execution
   const correct = snapshot.kind !== "defect" ? [] : execution.displayedFindings.filter(finding => {
     const location = finding.changeLocation
+    if (location.side !== "head" || location.path !== snapshot.targetPath || !overlaps(location, truth.targetLines)) return false
+    if (judgements) return judgements.get(judgementKey(row.digest, finding.candidateId))!.decision === "root-cause-correct"
     const prose = [finding.rootCause, finding.consequence, finding.verificationReason].join("\n")
-    return location.side === "head" && location.path === snapshot.targetPath && overlaps(location, truth.targetLines) &&
-      truth.requiredRootPatterns.every(pattern => new RegExp(pattern, "iu").test(prose)) &&
+    return truth.requiredRootPatterns.every(pattern => new RegExp(pattern, "iu").test(prose)) &&
       !truth.forbiddenNegationPatterns?.some(pattern => new RegExp(pattern, "iu").test(prose))
   })
   const decisive = (reference: z.infer<typeof externalReferenceSchema>) => reference.sourceId === snapshot.sourceId &&
@@ -117,24 +191,26 @@ function validateExecution(row: Outcome, range: PairedManifest["snapshots"][numb
   }
 }
 
-export function scorePairedRuns(manifest: PairedManifest, raw: readonly unknown[]) {
-  const parsed = parsePairedManifest(manifest), indices = new Map(parsed.schedule.map((slot, index) => [slotKey(slot), index]))
-  const rows = new Map<string, ReturnType<typeof scoreRun>>(), runIds = new Set<string>()
-  let lastIndex = -1, authHalt = false
-  for (const entry of raw) {
-    const row = sealedOutcome.parse(entry), key = slotKey(row), index = indices.get(key)
-    const snapshot = parsed.snapshots.find(({ caseId }) => caseId === row.caseId)
-    const range = snapshot?.ranges.find(({ arm }) => arm === row.arm)
-    const { physicalRunId, failureCode } = row.execution
-    if (!snapshot || !range || index === undefined || index <= lastIndex || (physicalRunId !== null && runIds.has(physicalRunId)) || row.manifestDigest !== parsed.digest ||
-      row.routeDigest !== hashJson(parsed.routing) || row.promptDigest !== parsed.promptDigest || row.budgetDigest !== parsed.budgetDigest ||
-      row.targetDiffDigest !== range.targetDiffDigest || row.bundleDigest !== (row.arm === "b" ? snapshot.bundleDigest : null) ||
-      authHalt !== (failureCode === "halted-after-model-auth")) throw new Error("paired outcome is outside its frozen run slot")
-    validateExecution(row, range)
-    rows.set(key, scoreRun(row, snapshot, parsed.truths.find(({ familyId }) => familyId === snapshot.familyId)!))
-    if (physicalRunId !== null) runIds.add(physicalRunId)
-    lastIndex = index
-    authHalt ||= failureCode === "model-auth"
+export function scorePairedRuns(manifest: PairedManifest, raw: readonly unknown[], adjudicationsRaw?: unknown) {
+  const { parsed, items } = parseSealedOutcomes(manifest, raw)
+  const adjudications = adjudicationsRaw === undefined ? undefined : parsePairedAdjudications(adjudicationsRaw)
+  let judgements: Map<string, z.infer<typeof pairedJudgementSchema>> | undefined
+  if (adjudications) {
+    if (adjudications.manifestDigest !== parsed.digest) throw new Error("paired adjudications do not match this manifest")
+    const defectKeys = new Set(items.flatMap(({ row, snapshot }) => snapshot.kind === "defect"
+      ? row.execution.displayedFindings.map(finding => judgementKey(row.digest, finding.candidateId)) : []))
+    judgements = new Map()
+    for (const judgement of adjudications.judgements) {
+      const key = judgementKey(judgement.outcomeDigest, judgement.candidateId)
+      if (judgements.has(key)) throw new Error("duplicate paired adjudication binding")
+      if (!defectKeys.has(key)) throw new Error("foreign paired adjudication binding")
+      judgements.set(key, judgement)
+    }
+    for (const key of defectKeys) if (!judgements.has(key)) throw new Error("missing paired adjudication for defect finding")
+  }
+  const rows = new Map<string, ReturnType<typeof scoreRun>>()
+  for (const { row, key, snapshot } of items) {
+    rows.set(key, scoreRun(row, snapshot, parsed.truths.find(({ familyId }) => familyId === snapshot.familyId)!, judgements))
   }
   const runs = parsed.schedule.map(slot => rows.get(slotKey(slot)) ?? { ...slot, status: "missing" as const, expectedRootOutcome: "unsettled" as const })
   const pairs = parsed.snapshots.flatMap(snapshot => [1, 2].map(repeat => {
@@ -156,16 +232,21 @@ export function scorePairedRuns(manifest: PairedManifest, raw: readonly unknown[
     return [arm, { falseKeepRuns: counts.filter(count => count > 0).length, falseKeepFindings, completedCleanRuns, scheduledCleanRuns: clean.length,
       cleanTargetVerified: completedCleanRuns === clean.length && falseKeepFindings === 0 }]
   }))
-  return { schemaVersion: pairedSchemaVersion, manifestDigest: parsed.digest, scheduled: runs.length, complete: runs.filter(row => row.status === "complete").length,
+  return { schemaVersion: pairedReportVersion, scoringMode: adjudications ? "adjudicated" as const : "regex" as const,
+    adjudicationDigest: adjudications?.digest ?? null, manifestDigest: parsed.digest, scheduled: runs.length, complete: runs.filter(row => row.status === "complete").length,
     runs, pairs, defectResults, defectFamiliesPassing: defectResults.filter(row => row.pass).length,
     defectFamiliesImproved: defectResults.filter(row => row.improved).length, falseKeeps }
 }
 
 async function readManifest(path: string) { return parsePairedManifest(JSON.parse(await readFile(path, "utf8"))) }
-export async function replayPairedReport(manifestPath: string, logPath: string) {
-  const [manifest, log] = await Promise.all([readManifest(manifestPath), readFile(logPath, "utf8")])
+export async function replayPairedReport(manifestPath: string, logPath: string, adjudicationsPath?: string) {
+  const [manifest, log, adjudications] = await Promise.all([
+    readManifest(manifestPath),
+    readFile(logPath, "utf8"),
+    adjudicationsPath === undefined ? Promise.resolve(undefined) : readFile(adjudicationsPath, "utf8").then(data => JSON.parse(data)),
+  ])
   if (log.length && !log.endsWith("\n")) throw new Error("paired log ends in a torn record")
-  return scorePairedRuns(manifest, log.trim() ? log.trimEnd().split("\n").map(line => JSON.parse(line)) : [])
+  return scorePairedRuns(manifest, log.trim() ? log.trimEnd().split("\n").map(line => JSON.parse(line)) : [], adjudications)
 }
 
 async function withFixtures<T>(split: ServiceSplit, use: (fixtures: Awaited<ReturnType<typeof materializeFixtures>>) => Promise<T>) {

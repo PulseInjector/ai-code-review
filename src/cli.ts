@@ -67,7 +67,7 @@ const HELP = [LOCAL_HELP,
   "       bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory> [--case <sha256> | --limit <1..N>]",
   "       bun run eval -- freeze-service-context --split development|holdout --config <path> --out <paired.json>",
   "       bun run eval -- service-context --manifest <paired.json> --out <new-directory>",
-  "       bun run eval -- service-context --manifest <paired.json> --log <runs.jsonl> [--out <report.json>]",
+  "       bun run eval -- service-context --manifest <paired.json> --log <runs.jsonl> [--adjudications <file.json>] [--out <report.json>]",
   "       bun run eval -- validate-corpus --swr <manifest.json> --aacr <manifest.json>",
   "       bun run eval -- pending --batch <uuid>",
   "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
