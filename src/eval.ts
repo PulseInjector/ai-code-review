@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { claimAcceptance, reserveAcceptance } from "./eval-acceptance"
 import { type DiscoveryPolicy } from "./orchestration"
 import { lookupModelPrice } from "./model-routing"
@@ -14,7 +15,7 @@ import { loadModelConfiguration } from "./runtime/worker-process"
 import { historyUsageSchema } from "./history-wire"
 import { hashProductSources, hashPromptTemplates, hashEvaluationRegistry } from "./product-identity"
 import { redactFloor } from "./redact"
-import { selectDisplayCandidates } from "./contracts"
+import { deriveKeepPublication, selectDisplayCandidates } from "./contracts"
 import { executeReview } from "./review-engine"
 import { aggregateDiagnostics } from "./eval-trace"
 import { type ContextManifest } from "./context"
@@ -40,7 +41,7 @@ import {
 } from "./eval-contracts"
 import { acceptanceExposure, observationRechecks, resolveJudgements, sealInternalEvaluation } from "./eval-internal"
 import { readFollowUpTasks } from "./eval-follow-up"
-import { externalReplayBundle, externalSnapshotBinding, externalReplayEvents, loadExternalReplayEvents, externalDiagnostics, externalEvidence, externalMetricsExportSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, simulateExternalPublication, type ExternalReplayBundle } from "./eval-external"
+import { externalReplayBundle, externalSnapshotBinding, externalReplayEvents, loadExternalReplayEvents, externalDiagnostics, externalEvidence, externalMetricsExportSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, simulateExternalPublication, partitionExternalOccurrences, type ExternalReplayBundle } from "./eval-external"
 const metricsFor = (
   batch: FrozenBatch,
   observations: readonly Observation[],
@@ -197,7 +198,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   )
   const projectedBatchFrameBytes = validateBatchFrameSize(
     frozenBatchSchema.parse({
-      schemaVersion: 5,
+      schemaVersion: 6,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -221,7 +222,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: input.suite === "acceptance" ? "0".repeat(64) : null,
-        budgetPolicy: "segment-8-budget-v1",
+        budgetPolicy: BUDGET_POLICY_VERSION,
         acceptance: input.suite === "acceptance" ? "first-observation" : "not-applicable"
       }
     })
@@ -723,10 +724,10 @@ export async function runExternalEvaluation(
   })
   const schedule = definitions.flatMap(c => Array.from({ length: config.repeats }, (_, index) => ({ observationId: hashJson({ batchId, caseId: c.caseId, repeat: index + 1, arm }), caseId: c.caseId, repeat: index + 1, arm, tasks: ["discovery" as const] })))
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 5, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
+    schemaVersion: 6, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
     batchId, at, suite: `${snapshot.provenance.kind === "local-unverified" ? "external-local" : "external"}:${snapshot.source}`, viewsDirectory: out, truthDigest: hashJson(binding), config, configDigest, prices,
     cases: definitions, schedule,
-    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: "segment-8-budget-v1", acceptance: "not-applicable" }
+    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: BUDGET_POLICY_VERSION, acceptance: "not-applicable" }
   })
   await mkdir(out, { mode: 0o700 })
   await mkdir(join(out, "execution"), { mode: 0o700 })
@@ -755,8 +756,11 @@ export async function runExternalEvaluation(
         const merge = run.discovery?.merge ?? run.failure?.merge
         candidateCap = merge?.dispositions.flatMap(d => d.kind === "candidate-cap" ? [d.candidate] : []) ?? []
         displayedIds = result.issues.map(i => i.candidate.id)
-        duplicateIds = run.discovery?.duplicateCandidateIds ?? []
-        cappedIds = run.discovery?.unreportedCandidateIds ?? []
+        if (result.status === "complete" || result.status === "partial") {
+          const publication = deriveKeepPublication(candidates, verifications)
+          duplicateIds = publication.duplicateCandidateIds
+          cappedIds = publication.unpublishedCandidateIds
+        }
         status = result.status; failureCode = run.failure?.failure.code ?? null; usage = result.usage
         wallMs = result.durationMs; sessionWorkMs = run.discovery?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? run.failure?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? 0
         const runtime = run.discovery?.runtime ?? run.failure?.runtime
@@ -771,9 +775,10 @@ export async function runExternalEvaluation(
         evidence = { externalSnapshot: binding, failure: error instanceof Error ? error.message : "external execution failed" }
         wallMs = Date.now() - started
       }
-      const body = observationBodySchema.parse(clean({ schemaVersion: 3, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, traces, diagnostics, rechecks: [] }, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
+      const body = observationBodySchema.parse(clean({ schemaVersion: 4, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, traces, diagnostics, rechecks: [] }, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
       body.candidateDigest = hashJson(body.candidates)
       const observation = observationSchema.parse({ ...body, digest: hashJson(body) })
+      partitionExternalOccurrences(observation)
       await journal.append({ kind: "observation-finished", observation: json(observation) })
       observations.push(observation)
       deps.progress?.({ caseId: slot.caseId, repeat: slot.repeat, status })
@@ -902,7 +907,7 @@ export async function runEvaluation(
     const definitions = new Map(expandedSchedule.map(({observationId:_id,repeat:_repeat,arm:_arm,tasks:_tasks,...definition}) => [definition.caseId,definition]))
     const schedule = expandedSchedule.map(({observationId,caseId,repeat,arm,tasks}) => ({observationId,caseId,repeat,arm,tasks}))
     const batch = frozenBatchSchema.parse({
-      schemaVersion: 5,
+      schemaVersion: 6,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -929,7 +934,7 @@ export async function runEvaluation(
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: exposure.exposureReceipt,
-        budgetPolicy: "segment-8-budget-v1",
+        budgetPolicy: BUDGET_POLICY_VERSION,
         acceptance: exposure.acceptance
       }
     })
@@ -981,7 +986,7 @@ export async function runEvaluation(
           const evidence = outcome.evidence,
             selection = selectDisplayCandidates(evidence.candidates)
           body = {
-            schemaVersion: 3,
+            schemaVersion: 4,
             batchId,
             observationId: slot.observationId,
             at: new Date().toISOString(),
@@ -1036,7 +1041,7 @@ export async function runEvaluation(
             )
           )
           body = {
-            schemaVersion: 3,
+            schemaVersion: 4,
             batchId,
             observationId: slot.observationId,
             at: new Date().toISOString(),
@@ -1133,7 +1138,7 @@ export async function runEvaluation(
         }
       } catch (error) {
         body = {
-          schemaVersion: 3,
+          schemaVersion: 4,
           batchId,
           observationId: slot.observationId,
           at: new Date().toISOString(),

@@ -2,7 +2,7 @@ import { z } from "zod"
 import { codeReferenceSchema, snapshotSchema, verifiedIssueSchema, publicationIssueSchema, splitLines, type Snapshot } from "./contracts"
 import { findingIdSchema, findingSchema, validatedRecheckSchema, isCurrentExternalBinding, type Finding, type ValidatedRecheck } from "./finding"
 import { canonicalJson, compareInstants } from "./canonical-json"
-import { validateReferences } from "./phase-validation"
+import { CitationError, validateReferences } from "./phase-validation"
 import type { Failure } from "./pr-contracts"
 import type { PhaseValidation } from "./runtime/contracts"
 import { readFile } from "node:fs/promises"
@@ -75,16 +75,16 @@ export async function validateRecheckValue(raw: unknown, due: readonly Finding[]
   for (const result of output.results) {
     const finding = due.find(({ id }) => id === result.findingId)
     if (!finding || finding.trackingRevision !== result.trackingRevision || canonicalJson(snapshot) !== canonicalJson(result.snapshot)) {
-      throw new Error("recheck must name a requested ID, its exact tracking revision, and the frozen snapshot")
+      throw new Error("recheck " + result.findingId + " must name a requested ID, its exact tracking revision, and the frozen snapshot")
     }
-    if (result.evidence.some((reference) => reference.side !== "head")) throw new Error("recheck evidence must use current head")
     const headSources = new Map<string, string>()
     await validateReferences(result.evidence, async (reference) => {
-      if (!validation.includedFiles.some((file) => file.side === "head" && file.path === reference.path)) throw new Error("recheck citation is not in the prepared head snapshot")
+      if (reference.side !== "head") throw new CitationError("wrong-side", snapshot.mergeBaseSha, reference)
+      if (!validation.includedFiles.some((file) => file.side === "head" && file.path === reference.path)) throw new CitationError("absent-source", snapshot.headSha, reference)
       const text = headSources.get(reference.path) ?? await readFile(resolve(materialDirectory, "head", reference.path), "utf8")
       headSources.set(reference.path, text)
       return text
-    })
+    }, snapshot, index => ({ candidateId: result.findingId, field: "evidence[" + index + "]" }))
     const bindingChanged = !isCurrentExternalBinding(finding, validation.serviceContext?.bundleDigest ?? null)
     const proof = bindingChanged && result.verdict === "addressed" ? result.evidence.find((reference) =>
       provesIndependentLocalRemoval(finding, reference, headSources.get(reference.path)!)) : undefined

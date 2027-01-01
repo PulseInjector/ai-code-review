@@ -263,7 +263,7 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
         const session = result.sessions.find(({ sessionID }) => sessionID === submission.sessionId)
         const sessions = !session || session.status !== "failed" || recoverableFailureCodes.has(session.code)
           ? [...result.sessions.filter(({ sessionID }) => sessionID !== submission.sessionId), {
-              name: submission.name, sessionID: submission.sessionId, status: "failed" as const, code, error, usage: session?.usage ?? unknownUsage("worker did not settle this session before its deadline"),
+              name: submission.name, sessionID: submission.sessionId, status: "failed" as const, code, error, reviewTrace: session?.reviewTrace ?? submission.reviewTrace, usage: session?.usage ?? unknownUsage("worker did not settle this session before its deadline"),
             }]
           : result.sessions
         const fatalSession = !specialistSessionNameSchema.safeParse(submission.name).success || ["model-auth", "model-config", "model-refusal"].includes(code)
@@ -279,10 +279,19 @@ export async function runIsolatedWorker(rawOptions: WorkerOptions, testing?: { c
         const phase = submission.name === "discover" || specialistSessionNameSchema.safeParse(submission.name).success ? "discover"
           : submission.name.startsWith("verify") ? "verify" : submission.name.startsWith("recheck-") ? "recheck" : undefined
         if (phase !== receipt.phase) continue
-        result.sessions.push(salvagePhase({ name: submission.name, sessionID: receipt.sessionId, status: "timeout",
+        result.sessions.push(salvagePhase({ name: submission.name, sessionID: receipt.sessionId, status: "timeout", reviewTrace: submission.reviewTrace,
           code: phase === "discover" ? "discovery-timeout" : "verification-timeout", error: "worker exceeded the phase deadline after accepted output",
           usage: unknownUsage("worker did not settle this session before its deadline") }, result,
         { promptDigest: receipt.promptDigest, snapshot: options.phaseValidation.snapshot, phase, candidateIds: receipt.candidateIds }))
+      }
+    }
+    if (!invalidFinalRecord && (forced || analysisElapsed) && result.status === "timeout") {
+      for (const { name, sessionId, reviewTrace } of result.submissions) {
+        if (!reviewTrace || result.sessions.some(({ sessionID }) => sessionID === sessionId)) continue
+        const discovery = name === "discover" || specialistSessionNameSchema.safeParse(name).success
+        result.sessions.push({ name, sessionID: sessionId, status: "timeout", reviewTrace,
+          code: discovery ? "discovery-timeout" : "verification-timeout", error: "worker did not settle this session before its deadline",
+          usage: unknownUsage("worker did not settle this session before its deadline") })
       }
     }
     await withinDeadline(() => metadata, deadlines.finalEpochMs, clock)

@@ -573,6 +573,8 @@ export function partitionExternalOccurrences(observation: Observation) {
     if (!ids.has(id) || population.has(id)) throw new Error("contradictory external candidate partition")
     population.set(id, stage)
   }
+  const suppressedByFailure = observation.status === "failed" || observation.status === "budget-truncated" && observation.displayedIds.length === 0
+  if (suppressedByFailure && (observation.displayedIds.length || observation.cappedIds.length || observation.duplicateIds.length)) throw new Error("failed external observation cannot publish keeps")
   for (const [members, stage] of [[observation.displayedIds, "displayed"], [observation.cappedIds, "publication-cap"], [observation.duplicateIds, "display-dedup"]] as const) {
     for (const id of members) {
       if (verification.get(id) !== "keep") throw new Error("publication requires an explicit keep verification")
@@ -585,7 +587,11 @@ export function partitionExternalOccurrences(observation: Observation) {
   }
   for (const candidate of observation.candidates) if (!population.has(candidate.id)) {
     const decision = verification.get(candidate.id)
-    if (decision === "keep") throw new Error("kept external candidate lacks publication disposition")
+    if (decision === "keep") {
+      if (!suppressedByFailure) throw new Error("kept external candidate lacks publication disposition")
+      assign(candidate.id, "suppressed-by-failure")
+      continue
+    }
     if (decision === undefined && observation.status === "complete") throw new Error("complete external candidate lacks verification")
     assign(candidate.id, decision === "reject" ? "verification-reject" : "verification-unknown")
   }
@@ -685,7 +691,7 @@ export function externalDiagnostics(input: { batch: FrozenBatch; observations: r
   })
   const observed = new Map(input.observations.map(observation => [observation.observationId, observation]))
   const execution = aggregateDiagnostics(input.batch.schedule.map(slot => observed.get(slot.observationId)))
-  return { schemaVersion: 2, binding: externalSnapshotBinding(input.snapshot), mapping: mappingDiagnostics(input.snapshot), execution, pooled: { strict: pooled(false), tolerant: pooled(true) }, assignments }
+  return { schemaVersion: 3, binding: externalSnapshotBinding(input.snapshot), mapping: mappingDiagnostics(input.snapshot), execution, pooled: { strict: pooled(false), tolerant: pooled(true) }, assignments }
 }
 
 export function simulateExternalPublication(run: ReviewRun): boolean {

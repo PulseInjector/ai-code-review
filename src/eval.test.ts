@@ -219,7 +219,7 @@ test("historical frame versions fail closed without changing frozen records", as
     const location = await resolveStoreLocation({ env: { REVIEW_HISTORY_DIRECTORY: join(scratch, "store") }, forbiddenCheckouts: [] })
     const batchId = "10000000-0000-4000-8000-000000000001"
     const name = "20261207T000000Z-1-10000000-0000-4000-8000-000000000003.jsonl"
-    for (const [directory, frames] of [[join(location.root, "journals", "review"), snapshot.reviewFrames], [join(location.root, "journals", "eval-v3", batchId), snapshot.evalFrames]] as const) {
+    for (const [directory, frames] of [[join(location.root, "journals", "review"), snapshot.reviewFrames], [join(location.root, "journals", "eval-v4", batchId), snapshot.evalFrames]] as const) {
       await mkdir(directory, { recursive: true, mode: 0o700 })
       await writeFile(join(directory, name), frames.map((frame) => JSON.stringify(frame)).join("\n") + "\n", { mode: 0o600 })
     }

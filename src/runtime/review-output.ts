@@ -1,3 +1,5 @@
+import type { SessionStepPolicy } from "../budget-policy"
+import type { reviewSessionTraceSchema } from "../history-wire"
 import { specialistSessionNameSchema } from "../orchestration"
 import { Plugin } from "@opencode/plugin"
 import { z } from "zod"
@@ -21,9 +23,29 @@ const definitions = {
 
 export type ReviewPhase = { name: "discover" } | { name: "verify"; candidates: Candidate[] }
   | { name: "recheck"; due: Finding[]; snapshot: Snapshot }
-type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText>; maxSteps: 6 | 12 }
-type SessionBinding = Binding & { completedToolRounds: number; firstSubmissionRound: number | null; submissionRejections: number; checkpointReached: boolean; submitOnly: boolean; submitted: boolean }
+type Binding = { phase: ReviewPhase; signal: AbortSignal; deadlineEpochMs: number; promptDigest: ReturnType<typeof hashText>; promptBytes: number; steps: SessionStepPolicy }
+type SessionBinding = Binding & { completedToolRounds: number; firstSubmissionRound: number | null; submissionRejections: number; checkpointReached: boolean; narrowingReason: "none" | "step-budget" | "time-pressure"; submitted: boolean; observed?: RoundTrace; finalized?: boolean }
 type Assistant = Extract<SessionMessageInfo, { type: "assistant" }>
+type RoundTrace = Pick<z.infer<typeof reviewSessionTraceSchema>, "toolRounds" | "firstSubmissionRound" | "submissionRejections">
+const isSubmissionTool = (name: string) => Object.values(definitions).some(definition => definition.name === name)
+
+function traceRounds(assistants: readonly Assistant[]): RoundTrace {
+  const trace: RoundTrace = { toolRounds: 0, firstSubmissionRound: null, submissionRejections: 0 }
+  for (const assistant of assistants) {
+    const calls = assistant.content.filter(part => part.type === "tool")
+    if (!calls.length) continue
+    for (const call of calls) if (isSubmissionTool(call.name)) {
+      trace.firstSubmissionRound ??= trace.toolRounds + 1
+      if (call.state.status === "error") trace.submissionRejections++
+    }
+    if (calls.every(({ state }) => state.status === "completed" || state.status === "error")) trace.toolRounds++
+  }
+  return trace
+}
+
+function correctionTurns(binding: SessionBinding, completedRounds: number) {
+  return Math.max(0, binding.steps.maxSteps - binding.steps.closingTurns - completedRounds)
+}
 
 const wrapUpPrefix = "CRITICAL - MAXIMUM STEPS REACHED\n\nThe maximum number of steps allowed for this task has been reached."
 const isWrapUp = (text: string) => text.startsWith(wrapUpPrefix)
@@ -49,7 +71,7 @@ export function reviewOutputTool(name: string): string | undefined {
     : (name === "discover" || specialistSessionNameSchema.safeParse(name).success) ? definitions.discover.name : undefined
 }
 
-export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string; onChange?: () => void }) {
+export function createReviewOutput(options: { validation: PhaseValidation; materialDirectory: string; onChange?: () => void; finalizationMarginMs: number }) {
   const bindings = new Map<string, SessionBinding>()
   const acceptedOutputs: NonNullable<RuntimeResult["acceptedOutputs"]> = []
   const failures = new Map<string, string>()
@@ -107,6 +129,9 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
                   failures.set(context.sessionID, error instanceof Error ? error.message.slice(0, 2_000) : "result validation failed after acceptance")
                   options.onChange?.()
                 }
+                options.onChange?.()
+                if (!binding || !(error instanceof Error)) throw error
+                error.message += " Submission/correction turns remaining: " + correctionTurns(binding, binding.completedToolRounds + 1) + "."
                 throw error
               }
             },
@@ -121,18 +146,25 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
           const last = event.messages.at(-1)
           if (last?.role === "assistant" && !last.id && last.content.some((part) => part.type === "text" && isWrapUp(part.text))) return
           const activeTool = definitions[binding.phase.name].name
-          const checkpointRound = binding.maxSteps === 12 ? 3 : 2
-          // The SDK reserves physical turn six for closing. Leave two tool turns for submission.
-          const submitRound = binding.maxSteps === 12 ? 9 : 3
+          const { checkpointRound, submitOnlyAfterRound } = binding.steps
           binding.completedToolRounds = Math.max(binding.completedToolRounds, completedRounds(event.messages))
-          binding.checkpointReached ||= binding.completedToolRounds >= checkpointRound
-          binding.submitOnly ||= binding.completedToolRounds >= submitRound
-          if (binding.submitOnly) {
-            for (const name of Object.keys(event.tools)) if (name !== activeTool) delete event.tools[name]
-            event.messages.push({ role: "user", content: [{ type: "text", text: "Submit now with " + activeTool + " using the exact evidence already gathered. If the submission is rejected, correct the arguments and resubmit." }] })
-          } else if (binding.checkpointReached && binding.completedToolRounds === checkpointRound) {
-            event.messages.push({ role: "user", content: [{ type: "text", text: "Evidence checkpoint. Prepare your " + activeTool + " submission using exact excerpts from evidence already gathered. Use remaining reads only to resolve missing evidence." }] })
+          const checkpoint = !binding.checkpointReached && binding.completedToolRounds >= checkpointRound
+          binding.checkpointReached ||= checkpoint
+          if (binding.narrowingReason === "none") {
+            if (binding.completedToolRounds >= submitOnlyAfterRound) binding.narrowingReason = "step-budget"
+            else if (binding.deadlineEpochMs - Date.now() < options.finalizationMarginMs) binding.narrowingReason = "time-pressure"
           }
+          const rejected = last?.role === "tool" && last.content.some(part => part.type === "tool-result" &&
+            isSubmissionTool(part.name) && part.result.type === "error")
+          const remaining = rejected ? " Submission/correction turns remaining: " + correctionTurns(binding, binding.completedToolRounds) + "." : ""
+          if (binding.narrowingReason !== "none") {
+            for (const name of Object.keys(event.tools)) if (name !== activeTool) delete event.tools[name]
+            event.messages.push({ role: "user", content: [{ type: "text", text: "Submit now with " + activeTool + " using the exact evidence already gathered. If the submission is rejected, correct the arguments and resubmit." + remaining }] })
+          } else if (checkpoint || rejected) {
+            const text = checkpoint ? "Evidence checkpoint. Prepare your " + activeTool + " submission using exact excerpts from evidence already gathered. Use remaining reads only to resolve missing evidence." : "Correct the rejected submission."
+            event.messages.push({ role: "user", content: [{ type: "text", text: text + remaining }] })
+          }
+          if (checkpoint || binding.narrowingReason !== "none" || binding.completedToolRounds) options.onChange?.()
         }))
         const requestHook = await ctx.session.hook("http.request", async (event) => {
           const binding = bindings.get(event.sessionID)
@@ -169,17 +201,31 @@ export function createReviewOutput(options: { validation: PhaseValidation; mater
   return {
     plugin,
     evidence: () => ({ acceptedOutputs: [...acceptedOutputs], acceptedOutputsCapped: capped }),
-    sessionTrace(sessionId: string, sessionPrompt: string) {
+    observeMessages(sessionId: string, assistants: readonly Assistant[], finalized: boolean) {
+      const binding = bindings.get(sessionId)
+      if (!binding) return
+      const trace = traceRounds(assistants)
+      if (finalized === binding.finalized && trace.toolRounds === binding.observed?.toolRounds &&
+        trace.firstSubmissionRound === binding.observed.firstSubmissionRound && trace.submissionRejections === binding.observed.submissionRejections) return
+      binding.observed = trace
+      binding.finalized = finalized
+      options.onChange?.()
+    },
+    sessionTrace(sessionId: string) {
       const binding = bindings.get(sessionId)
       if (!binding) return undefined
-      return { promptBytes: Buffer.byteLength(sessionPrompt), toolRounds: binding.completedToolRounds + Number(binding.firstSubmissionRound === binding.completedToolRounds + 1 && binding.submitted),
-        checkpointTriggered: binding.checkpointReached, submitOnlyTriggered: binding.submitOnly,
-        firstSubmissionRound: binding.firstSubmissionRound, submissionRejections: binding.submissionRejections }
+      const trace = binding.finalized && binding.observed ? binding.observed : {
+        toolRounds: Math.max(binding.observed?.toolRounds ?? 0, binding.completedToolRounds + Number(binding.submitted)),
+        firstSubmissionRound: binding.observed?.firstSubmissionRound ?? binding.firstSubmissionRound,
+        submissionRejections: Math.max(binding.observed?.submissionRejections ?? 0, binding.submissionRejections),
+      }
+      return { promptBytes: binding.promptBytes, ...trace, checkpointTriggered: binding.checkpointReached,
+        submitOnlyTriggered: binding.narrowingReason !== "none", narrowingReason: binding.narrowingReason }
     },
     failures,
     stops,
     bind(sessionID: string, binding: Binding): () => void {
-      bindings.set(sessionID, { ...binding, completedToolRounds: 0, firstSubmissionRound: null, submissionRejections: 0, checkpointReached: false, submitOnly: false, submitted: false })
+      bindings.set(sessionID, { ...binding, completedToolRounds: 0, firstSubmissionRound: null, submissionRejections: 0, checkpointReached: false, narrowingReason: "none", submitted: false })
       return () => { bindings.delete(sessionID) }
     },
   }
@@ -261,7 +307,7 @@ export function acceptedPhaseText(session: PhaseResult | undefined, runtime: Pic
 
 export function collectReviewOutput(name: ReviewPhase["name"], assistants: Assistant[]) {
   const calls = assistants.flatMap((assistant) => assistant.content.flatMap((part) =>
-    part.type === "tool" && Object.values(definitions).some((definition) => definition.name === part.name) ? [part] : []))
+    part.type === "tool" && isSubmissionTool(part.name) ? [part] : []))
   const trace: OutputSubmissionTrace = {
     records: calls.slice(0, 24).map((call) => {
       const state = call.state

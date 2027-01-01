@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { z } from "zod"
 import { discoveryPolicySchema } from "./orchestration"
 import { modelRoutingSchema, priceTableSchema } from "./model-routing"
@@ -130,7 +131,7 @@ export const slotSchema = z.strictObject({
 })
 export const frozenBatchSchema = z
   .strictObject({
-    schemaVersion: z.literal(5),
+    schemaVersion: z.literal(6),
     batchId: z.uuidv4(),
     at: instantSchema,
     suite: z.string().min(1),
@@ -154,7 +155,7 @@ export const frozenBatchSchema = z
       registeredVariants: variantsSchema,
       registeredConfigs: z.array(digestSchema).min(1),
       exposureReceipt: digestSchema.nullable(),
-      budgetPolicy: z.literal("segment-8-budget-v1"),
+      budgetPolicy: z.literal(BUDGET_POLICY_VERSION),
       acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"])
     })
   })
@@ -168,7 +169,7 @@ export const frozenBatchSchema = z
     "invalid frozen schedule or config digest"
   )
 export const observationBodySchema = z.strictObject({
-  schemaVersion: z.literal(3),
+  schemaVersion: z.literal(4),
   batchId: z.uuidv4(),
   observationId: digestSchema,
   at: instantSchema,
@@ -260,6 +261,7 @@ export const occurrenceSchema = z.strictObject({
     "verification-unknown",
     "display-dedup",
     "publication-cap",
+    "suppressed-by-failure",
     "displayed"
   ]),
   disposition: dispositionSchema,

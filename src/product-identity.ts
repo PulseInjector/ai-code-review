@@ -44,7 +44,7 @@ export async function hashEvaluationRegistry(
       if (entry.isFile() && (folder !== "evals" || /^(?:evals\/(?:cases|follow-ups)\.json|evals\/configs\/|evals\/labels\/(?:dev|service-context\/development)\/)/u.test(relative))) paths.push(relative)
     }
   }
-  paths.push("package.json", "bun.lock", "scripts/check-boundaries.ts")
+  paths.push("package.json", "bun.lock", "scripts/check-boundaries.ts", "review.config.json", "scripts/pack-service-context.ts")
   return hashFiles(directory, paths, signal)
 }
 

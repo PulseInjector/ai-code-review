@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { checkCitationSourceBytes, publicationReferences } from "./phase-validation"
 import { modelRoutingSchema, type ModelRouting } from "./model-routing"
 import { redactFloor } from "./redact"
@@ -483,10 +484,10 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       Promise.all([hashProductSources(signal), hashPromptTemplates(signal)]))
     if (modelRecord === null) throw new Error("Review fingerprint requires the configured model identity")
     const fingerprint = {
-      fingerprintVersion: 3 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
+      fingerprintVersion: 4 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
       verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
-      budgetPolicyVersion: "segment-8-budget-v1" as const, effectiveReviewMs: 600_000 as const,
-    }
+      budgetPolicyVersion: BUDGET_POLICY_VERSION, effectiveReviewMs: 600_000,
+    } as const
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
     // credential-free environment.

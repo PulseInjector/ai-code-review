@@ -1,7 +1,7 @@
 import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
-import { actionsExecutionSchema, identitySchema, toPublicationReviewResult } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, recoverableFailureCodes, toPublicationReviewResult } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
 import { canonicalJson, parseStateBlock } from "./comment"
 import { hashProductSources, readProductCommit } from "./product-identity"
@@ -1882,15 +1882,13 @@ test.each(["verification-timeout", "breaker-open", "step-budget-exhausted"] as c
   expect(publication.exitCode).toBe(review.exitCode)
 })
 
-test("review and publish agree on every recoverable partial exit code", async () => {
-  const { recoverableFailureCodes } = await import("./pr-contracts")
-  for (const code of recoverableFailureCodes) {
-    const { review, publication } = await partialPublicationJourney(`exit-${code}`, async () => failedSessionRuntime({ code, discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
-    expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
-    const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
-    expect(review.exitCode).toBe(expected)
-    expect(publication.exitCode).toBe(expected)
-  }
+test.each([...recoverableFailureCodes])("review and publish agree on the exit code for a %s partial", async (code) => {
+  const { review, publication } = await partialPublicationJourney("exit-" + code, async () => failedSessionRuntime({ code,
+    discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
+  const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
+  expect(review.exitCode).toBe(expected)
+  expect(publication.exitCode).toBe(expected)
 })
 
 test("publication coverage accepts exact capacities and records each one-entry overflow", () => {

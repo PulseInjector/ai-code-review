@@ -47,7 +47,7 @@ export function createMetering(now = () => performance.now(), wallTime = () => D
     registerAttempt(request: object, record: RequestRecord) {
       if (records.length >= REQUEST_LEDGER_CAP || record.logicalCall === undefined) return
       const trace: RuntimeTrace = { sessionId: record.sessionId, requestSequence: record.sequence,
-        logicalCall: record.logicalCall, attempt: record.attempt, firstDecodedEventMs: null, streamEofMs: null, termination: null }
+        logicalCall: record.logicalCall, attempt: record.attempt, firstDecodedEventMs: null, doneMs: null, streamEofMs: null, termination: null }
       attempts.set(request, { request: record, started: now(), trace })
       records.push({ request: record, trace })
     },
@@ -83,7 +83,13 @@ export function createMetering(now = () => performance.now(), wallTime = () => D
         const firstEvent = () => { if (trace) trace.firstDecodedEventMs ??= elapsed() }
         const observe = (line: string) => {
           const text = sse ? line.startsWith("data:") ? line.slice(5).trim() : "" : line
-          if (text === "[DONE]") { record.complete = true; done = true; firstEvent(); if (trace) trace.termination = "done"; return }
+          if (text === "[DONE]") {
+            record.complete = true
+            done = true
+            firstEvent()
+            if (trace) { trace.doneMs ??= elapsed(); trace.termination = "done" }
+            return
+          }
           if (!text) return
           try {
             const value: unknown = JSON.parse(text)

@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { modelRoutingSchema, type ModelRouting } from "./model-routing"
 import { parseReviewConfiguration, productReviewConfigPath, type ReviewLimits } from "./context"
 import { buildStateProposal, stateProposalSchema, stateCoreSchema, commentReceiptSchema, type StateProposal } from "./state"
@@ -83,7 +84,7 @@ export const resultReceiptSchema = z.strictObject({
 })
 
 export const runManifestFileSchema = z.strictObject({
-  schemaVersion: z.literal(5),
+  schemaVersion: z.literal(6),
   identity: identitySchema,
   execution: executionSchema,
   captured: capturedSnapshotSchema.nullable(),
@@ -204,7 +205,7 @@ export function validateHandoffRecords(result: ReviewResultFile, manifest: RunMa
       if (manifest.fingerprintInput === null || createReviewFingerprint(manifest.fingerprintInput) !== proposal.reviewFingerprint ||
         manifest.fingerprintInput.productSourceDigest !== manifest.versions.programHash || manifest.fingerprintInput.sdkVersion !== manifest.versions.sdk ||
         manifest.fingerprintInput.discoverPromptDigest !== manifest.versions.discoverPrompt || manifest.fingerprintInput.verifyPromptDigest !== manifest.versions.verifyPrompt ||
-        manifest.fingerprintInput.budgetPolicyVersion !== "segment-8-budget-v1" || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
+        manifest.fingerprintInput.budgetPolicyVersion !== BUDGET_POLICY_VERSION || manifest.fingerprintInput.effectiveReviewMs !== 600_000 ||
         manifest.config === null || canonicalJson(manifest.fingerprintInput.limits) !== canonicalJson(manifest.config.limits) ||
         manifest.routing === null || canonicalJson(manifest.fingerprintInput.routing) !== canonicalJson(manifest.routing)) fail("artifact-provenance", "fingerprint inputs do not match product, prompts, routing, and scope")
     }
@@ -600,7 +601,7 @@ async function writeHandoffBeforeDeadline(input: PrHandoffInput & { out: string 
       const programHash = await hashProductSources()
       assertActive()
       const manifest = runManifestFileSchema.parse({
-        schemaVersion: 5,
+        schemaVersion: 6,
         identity: input.identity,
         execution: input.execution,
         captured: input.captured,

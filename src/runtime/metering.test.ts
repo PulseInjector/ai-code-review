@@ -34,9 +34,9 @@ test("explicit compatible cache aliases retain presence and reject contradiction
   expect(parseProviderUsage({ prompt_tokens_details: { cache_creation_tokens: 3 }, cache_creation_input_tokens: 4 }).cacheWrite).toBeNull()
 })
 
-async function observer() {
+async function observer(now?: () => number) {
   const { createMetering } = await import("./metering")
-  const metering = createMetering()
+  const metering = createMetering(now)
   let sequence = 0
   let hook: ((event: never) => void) | undefined
   await metering.plugin.setup({ session: { hook: async (_name: string, callback: (event: never) => void) => {
@@ -91,4 +91,19 @@ test("attempt traces distinguish done, clean EOF, and transport error without bu
   await expect(observe(new Response(failed, { headers: { "content-type": "text/event-stream" } }), "failed").text()).rejects.toThrow("transport")
   expect(metering.traces().map(trace => trace.termination)).toEqual(["done", "eof", "transport-error"] )
   expect(metering.traces("failed")[0]).toMatchObject({ firstDecodedEventMs: null, streamEofMs: null })
+})
+
+
+test("the DONE timestamp survives a consumer stopping before physical EOF", async () => {
+  let now = 0
+  const { metering, observe } = await observer(() => now)
+  const stream = new ReadableStream<Uint8Array>({ start(controller) {
+    controller.enqueue(new TextEncoder().encode("data: {}\n\ndata: [DONE]\n\n"))
+  } })
+  const reader = observe(new Response(stream, { headers: { "content-type": "text/event-stream" } })).body!.getReader()
+  now = 7
+  await reader.read()
+  now = 13
+  await reader.cancel()
+  expect(metering.traces()[0]).toMatchObject({ firstDecodedEventMs: 7, doneMs: 7, streamEofMs: null, termination: "done" })
 })

@@ -67,7 +67,7 @@ test("durable private frames survive fresh reads, redact secrets and seal once",
   expect(bytes).not.toContain("SENTINEL")
   expect(bytes).not.toContain("ghp_")
   const frames = bytes.trim().split("\n").map((line) => JSON.parse(line))
-  expect(frames[0].version).toBe(3)
+  expect(frames[0].version).toBe(4)
   expect(frames[0].redacted).toBe(true)
   expect(frames.at(-1).event.kind).toBe("shard-sealed")
   const snapshot = await readHistory({ location, query: { kind: "runs" } })
@@ -131,7 +131,8 @@ test("unsupported versions and conflicting semantic IDs remain visible as errors
   const directory = join(location.root, "journals", "review")
   const path = join(directory, (await readdir(directory))[0]!)
   const lines = (await readFile(path, "utf8")).split("\n")
-  lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), version: 2 })
+  expect(JSON.parse(lines[0]!).version).toBe(4)
+  lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), version: 3 })
   await writeFile(path, lines.join("\n"), { mode: 0o600 })
   expect((await readHistory({ location, query: { kind: "runs" } })).issues.some(({ code }) => code === "unsupported-version")).toBe(true)
 })
@@ -206,7 +207,7 @@ test("unsafe permission errors name the path and octal mode with a private-direc
   expect(await readdir(directory)).toEqual(["store"])
 })
 
-test("frame v2 retains bounded runtime capacity flags and salvage digest without duplicate text", async () => {
+test("frame v4 retains bounded runtime capacity flags and salvage digest without duplicate text", async () => {
   const { historyRuntimeEvidenceSchema, historySessionsSchema } = await import("./history-wire")
   const { unavailableUsage } = await import("./usage")
   const { hashJson } = await import("./canonical-json")

@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { modelRoutingSchema } from "./model-routing"
 import { z } from "zod"
 import { digestSchema, gitShaSchema } from "./identity"
@@ -10,7 +11,7 @@ export const scopeFallbackReasonSchema = z.enum([
 export const reviewFingerprintInputSchema = z.strictObject({
   productSourceDigest: digestSchema,
   sdkVersion: z.literal("2.2.7"),
-  fingerprintVersion: z.literal(3),
+  fingerprintVersion: z.literal(4),
   routing: modelRoutingSchema,
   orchestration: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("monolithic") }),
@@ -22,7 +23,7 @@ export const reviewFingerprintInputSchema = z.strictObject({
   baseRulesDigest: digestSchema.nullable(),
   serviceContextDigest: digestSchema.nullable(),
   limits: z.strictObject({ maxChangedFiles: z.int().nonnegative(), maxPatchBytes: z.int().nonnegative(), maxSnapshotBytes: z.int().nonnegative() }),
-  budgetPolicyVersion: z.literal("segment-8-budget-v1"),
+  budgetPolicyVersion: z.literal(BUDGET_POLICY_VERSION),
   effectiveReviewMs: z.literal(600_000),
 })
 export type ReviewFingerprintInput = z.infer<typeof reviewFingerprintInputSchema>

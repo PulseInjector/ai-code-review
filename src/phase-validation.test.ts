@@ -112,3 +112,25 @@ test("external excerpts enforce the shared empty, 500-byte, and 501-byte boundar
   const blankSource = byId.get("blank")!
   expect(() => verifyPublicationExternalReference({ sourceId: "blank", sourceDigest: blankSource.sha256, startLine: 1, endLine: 1, excerptDigest: externalExcerptDigest(blankSource.text) }, publicationSources)).toThrow("excerpt-mismatch")
 })
+
+
+test("excerpt mismatches identify candidate and field and suggest only a unique same-file range", async () => {
+  const root = await mkdtemp(join(tmpdir(), "citation-range-hint-"))
+  try {
+    await mkdir(join(root, "head"))
+    const path = "Code.java", source = join(root, "head", path)
+    await writeFile(source, "before\n  first\n    second\nafter\n")
+    const anchor = { side: "head" as const, path, startLine: 1, endLine: 1, excerpt: "before" }
+    const validation = { snapshot: { baseSha: "a".repeat(40), mergeBaseSha: "a".repeat(40), headSha: "b".repeat(40) },
+      includedFiles: [anchor], changedHeadPaths: [path], deletedAnchors: [] }
+    const candidate = { id: "C-1", changeLocation: anchor, trigger: "Request", consequence: "Wrong response", rootCause: "Cause",
+      citations: [{ ...anchor, endLine: 2, excerpt: "first\n    second" }] }
+    const validate = () => validateDiscoveryValue({ candidates: [candidate] }, validation, root)
+    await expect(validate()).rejects.toThrow(/excerpt-mismatch.*candidateId="C-1" field=citations\[0\] head 1\.\.2 path="Code\.java".*uniquely matches lines 2\.\.3/u)
+    expect(candidate.citations[0]?.startLine).toBe(1)
+    await writeFile(source, "before\n  first\n    second\n  first\n    second\n")
+    const error = await validate().catch((error: Error) => error)
+    expect(error).toBeInstanceOf(Error)
+    expect(String(error)).not.toContain("uniquely matches")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

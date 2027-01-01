@@ -15,8 +15,14 @@ const categories = z.enum(["consumer", "provider", "cycle", "loop"])
 const fixtureSchema = z.strictObject({ schemaVersion: z.literal(3), familyId: serviceFamilyIdSchema, split: serviceSplitSchema,
   category: categories, service: serviceSourceIdSchema, sibling: serviceSourceIdSchema, symbol: z.string().regex(/^[a-zA-Z]+$/u), targetPath: relativePathSchema,
   base: z.string(), defect: z.string(), normal: z.string(), fix: z.string(), contract: z.string() })
-const truthSchema = z.strictObject({ schemaVersion: z.literal(3), familyId: serviceFamilyIdSchema,
-  sentinel: z.string().startsWith("S3_SERVICE_TRUTH_"), oracle: z.string().min(1), requiredRootPatterns: z.array(z.string()).length(2) })
+const lineRange = z.strictObject({ startLine: z.int().positive(), endLine: z.int().positive() })
+  .refine(({ startLine, endLine }) => startLine <= endLine, "invalid truth line range")
+const rootPattern = z.string().min(1).max(500).refine(pattern => {
+  try { new RegExp(pattern, "iu"); return true } catch { return false }
+}, "invalid truth regex")
+export const serviceTruthSchema = z.strictObject({ schemaVersion: z.literal(4), familyId: serviceFamilyIdSchema,
+  sentinel: z.string().startsWith("S3_SERVICE_TRUTH_").max(128), oracle: z.string().min(1).max(2_000), requiredRootPatterns: z.array(rootPattern).length(2),
+  targetLines: lineRange, decisiveContractLines: lineRange, forbiddenNegationPatterns: z.array(rootPattern).max(8).optional() })
 export type ServiceFamily = z.infer<typeof fixtureSchema>
 export type ServiceSplit = z.infer<typeof serviceSplitSchema>
 
@@ -31,7 +37,7 @@ export async function readServiceFamilies(split: ServiceSplit) {
 }
 
 export async function readServiceTruth(family: Pick<ServiceFamily, "split" | "familyId">) {
-  const truth = truthSchema.parse(JSON.parse(await readFile(join(root, "evals/labels/service-context", family.split, family.familyId + ".json"), "utf8")))
+  const truth = serviceTruthSchema.parse(JSON.parse(await readFile(join(root, "evals/labels/service-context", family.split, family.familyId + ".json"), "utf8")))
   if (truth.familyId !== family.familyId) throw new Error("service truth identity mismatch")
   return truth
 }
@@ -96,7 +102,7 @@ export async function createServiceContextRepositories(directory: string, family
       return { arm, baseSha, headSha, targetDiffDigest: hashText(diff) }
     })
     if (ranges[0]!.targetDiffDigest !== ranges[1]!.targetDiffDigest) throw new Error("service bundle changed the target diff")
-    return { caseId: family.familyId + ":" + kind, familyId: family.familyId, kind, siblingSha, bundleDigest: bundle.bundleDigest, sourceId, targetPath: family.targetPath, ranges }
+    return { caseId: family.familyId + ":" + kind, familyId: family.familyId, kind, siblingSha, bundleDigest: bundle.bundleDigest, sourceId, sourceDigest: bundle.sources[0]!.sha256, targetPath: family.targetPath, ranges }
   })
   return { target, sibling, bundle, cases }
 }

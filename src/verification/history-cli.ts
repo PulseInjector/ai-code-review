@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "../budget-policy"
 import assert from "node:assert/strict"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -24,7 +25,7 @@ export async function verifyHistoryCli({ drive, scratch, evidence }: { drive: Dr
   const finished = history.records.find((event: { kind: string }) => event.kind === "run-finished")
   assert.deepEqual(finished.evidence.result, summary.result)
   assert.equal(finished.evidence.resultDigest, hashJson(summary.result))
-  assert.equal(finished.evidence.configuration.budgetPolicyVersion, "segment-8-budget-v1")
+  assert.equal(finished.evidence.configuration.budgetPolicyVersion, BUDGET_POLICY_VERSION)
   assert.deepEqual(history.issues, [])
   const pruned = await drive("history-prune-preview", [process.execPath, "run", "history", "--", "prune", "--older-than", "0d", "--keep-min", "0"], env)
   assert.equal(pruned.exitCode, 0)

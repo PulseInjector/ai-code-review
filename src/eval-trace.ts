@@ -22,10 +22,13 @@ export function aggregateDiagnostics(observations: readonly (Observation | undef
   const evidence = observations.map(observation => observation?.diagnostics)
   const sessions = evidence.flatMap(row => row?.sessions ?? [])
   const traces = observations.flatMap(row => row?.traces ?? [])
-  const byPhase = (key: "promptBytes" | "phaseDurationMs") => Object.fromEntries((["discover", "verify", "recheck"] as const).map(phase => [phase,
+  const byPhase = (key: "promptBytes" | "phaseDurationMs" | "submitOnlyTriggered" | "submissionRejections") => Object.fromEntries((["discover", "verify", "recheck"] as const).map(phase => [phase,
     summarize(evidence.flatMap(row => {
       const active = row?.sessions.filter(session => session.phase === phase) ?? []
-      return active.length ? active.map(session => session[key]) : [null]
+      return active.length ? active.map(session => {
+        const value = session[key]
+        return typeof value === "boolean" ? session.toolRounds === null ? null : Number(value) : value
+      }) : [null]
     })),
   ]))
   const omittedPathsByReason: Record<string, number> = {}
@@ -45,10 +48,12 @@ export function aggregateDiagnostics(observations: readonly (Observation | undef
     toolRoundsBySession: summarize(sessions.map(session => session.toolRounds)),
     duplicateCallsBlocked: summarize(evidence.map(row => row?.duplicateCallsBlocked)),
     checkpointTriggered: count("checkpointTriggered"), submitOnlyTriggered: count("submitOnlyTriggered"),
+    submitOnlyTriggeredByPhase: byPhase("submitOnlyTriggered"),
+    submissionRejectionsByPhase: byPhase("submissionRejections"),
     firstSubmissionRound: summarize(sessions.map(session => session.firstSubmissionRound)),
     submissionRejections: summarize(sessions.map(session => session.submissionRejections)),
     logicalCalls: summarize(evidence.map(row => row?.logicalCalls)), wireAttempts: summarize(evidence.map(row => row?.wireAttempts)),
-    firstDecodedEventMs: summarize(traces.map(trace => trace.firstDecodedEventMs)), streamEofMs: summarize(traces.map(trace => trace.streamEofMs)),
+    firstDecodedEventMs: summarize(traces.map(trace => trace.firstDecodedEventMs)), doneMs: summarize(traces.map(trace => trace.doneMs)), streamEofMs: summarize(traces.map(trace => trace.streamEofMs)),
     streamTerminations: traces.length ? streamTerminations : null,
     phaseDurationMs: byPhase("phaseDurationMs"),
     tokenUsage: Object.fromEntries(tokenCategories.map(key => [key, observations.reduce((total, observation) => {

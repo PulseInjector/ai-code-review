@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "../budget-policy"
 import { knownUsage } from "./usage"
 import { resolveModelRouting } from "../model-routing"
 import { randomUUID } from "node:crypto"
@@ -31,7 +32,7 @@ export function vector() {
     paths: ["A.java"]
   }
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 5,
+    schemaVersion: 6,
     evidenceClass: "human-adjudicated",
     adapterVersion: "internal-v2",
     matcherVersion: "human-dag-v2",
@@ -80,7 +81,7 @@ export function vector() {
         "verification-policy": [hashJson("verified"), hashJson("discovery-only")]
       },
       exposureReceipt: null,
-      budgetPolicy: "segment-8-budget-v1",
+      budgetPolicy: BUDGET_POLICY_VERSION,
       acceptance: "not-applicable"
     }
   })
@@ -95,7 +96,7 @@ export function vector() {
   })
   const observation = (index: number, patch: Partial<Observation> = {}) => {
     const body = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       batchId: batch.batchId,
       observationId: batch.schedule[index]!.observationId,
       at: batch.at,

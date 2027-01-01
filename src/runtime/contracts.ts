@@ -165,7 +165,7 @@ const runCommon = {
   // The progress record is one atomic file, so a monotonically increasing sequence inside each
   // written value lets the parent prove which complete record is the latest.
   checkpointSequence: z.int().nonnegative(),
-  submissions: z.array(z.strictObject({ name: z.string(), sessionId: z.string(), submission: submissionSchema })).max(16),
+  submissions: z.array(z.strictObject({ name: z.string(), sessionId: z.string(), submission: submissionSchema, reviewTrace: reviewSessionTraceSchema.optional() })).max(16),
   requests: requestLedgerSchema,
   // The progress record always echoes the concrete phase deadlines, including the discovery
   // deadline once discovery starts. A fallback result built before the worker reported anything

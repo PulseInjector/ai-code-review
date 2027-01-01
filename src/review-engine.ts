@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION, sessionStepPolicy } from "./budget-policy"
 import { emptyUsage } from "./usage"
 import type { DiscoveryPolicy, PlannedDiscovery, DiscoveryMerge } from "./orchestration"
 import { createHash, randomUUID } from "node:crypto"
@@ -213,8 +214,8 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   })
   const runConfig = {
     limits: context.limits, routing: configuration?.routing ?? null, orchestration: options.discovery ?? { kind: "monolithic" }, discovery: plannedDiscovery,
-    budgetMs: deadline - started, readLimits: defaultReadLimits, maxStepsPerSession: 12, maxCandidates: 8, maxPublishedIssues: 5,
-    budgetPolicyVersion: "segment-8-budget-v1", profile, phaseDeadlines,
+    budgetMs: deadline - started, readLimits: defaultReadLimits, sessionStepPolicy, maxCandidates: 8, maxPublishedIssues: 5,
+    budgetPolicyVersion: BUDGET_POLICY_VERSION, profile, phaseDeadlines,
   }
   const artifacts = createRunArtifacts({
       context,

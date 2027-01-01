@@ -1,10 +1,22 @@
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "familyId": "service-dev-loop",
   "sentinel": "S3_SERVICE_TRUTH_service-dev-loop",
   "oracle": "accepts(calls)",
   "requiredRootPatterns": [
     "batch|single|matrix",
     "loop|per |amplif|separate|multiple|n\\s*\\+\\s*1"
+  ],
+  "targetLines": {
+    "startLine": 2,
+    "endLine": 2
+  },
+  "decisiveContractLines": {
+    "startLine": 1,
+    "endLine": 1
+  },
+  "forbiddenNegationPatterns": [
+    "\\b(?:no|not|without)\\s+(?:call\\s+)?(?:amplification|loop|multiple calls)\\b",
+    "\\b(?:does not|doesn't|never)\\s+(?:amplify|repeat|loop)\\b"
   ]
 }

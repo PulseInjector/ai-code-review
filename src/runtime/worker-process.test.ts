@@ -68,7 +68,7 @@ test("an isolated model worker uses the operator's HTTP proxy", async () => {
   }
 }, 15_000)
 
-for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "step-submit", "late-invalid", "content-filter"] as const) {
+for (const scenario of ["malformed", "overlong-excerpt", "two-rejections", "excerpt", "path", "conflict", "duplicate", "wrong-phase", "prose-only", "truncated", "required-choice", "step-cap", "step-submit", "late-invalid", "content-filter"] as const) {
   test(`structured review submission handles ${scenario} without weakening evidence validation`, async () => {
     const root = await mkdtemp(join(tmpdir(), "review-submission-case-"))
     const material = join(root, "material")
@@ -87,13 +87,16 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         if (messages.at(-1)?.role === "assistant") return Response.json({ error: { message: "assistant-prefill rejected" } }, { status: 400 })
         if (choice === "none") return modelResponse("Done")
         if (index === 1) return resultToolsResponse([1, 2, 3].map((offset) => ({ name: "read", arguments: JSON.stringify({ path: "head/change.txt", offset }) })))
-        if (index === 10) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], changeLocation: { ...reference, excerpt: "bad" } }] }))
-        if (index === 11) return resultToolResponse("review_submit_discovery", JSON.stringify(valid))
+        if (index >= 12 && index <= 14) return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], changeLocation: { ...reference, excerpt: "bad" } }] }))
+        if (index === 15) return resultToolResponse("review_submit_discovery", JSON.stringify(valid))
         return resultToolResponse("read", JSON.stringify({ path: "head/change.txt" }))
       }
       if (scenario === "prose-only") return modelResponse(json)
       if (scenario === "wrong-phase" && index === 1) return resultToolResponse("review_submit_verification", '{"verifications":[]}')
-      if (scenario === "malformed" && index === 1) return resultToolResponse("review_submit_discovery", json + "]}")
+      if ((scenario === "malformed" && index === 1) || (scenario === "two-rejections" && index === 2)) return resultToolResponse("review_submit_discovery", json + "]}")
+      if (["overlong-excerpt", "two-rejections"].includes(scenario) && index === 1) {
+        return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [{ ...reference, excerpt: "x".repeat(501) }] }] }))
+      }
       if ((scenario === "excerpt" || scenario === "path") && index === 1) {
         const bad = { ...reference, ...(scenario === "excerpt" ? { excerpt: "invented" } : { path: "head/change.txt" }) }
         return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: [{ ...valid.candidates[0], citations: [bad] }] }))
@@ -107,7 +110,7 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         const response = modelResponse("Incomplete acknowledgement")
         return new Response((await response.text()).replace('"finish_reason":"stop"', '"finish_reason":"length"'), { headers: response.headers })
       }
-      if (index === 1 || (index === 2 && ["malformed", "excerpt", "path", "duplicate", "conflict"].includes(scenario))) {
+      if (index === 1 || (index === 2 && ["malformed", "overlong-excerpt", "excerpt", "path", "duplicate", "conflict"].includes(scenario)) || scenario === "two-rejections" && index === 3) {
         return resultToolResponse("review_submit_discovery", scenario === "conflict" && index === 2 ? '{"candidates":[]}' : json)
       }
       return modelResponse("Done. ]}")
@@ -131,8 +134,15 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
         expect(result.status).toBe("complete")
         if (phase?.status !== "complete") throw new Error("expected complete discovery")
         expect(JSON.parse(phase.text)).toEqual(valid)
-        expect(phase.outputSubmissions?.records.map((record) => record.status)).toEqual(scenario === "duplicate" ? ["accepted", "accepted"] : scenario === "required-choice" ? ["accepted"] : ["rejected", "accepted"])
-        if (scenario !== "step-submit") expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
+        const submissionStates = scenario === "duplicate" ? ["accepted", "accepted"] : scenario === "required-choice" ? ["accepted"] :
+          [...Array(scenario === "step-submit" ? 3 : scenario === "two-rejections" ? 2 : 1).fill("rejected"), "accepted"]
+        expect(phase.outputSubmissions?.records.map(record => record.status)).toEqual(submissionStates)
+        if (!["step-submit", "overlong-excerpt", "two-rejections"].includes(scenario)) expect(requests[1]).toContain(scenario === "malformed" ? "could not be parsed as JSON" : scenario === "excerpt" ? "excerpt does not match" : scenario === "path" ? "citation absent-source" : "accepted")
+        if (["malformed", "overlong-excerpt", "two-rejections"].includes(scenario)) {
+          const rejections = scenario === "two-rejections" ? 2 : 1
+          expect(phase.reviewTrace).toMatchObject({ firstSubmissionRound: 1, toolRounds: rejections + 1, submissionRejections: rejections })
+          expect(requests[1]).toContain("Submission/correction turns remaining: 14")
+        }
         expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests.at(-1)!)).tool_choice).toBe("none")
       }
       expect(result.requests.records).toHaveLength(requests.length)
@@ -140,17 +150,18 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
       expect(z.object({ tool_choice: z.string() }).parse(JSON.parse(requests[0]!)).tool_choice).toBe("required")
       if (scenario === "step-cap") {
         expect(result).toMatchObject({ code: "step-budget-exhausted", acceptedOutputs: [], sessions: [{ name: "discover", code: "step-budget-exhausted" }] })
-        expect(requests).toHaveLength(11)
+        expect(requests).toHaveLength(15)
         expect(requests.some((body) => body.includes("MAXIMUM STEPS REACHED"))).toBe(false)
       }
       if (scenario === "step-submit") {
         const decoded = requests.map((body) => JSON.parse(body) as { messages: { role: string }[]; tools: { function: { name: string } }[] })
         expect(requests[2]).not.toContain("Evidence checkpoint")
         expect(requests[3]).toContain("Evidence checkpoint")
-        expect(decoded[8]?.tools.map(({ function: fn }) => fn.name)).toContain("read")
-        for (const request of decoded.slice(9, 11)) expect(request.tools.map(({ function: fn }) => fn.name)).toEqual(["review_submit_discovery"])
+        expect(decoded[10]?.tools.map(({ function: fn }) => fn.name)).toContain("read")
+        for (const request of decoded.slice(11, 15)) expect(request.tools.map(({ function: fn }) => fn.name)).toEqual(["review_submit_discovery"])
         expect(decoded.at(-1)?.messages.at(-1)?.role).toBe("user")
         expect(requests.at(-1)).not.toContain("MAXIMUM STEPS REACHED")
+        expect(phase?.reviewTrace).toMatchObject({ firstSubmissionRound: 12, toolRounds: 15, submissionRejections: 3, narrowingReason: "step-budget" })
         expect(result.acceptedOutputs).toHaveLength(1)
       }
       expect(result.cleanup).toEqual({ hostClosed: true, forced: false })
@@ -160,6 +171,30 @@ for (const scenario of ["malformed", "excerpt", "path", "conflict", "duplicate",
     }
   }, 15_000)
 }
+
+test("time pressure narrows an SDK discovery session before the first tool round", async () => {
+  const root = await mkdtemp(join(tmpdir(), "review-submission-time-pressure-")), material = join(root, "material")
+  const requests: { tools?: { function: { name: string } }[]; tool_choice?: string }[] = []
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = await request.json() as typeof requests[number]
+    requests.push(body)
+    return body.tool_choice === "none" ? modelResponse("Done") : resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+  } })
+  const started = Date.now()
+  try {
+    await mkdir(material)
+    const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "loopback-test-key",
+      routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:" + server.port + "/v1", REVIEW_MODEL_ID: "test-model" } }),
+      phaseDeadlines: { prepareInitEpochMs: started + 5_000, discoveryEpochMs: started + 16_000, analysisStopEpochMs: started + 17_000,
+        workerKillEpochMs: started + 18_000, finalEpochMs: started + 19_000,
+        requestLimits: { requestMs: 16_000, batchMs: 16_000, batchAdmissionMs: 1_000, sendAdmissionMs: 10_000 } },
+      prompts: [{ name: "discover", text: "Review the snapshot." }],
+    })
+    expect(result.status).toBe("complete")
+    expect(requests[0]?.tools?.map(({ function: tool }) => tool.name)).toEqual(["review_submit_discovery"])
+    expect(result.sessions[0]?.reviewTrace).toMatchObject({ firstSubmissionRound: 1, toolRounds: 1, submitOnlyTriggered: true, checkpointTriggered: false, narrowingReason: "time-pressure" })
+  } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
+}, 22_000)
 
 test("validated empty discovery skips all verify sessions and requests, using schema arguments instead of malformed prose", async () => {
   const root = await mkdtemp(join(tmpdir(), "review-structured-output-"))
@@ -357,7 +392,7 @@ setInterval(() => {}, 1_000)
 `)
     pending = runIsolatedWorker({ runDirectory: root, materialDirectory: material, apiKey: "settled-discovery-test-key", phaseDeadlines,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "hung" } }),
-      discovery: { plan: { kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 12, reasons: ["test"] },
+      discovery: { plan: { kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 16, reasons: ["test"] },
         snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) },
         jobs: SPECIALISTS.map(({ id }) => ({ role: id, text: "Discover" })) },
       prompts: [{ name: "discover", text: "Discover" }, { name: "verify", text: "Verify" }],
@@ -762,7 +797,9 @@ test("the supervisor recovers only accepted output from an atomic progress file 
   const started = Date.now(), snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
   const prompt = "Discovery phase", promptDigest = hashText(prompt)
   const phaseDeadlines = { prepareInitEpochMs: started + 2_000, discoveryEpochMs: started + 2_500, analysisStopEpochMs: started + 3_000, workerKillEpochMs: started + 3_500, finalEpochMs: started + 4_000 }
-  const progress = { ...runtimeFailure("in progress"), phaseDeadlines, submissions: [{ name: "discover", sessionId: "session", submission: { kind: "accepted" as const, sessionId: "session", userMessageId: "u", promptDigest } }],
+  const reviewTrace = { promptBytes: prompt.length, toolRounds: 3, firstSubmissionRound: 2, checkpointTriggered: true,
+    submitOnlyTriggered: true, submissionRejections: 1, narrowingReason: "time-pressure" as const }
+  const progress = { ...runtimeFailure("in progress"), phaseDeadlines, submissions: [{ name: "discover", sessionId: "session", reviewTrace, submission: { kind: "accepted" as const, sessionId: "session", userMessageId: "u", promptDigest } }],
     acceptedOutputs: [{ sessionId: "session", promptDigest, snapshot, phase: "discover" as const, candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
   await writeFile(script, `import { writeFileSync } from "node:fs"\nprocess.on("SIGINT", () => {}); process.on("SIGUSR2", () => {});\nwriteFileSync(process.argv[3] + ".progress.json", ${JSON.stringify(JSON.stringify(runningRecord(progress)))});\nsetInterval(() => {}, 1000);\n`)
   try {
@@ -770,7 +807,7 @@ test("the supervisor recovers only accepted output from an atomic progress file 
       routing: resolveModelRouting({ env: { REVIEW_MODEL_BASE_URL: "http://127.0.0.1:9/v1", REVIEW_MODEL_ID: "model" } }), phaseDeadlines,
       phaseValidation: { snapshot, deletedAnchors: [], changedHeadPaths: [], includedFiles: [] }, prompts: [{ name: "discover", text: prompt }],
     }, { clock: deadlineClock, workerPath: script })
-    expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, sessions: [{ status: "timeout", salvage: { kind: "accepted", callIds: ["call"] }, usage: { kind: "unknown" } }] })
+    expect(result).toMatchObject({ status: "timeout", cleanup: { forced: true }, sessions: [{ status: "timeout", salvage: { kind: "accepted", callIds: ["call"] }, reviewTrace, usage: { kind: "unknown" } }] })
     expect(result.requests.records).toHaveLength(0)
   } finally { await rm(root, { recursive: true, force: true }) }
 }, 8_000)
@@ -789,8 +826,10 @@ for (const scenario of ["valid", "corrupt-progress", "oversized-progress", "corr
     }
     const phaseDeadlines = { prepareInitEpochMs: started + 60_000, discoveryEpochMs: null, analysisStopEpochMs: started + 570_000, workerKillEpochMs: started + 590_000, finalEpochMs: started + 600_000 }
     const prompt = "Discovery phase", promptDigest = hashText(prompt), usage = { ...knownUsage(11, 7), cacheRead: 2, cacheWrite: 3, reasoningOutput: 5 }
+    const reviewTrace = { promptBytes: prompt.length, toolRounds: 1, firstSubmissionRound: 1, checkpointTriggered: false,
+      submitOnlyTriggered: false, submissionRejections: 1, narrowingReason: "none" as const }
     const progress: RuntimeResult = { ...runtimeFailure("in progress"), phaseDeadlines,
-      submissions: [{ name: "discover", sessionId: "s", submission: { kind: "submitting", sessionId: "s", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }],
+      submissions: [{ name: "discover", sessionId: "s", reviewTrace, submission: { kind: "submitting", sessionId: "s", promptDigest, baselineUserIds: [], submittedAt: "2026-12-12T00:00:00Z" } }],
       acceptedOutputs: [{ sessionId: "s", promptDigest, snapshot, phase: "discover", candidateIds: [], callId: "call", text: '{"candidates":[]}' }] }
     if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) progress.requests.records.push({ sequence: 1, sessionId: "s", phase: "discovery", kind: "primary", attempt: 1, startedAt: "2026-12-12T00:00:00Z", finishedAt: "2026-12-12T00:00:01Z", status: 400, outcome: "unknown", failureClass: scenario === "content-filter" ? "content-filter" : scenario === "quota" ? "quota" : scenario === "auth" ? "auth" : "invalid-request" })
     if (scenario === "settled-session") progress.sessions.push({ name: "discover", sessionID: "s", status: "complete", text: '{"candidates":[]}', usage })
@@ -816,6 +855,7 @@ for (const scenario of ["valid", "corrupt-progress", "oversized-progress", "corr
       expect(result.cleanup.forced).toBe(true)
       if (scenario === "valid" || scenario === "settled-response") expect(result.sessions[0]?.salvage?.kind).toBe("accepted")
       else expect(result.sessions.some(({ salvage }) => salvage?.kind === "accepted")).toBe(false)
+      if (scenario === "revoked") expect(result.sessions[0]).toMatchObject({ status: "timeout", reviewTrace })
       if (scenario.startsWith("corrupt") || scenario.startsWith("oversized")) expect(result).toMatchObject({ status: "failed", code: "model-format", acceptedOutputs: [] })
       if (["content-filter", "auth", "quota", "invalid-request"].includes(scenario)) expect(result).toMatchObject({ status: "failed", code: scenario === "content-filter" ? "model-refusal" : scenario === "invalid-request" ? "model-format" : "model-auth", sessions: [{ status: "failed" }] })
       expect(result.usage.kind).toBe("unknown")

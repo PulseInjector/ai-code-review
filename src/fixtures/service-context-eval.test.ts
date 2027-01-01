@@ -43,29 +43,41 @@ test("all service snapshots have fixed disjoint ranges, executable oracles, and 
   } finally { await rm(scratch, { recursive: true, force: true }) }
 }, 40_000)
 
-test("paired provider requests never contain the sibling contract in Arm A or truth in either arm", async () => {
+test("paired SDK verification keeps a dual-source finding and isolates sibling material and truth", async () => {
   const { runReview } = await import("../review")
   const { loadModelConfiguration } = await import("../runtime/worker-process")
   const { resultToolResponse } = await import("../runtime/test-provider")
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "service-provider-"))
   const captured: string[] = []
+  let candidate: import("../contracts").Candidate | undefined
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const text = await request.text()
     captured.push(text)
     const body = JSON.parse(text)
     if (body.tool_choice === "none") return new Response('data: {"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
-    return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+    if (candidate && body.tools.some((tool: { function: { name: string } }) => tool.function.name === "review_submit_verification")) {
+      return resultToolResponse("review_submit_verification", JSON.stringify({ verifications: [{ candidateId: candidate.id, decision: "keep",
+        reason: "The sibling reverse callback confirms the cycle", evidence: [candidate.changeLocation], externalEvidence: candidate.externalCitations }] }))
+    }
+    return resultToolResponse("review_submit_discovery", JSON.stringify({ candidates: candidate ? [candidate] : [] }))
   } })
   try {
-    const family = (await readServiceFamilies("holdout"))[0]!
+    const family = (await readServiceFamilies("holdout")).find(family => family.category === "cycle")!
     const truth = await readServiceTruth(family)
     const fixture = await createServiceContextRepositories(join(scratch, "fixture"), family)
     const entry = fixture.cases[0]!
     const model = () => loadModelConfiguration({ REVIEW_MODEL_BASE_URL: "http://127.0.0.1:" + server.port + "/v1", REVIEW_MODEL_ID: "model", REVIEW_MODEL_API_KEY: "{{SECRET_ab3536cd}}" })
     for (const range of entry.ranges) {
       captured.length = 0
+      const location = { side: "head" as const, path: family.targetPath, ...truth.targetLines, excerpt: family.defect.split("\n")[1]! }
+      const external = { sourceId: entry.sourceId, sourceDigest: entry.sourceDigest, ...truth.decisiveContractLines, excerpt: family.contract.split("\n")[0]! }
+      candidate = range.arm === "b" ? { id: "C-1", changeLocation: location, citations: [location], externalCitations: [external],
+        rootCause: "Entitlement refresh creates a billing cycle", trigger: "Refresh", consequence: "The request cannot complete" } : undefined
       const result = await runReview({ repo: fixture.target, base: range.baseSha, head: range.headSha, out: join(scratch, range.arm) }, { model })
       expect(result.artifacts.result.status).toBe("complete")
+      if (range.arm === "b") expect(result.artifacts.result.issues).toEqual([{ candidate: candidate!,
+        verification: { candidateId: candidate!.id, decision: "keep", reason: "The sibling reverse callback confirms the cycle", evidence: [location], externalEvidence: [external] } }])
+      else expect(result.artifacts.result.issues).toEqual([])
       expect(captured.length).toBeGreaterThan(0)
       expect(captured.join("\n")).not.toContain(truth.sentinel)
       expect(captured.join("\n")).not.toContain(truth.oracle)

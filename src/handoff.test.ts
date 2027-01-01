@@ -77,7 +77,7 @@ function reviewedOutcome(outcome: unknown) {
   return parsed.result
 }
 const rawManifest = {
-  schemaVersion: 5,
+  schemaVersion: 6,
   identity,
   execution: rawActionsExecution,
   captured: { baseSha: sha, headSha: sha, mergeBaseSha: sha, observedAt: instant },
@@ -284,7 +284,7 @@ test("a maximum manifest stays inside the 32 KiB manifest cap", () => {
 test("the wire schemas reject unknown versions, extra fields, and oversized receipts", () => {
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 4 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), schemaVersion: 2 })).toThrow()
-  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 4 })).toThrow()
+  expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 5 })).toThrow()
   expect(() => reviewResultFileSchema.parse({ ...rawResultFile(), extra: true })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, schemaVersion: 0 })).toThrow()
   expect(() => runManifestFileSchema.parse({ ...rawManifest, result: { ...rawManifest.result, bytes: HANDOFF_RESULT_BYTE_LIMIT + 1 } })).toThrow()

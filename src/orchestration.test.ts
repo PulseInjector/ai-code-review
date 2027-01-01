@@ -13,8 +13,8 @@ const tiered: DiscoveryPolicy = { kind: "tiered-specialists", classifierVersion:
 const forced: DiscoveryPolicy = { kind: "forced-specialists" }
 
 test("deterministic tiering keeps every concern on small diffs and never skips docs", () => {
-  expect(planDiscovery({ context: context(["README.md"]), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "trivial", maxSteps: 6 })
-  expect(planDiscovery({ context: context(["A.java", "B.java"], 30), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "lite", maxSteps: 12 })
+  expect(planDiscovery({ context: context(["README.md"]), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "trivial", maxSteps: 8 })
+  expect(planDiscovery({ context: context(["A.java", "B.java"], 30), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "lite", maxSteps: 16 })
   for (const input of [context(["A.java"], 61), context(["A.java", "B.java", "C.java"]), context(["A.java"], 1, "partial")]) {
     expect(planDiscovery({ context: input, policy: tiered })).toMatchObject({ kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id) })
   }

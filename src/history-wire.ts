@@ -163,6 +163,7 @@ const outputSubmissionTraceSchema = z.strictObject({ records: z.array(z.strictOb
 export const reviewSessionTraceSchema = z.strictObject({
   promptBytes: z.int().positive(), toolRounds: z.int().nonnegative(), checkpointTriggered: z.boolean(), submitOnlyTriggered: z.boolean(),
   firstSubmissionRound: z.int().positive().nullable(), submissionRejections: z.int().nonnegative(),
+  narrowingReason: z.enum(["none", "step-budget", "time-pressure"]),
 })
 const sessionFields = {
   name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: historyUsageSchema,
@@ -185,6 +186,7 @@ export const runtimeTraceSchema = z.strictObject({
   logicalCall: z.int().positive(),
   attempt: z.int().min(1).max(3),
   firstDecodedEventMs: z.int().nonnegative().nullable(),
+  doneMs: z.int().nonnegative().nullable(),
   streamEofMs: z.int().nonnegative().nullable(),
   termination: z.enum(["done", "eof", "canceled", "transport-error"]).nullable(),
 })

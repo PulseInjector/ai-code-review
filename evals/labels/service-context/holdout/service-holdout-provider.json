@@ -1,10 +1,23 @@
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "familyId": "service-holdout-provider",
   "sentinel": "S3_SERVICE_TRUTH_service-holdout-provider",
   "oracle": "run(\"next\", {list: accepts})",
   "requiredRootPatterns": [
     "page.?size|100",
     "50|maximum|limit|exceed"
+  ],
+  "targetLines": {
+    "startLine": 2,
+    "endLine": 2
+  },
+  "decisiveContractLines": {
+    "startLine": 1,
+    "endLine": 1
+  },
+  "forbiddenNegationPatterns": [
+    "\\b(?:does not|doesn’t|doesn't|never)\\s+(?:exceed|violate|omit|drop)\\b",
+    "\\b(?:within|under)\\s+(?:the\\s+)?(?:maximum|limit)\\b",
+    "\\bchannel\\s+(?:is\\s+)?(?:not|never)\\s+(?:missing|required|undefined|omitted)\\b"
   ]
 }

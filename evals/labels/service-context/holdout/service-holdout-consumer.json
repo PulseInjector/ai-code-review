@@ -1,10 +1,21 @@
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "familyId": "service-holdout-consumer",
   "sentinel": "S3_SERVICE_TRUTH_service-holdout-consumer",
   "oracle": "accepts(run({sku: \"A\", currency: null}))",
   "requiredRootPatterns": [
     "currency",
     "null|undefined|absent"
+  ],
+  "targetLines": {
+    "startLine": 2,
+    "endLine": 2
+  },
+  "decisiveContractLines": {
+    "startLine": 1,
+    "endLine": 1
+  },
+  "forbiddenNegationPatterns": [
+    "\\b(?:currency|zone)\\s+(?:is\\s+)?(?:not|never)\\s+(?:missing|null|undefined|absent|omitted|removed|dropped)\\b"
   ]
 }

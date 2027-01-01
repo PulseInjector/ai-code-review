@@ -47,8 +47,8 @@ export type PrunePlan = { applied: boolean; summary: { review: { shards: number;
 
 const FRAME_CAP = 4 * 1024 * 1024
 const shardName = /^\d{8}T\d{6}Z-\d+-[0-9a-f-]{36}\.jsonl$/u
-const historyFrameVersion = 3
-const evalJournalDirectory = "eval-v3"
+const historyFrameVersion = 4
+const evalJournalDirectory = "eval-v4"
 const frameSchema = z.strictObject({ version: z.literal(historyFrameVersion), writerId: uuid, sequence: z.int().nonnegative(), operationId: uuid, event: eventSchema, redacted: z.boolean(), originalDigest: digestSchema, digest: digestSchema })
 const missing = (error: unknown) => error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT"
 const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === "" || path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) }

@@ -87,7 +87,7 @@ export function matchDisplayedLocators(input: { roots: readonly LocatedItem[]; d
   })
   return { matches, creditedRootIds, duplicates, falsePositiveIds: input.displayed.filter(c => !assigned.has(c.id) && !duplicates.some(d => d.cardId === c.id)).map(c => c.id).sort(canonicalCompare) }
 }
-export const suppressionStages = ["publication-cap", "display-dedup", "verification-unknown", "verification-reject", "candidate-cap"] as const
+export const suppressionStages = ["publication-cap", "display-dedup", "verification-unknown", "verification-reject", "candidate-cap", "suppressed-by-failure"] as const
 export type SuppressedLocator = LocatedItem & { stage: typeof suppressionStages[number] }
 export function attributeSuppressedLocators(input: { roots: readonly LocatedItem[]; displayedAssignment: ReturnType<typeof matchDisplayedLocators>; suppressed: readonly SuppressedLocator[]; tolerance: number }) {
   const displayedIds = new Set([...input.displayedAssignment.matches, ...input.displayedAssignment.duplicates].map(m => m.cardId).concat(input.displayedAssignment.falsePositiveIds))
