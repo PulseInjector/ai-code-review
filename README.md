@@ -4,78 +4,60 @@
 
 ## How it works
 
-1. **Freeze snapshot.** It pins the base, head, and merge-base commits into a read-only snapshot with numbered patches.
-2. **Apply limits and rules.** It enforces `review.config.json` budgets (from the base commit in pull request reviews, or from the tool checkout in local reviews) and loads `REVIEW.md` and optional `.review/service-context.json` from the base commit.
-3. **Discover, then verify.** It separates candidate discovery from independent verification, drops ungrounded candidates, and reports at most 5 verified findings.
-4. **Track state.** It maintains one summary comment per pull request so finding IDs and dispositions survive after workflow artifacts expire, and it appends local reviews to private JSONL history.
+1. **Snapshot.** It pins the base, head, and merge-base commits into a read-only snapshot.
+2. **Rules and limits.** It applies `review.config.json` limits and repository rules from `REVIEW.md`.
+3. **Discover and verify.** It runs candidate discovery and verification separately, drops ungrounded candidates, and reports at most 5 verified findings.
+4. **State tracking.** It keeps one summary comment per pull request so finding IDs and review decisions persist across runs.
 
 ## Quick start
 
 ### GitHub Actions
 
-Hosted review supports collaborator branches in the same repository.
+Hosted review covers collaborator branches in one repository.
 
-1. Open **Settings > Secrets and variables > Actions** and add these settings:
+1. Open Settings > Secrets and variables > Actions and add these values:
 
    | Kind | Name | Value |
    | --- | --- | --- |
    | Variable | `REVIEW_MODEL_BASE_URL` | Endpoint base URL |
    | Variable | `REVIEW_MODEL_ID` | Primary model ID |
-   | Secret | `REVIEW_MODEL_API_KEY` | Endpoint API key |
+   | Secret | `REVIEW_MODEL_API_KEY` | API key |
 
-2. Copy [examples/caller.yml](examples/caller.yml) to `.github/workflows/review.yml`, and keep the pinned commit SHA on the `uses` line. Add [review.config.json](review.config.json) to the base branch. Optionally add `REVIEW.md` for repository-specific rules.
-3. Open a pull request to trigger the first review.
+2. Copy [examples/caller.yml](examples/caller.yml) to `.github/workflows/review.yml` and keep the pinned commit SHA on the `uses` line. Add [review.config.json](review.config.json) to the base branch, and optionally add `REVIEW.md` for repository-specific rules.
+3. Open a pull request to start the first review.
 
-To review new pushes automatically, add `synchronize` to `on.pull_request.types` in your caller workflow. The reusable workflow also accepts these optional inputs:
-
-| Input | Default | Purpose |
-| --- | --- | --- |
-| `config` | `review.config.json` | Configuration path in the base branch. |
-| `model-provider-id` | `openai-compatible` | Local provider identifier for the SDK session. |
-| `verification-model-id` | Primary model | Second model on the same endpoint and API key for verification and rechecks. |
-| `automatic-follow-up-limit` | `2` | Automatic follow-ups that leave findings open allowed after the initial review, from `0` to `20`, when you enable `synchronize`. |
-
-#### Pull request commands
-
-| Command | Effect |
-| --- | --- |
-| `/ai-review` or `/ai-review run` | Triggers a manual review for users with write or admin access. Bypasses the automatic follow-up limit. |
-| `/ai-review <ID> <action> <reason>` | Applies a disposition on the next admitted review. The reason must be 1 to 240 Unicode code points on one line. |
-
-Supported actions for open findings are `false-positive`, `expected`, `accept-risk`, `defer`, and `duplicate-of <TARGET_ID>`. Closed findings use `reopen`. You can also run `workflow_dispatch` with a pull request number, for example after changing the base branch.
+Comment `/ai-review` to trigger a manual review, or `/ai-review <ID> <action> <reason>` to record a decision on a finding. Add `synchronize` to `on.pull_request.types` in your caller workflow to review new pushes automatically. See [.github/workflows/review.yml](.github/workflows/review.yml) for optional workflow inputs and defaults.
 
 ### Local CLI
 
-Local runs require Bun `1.4.4`. Standard reviews do not need a JDK.
+Local runs require Bun `1.4.4`.
 
 ```sh
 bun install --frozen-lockfile
 cp .env.example .env.local
 ```
 
-Set `REVIEW_MODEL_BASE_URL`, `REVIEW_MODEL_ID`, and `REVIEW_MODEL_API_KEY` in `.env.local`. Optionally set `REVIEW_MODEL_PROVIDER_ID` to override the `openai-compatible` default, or `REVIEW_VERIFICATION_MODEL_ID` to use a second model on the same endpoint and API key.
+Set `REVIEW_MODEL_BASE_URL`, `REVIEW_MODEL_ID`, and `REVIEW_MODEL_API_KEY` in `.env.local`. See [ENVIRONMENT.md](ENVIRONMENT.md#model-connection) for optional variables.
 
 ```sh
-# Classify changes without making model calls or needing an API key
+# Classify changes without model calls or an API key
 bun run review -- --plan --base main
 
 # Review committed changes against main (incurs model charges)
 bun run review -- --base main
 ```
 
-- The command reviews committed Git state only and ignores uncommitted edits.
-- Each review prints a run directory containing `result.json`, `report.md`, and `coverage.json`. Pass `--out` to choose a new directory outside the repository.
-- Exit code `0` covers `complete`, `partial`, and `skipped`. Findings never fail the command, so check `result.status` and `coverage.json` before treating zero findings as clean. Exit code `1` means the command was invalid, the review failed, or the local history write failed.
-- Default size limits in [review.config.json](review.config.json) are 50 changed text files, 256 KiB of patches, and 32 MiB of snapshot text. Each review also enforces a fixed 600-second wall-clock budget and reports at most 5 verified findings.
-- Each local review appends to private JSONL history. See [ENVIRONMENT.md](ENVIRONMENT.md#local-durable-history) for lookup, telemetry, and pruning.
+- The CLI reviews committed Git state and ignores uncommitted edits.
+- Each run prints an output directory with `result.json`, `report.md`, and `coverage.json`.
+- Exit code `0` covers `complete`, `partial`, and `skipped`, and findings never fail the command. Check `result.status` and `coverage.json` before treating zero findings as clean.
 
 ## Scope and security
 
-- **Advisory only.** The tool does not merge pull requests, edit code, or generate tests.
-- **Least-privilege Actions split.** Both jobs have `contents: read` and `actions: read`. The `review` job adds `pull-requests: read` and receives the model key. The `publish` job adds `pull-requests: write` and receives no model key. The `publish` job checks that the pull request still matches the reviewed commits and preserves the last usable report on failure or skip.
-- **Current scope.** Hosted review covers collaborator branches in one repository. Fork pull requests and automatic cross-repository indexing are out of scope.
+- **Advisory only.** The tool never merges pull requests, edits code, or generates tests.
+- **Two-job Actions split.** The `review` job receives the API key and reads pull requests. The `publish` job receives no API key and checks that the reviewed commits still match the pull request before updating the comment.
+- **Out of scope.** Fork pull requests and automatic cross-repository indexing are not supported.
 
 ## Documentation
 
-- [ENVIRONMENT.md](ENVIRONMENT.md) covers full CLI options, artifacts, local history, tracing partial or failed reviews, and [pinning service context](ENVIRONMENT.md#pin-service-context).
-- [CONTRIBUTING.md](CONTRIBUTING.md) covers development setup, testing, and the pull request workflow.
+- [ENVIRONMENT.md](ENVIRONMENT.md) covers CLI flags, artifacts, local history, and [pinned service context](ENVIRONMENT.md#pin-service-context).
+- [CONTRIBUTING.md](CONTRIBUTING.md) covers development setup, verification, and the pull request workflow.
