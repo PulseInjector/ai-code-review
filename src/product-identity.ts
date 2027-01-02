@@ -36,14 +36,15 @@ export async function hashEvaluationRegistry(
   directory = join(sourceDirectory, "..")
 ): Promise<Sha256> {
   const paths = (await readdir(join(directory, "src"), { recursive: true }))
-    .filter(p => !p.endsWith(".test.ts") && (/^eval(?:-[a-z-]+)?\.ts$/u.test(p) || p === "fixtures/java-eval.ts"))
+    .filter(p => !p.endsWith(".test.ts") && (/^eval(?:-[a-z-]+)?\.ts$/u.test(p) || p === "fixtures/java-eval.ts" || p === "fixtures/service-context-eval.ts"))
     .map(p => `src/${p}`)
-  for (const folder of ["evals", "fixtures/java-eval"])
-    for (const p of await readdir(join(directory, folder), { recursive: true, withFileTypes: true })) {
-      const relative = join(folder, resolve(p.parentPath,p.name).slice(resolve(directory,folder).length+1))
-      if (p.isFile() && (folder === "fixtures/java-eval" || /^(?:evals\/(?:cases|follow-ups)\.json|evals\/configs\/|evals\/labels\/dev\/)/u.test(relative))) paths.push(relative)
+  for (const folder of ["evals", "fixtures/java-eval", "fixtures/service-context"]) {
+    for (const entry of await readdir(join(directory, folder), { recursive: true, withFileTypes: true })) {
+      const relative = join(folder, resolve(entry.parentPath, entry.name).slice(resolve(directory, folder).length + 1))
+      if (entry.isFile() && (folder !== "evals" || /^(?:evals\/(?:cases|follow-ups)\.json|evals\/configs\/|evals\/labels\/(?:dev|service-context\/development)\/)/u.test(relative))) paths.push(relative)
     }
-  paths.push("package.json", "bun.lock", "scripts/check-boundaries.ts")
+  }
+  paths.push("package.json", "bun.lock", "scripts/check-boundaries.ts", "review.config.json", "scripts/pack-service-context.ts")
   return hashFiles(directory, paths, signal)
 }
 

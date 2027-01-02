@@ -1,14 +1,14 @@
 import { usageSchema } from "./usage"
-import { feedbackEventSchema, generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
+import { feedbackEventSchema, generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, validatedRecheckSchema, externalBindingSchema, isCurrentExternalBinding, type Finding, type ValidatedRecheck } from "./finding"
 export { generationIdSchema, findingIdSchema, findingNumberSchema, findingSchema, findingEvidenceSchema, feedbackCursorSchema, codeAssessmentSchema, closureReasonSchema, trackingStateSchema, validatedRecheckSchema, type Finding, type ValidatedRecheck } from "./finding"
 import { createHash } from "node:crypto"
 import { z } from "zod"
-import { compareCandidates, codeReferenceSchema, relativePathSchema, snapshotSchema, type PublishedIssue } from "./contracts"
+import { compareCandidates, codeReferenceSchema, relativePathSchema, snapshotSchema, type PublishedIssue, type PublicationIssue } from "./contracts"
 import { canonicalJson, hashJson, compareExecutions, compareInstants, runUrl } from "./canonical-json"
 import { commentIdSchema, digestSchema, gitShaSchema, instantSchema, type Sha256 } from "./identity"
-import { actionsExecutionSchema, executionSchema, identitySchema, failureSchema, skipReasonSchema, type Execution, type PullRequestIdentity, type UsableReviewResult } from "./pr-contracts"
+import { actionsExecutionSchema, executionSchema, identitySchema, failureSchema, skipReasonSchema, toPublicationReviewResult, type PublicationReviewResult, type Execution, type PullRequestIdentity, type UsableReviewResult } from "./pr-contracts"
 import { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
-import { completeRechecks } from "./rechecks"
+import { completeRechecks, provesIndependentLocalRemoval } from "./rechecks"
 export { reviewFingerprintInputSchema, reviewScopeSchema, scopeFallbackReasonSchema, type ReviewFingerprintInput, type ReviewScope } from "./scope"
 
 export const reviewFingerprintSchema = digestSchema
@@ -116,7 +116,7 @@ export const stateCoreSchema = stateCoreObjectSchema.superRefine(validateStateCo
 export type StateCore = z.infer<typeof stateCoreSchema>
 
 export const commentStateObjectSchema = z.strictObject({
-  schemaVersion: z.literal(4), identity: identitySchema, ...stateFields,
+  schemaVersion: z.literal(5), identity: identitySchema, ...stateFields,
   consecutiveUnconvergedAutoRuns: z.int().min(0).max(Number.MAX_SAFE_INTEGER),
   lastReport: reportSummarySchema.nullable(), lastAttempt: lastAttemptSchema,
   duplicateCommentIds: z.array(commentIdSchema).max(20), additionalDuplicateCount: z.int().nonnegative(),
@@ -257,11 +257,11 @@ export function createGenerationId(input: { identity: PullRequestIdentity; recei
   return generationIdSchema.parse(`G${hashJson({ identity: input.identity, receipt: input.receipt, execution: input.execution })}`)
 }
 
-export function allocateFindingIds(input: {
+export function allocateFindingIds<Issue extends PublishedIssue | PublicationIssue>(input: {
   generation: z.infer<typeof generationIdSchema>
   nextFindingNumber: number
-  findings: readonly PublishedIssue[]
-}): { allocated: { id: z.infer<typeof findingIdSchema>; issue: PublishedIssue }[]; nextFindingNumber: number } {
+  findings: readonly Issue[]
+}): { allocated: { id: z.infer<typeof findingIdSchema>; issue: Issue }[]; nextFindingNumber: number } {
   findingNumberSchema.parse(input.nextFindingNumber)
   findingNumberSchema.parse(input.nextFindingNumber + input.findings.length)
   const sorted = [...input.findings].sort((left, right) => compareCandidates(left.candidate, right.candidate))
@@ -269,15 +269,23 @@ export function allocateFindingIds(input: {
   return { allocated, nextFindingNumber: input.nextFindingNumber + allocated.length }
 }
 
+function externalBinding(issue: PublishedIssue | PublicationIssue, bundleDigest: Sha256 | null) {
+  const sourceIds = [...new Set([...(issue.candidate.externalCitations ?? []), ...(issue.verification.externalEvidence ?? [])].map(({ sourceId }) => sourceId))].sort()
+  return sourceIds.length ? externalBindingSchema.parse({ sourceIds, bundleDigest, integrationPath: issue.candidate.changeLocation.path }) : undefined
+}
+
 export function createFinding(input: {
   id: z.infer<typeof findingIdSchema>
   generation: z.infer<typeof generationIdSchema>
-  issue: PublishedIssue
+  issue: PublishedIssue | PublicationIssue
+  serviceContextDigest?: Sha256 | null
   snapshot: z.infer<typeof snapshotSchema>
 }): Finding {
   const { issue, snapshot } = input
   const evidence = findingEvidenceSchema.parse({ snapshot, reference: issue.verification.evidence.find(({ side }) => side === "head") ?? issue.candidate.changeLocation, summary: issue.verification.reason })
+  const binding = externalBinding(issue, input.serviceContextDigest ?? null)
   return findingSchema.parse({ id: input.id, generation: input.generation,
+    ...(binding ? { externalBinding: binding } : {}),
     rootCause: issue.candidate.rootCause, path: issue.candidate.changeLocation.path, symbol: null,
     firstFoundHead: snapshot.headSha, trackingRevision: 0, lastRecheckedAt: null, feedbackCursor: null,
     tracking: { state: "open", deferredBy: null }, code: { kind: "persists", evidence }, evidence })
@@ -434,10 +442,10 @@ export function primaryFinding(state: StateCore, id: z.infer<typeof findingIdSch
   return current
 }
 
-export function reopenVerifiedRecurrence(input: { finding: Finding; issue: PublishedIssue; snapshot: z.infer<typeof snapshotSchema> }): Finding {
+export function reopenVerifiedRecurrence(input: { finding: Finding; issue: PublishedIssue | PublicationIssue; snapshot: z.infer<typeof snapshotSchema>; serviceContextDigest?: Sha256 | null }): Finding {
   const finding = input.finding
   if (finding.tracking.state !== "closed" || finding.tracking.reason !== "code-fixed") return finding
-  const verified = createFinding({ id: finding.id, generation: finding.generation, issue: input.issue, snapshot: input.snapshot })
+  const verified = createFinding({ id: finding.id, generation: finding.generation, issue: input.issue, snapshot: input.snapshot, serviceContextDigest: input.serviceContextDigest })
   return findingSchema.parse({ ...verified, firstFoundHead: finding.firstFoundHead, feedbackCursor: finding.feedbackCursor,
     trackingRevision: finding.trackingRevision + 1 })
 }
@@ -470,9 +478,9 @@ export function compactClosedFindings(findings: readonly Finding[], attemptStart
   })
 }
 
-export function matchVerifiedFindings(input: { state: StateCore; issues: readonly PublishedIssue[]; snapshot: z.infer<typeof snapshotSchema> }) {
+export function matchVerifiedFindings<Issue extends PublishedIssue | PublicationIssue>(input: { state: StateCore; issues: readonly Issue[]; snapshot: z.infer<typeof snapshotSchema>; serviceContextDigest?: Sha256 | null }) {
   let findings = [...input.state.findings]
-  const newIssues: PublishedIssue[] = []
+  const newIssues: Issue[] = []
   const pendingMatches: string[] = []
   const seen = new Set<string>()
   for (const issue of input.issues) {
@@ -487,9 +495,17 @@ export function matchVerifiedFindings(input: { state: StateCore; issues: readonl
         if (primary.tracking.reason === "code-fixed") {
           if (primary.lastRecheckedAt !== null && primary.code.kind === "addressed" && canonicalJson(primary.code.evidence.snapshot) === canonicalJson(input.snapshot)) {
             pendingMatches.push(issue.candidate.id)
-          } else findings = findings.map((finding) => finding.id === primary.id ? reopenVerifiedRecurrence({ finding, issue, snapshot: input.snapshot }) : finding)
+          } else findings = findings.map((finding) => finding.id === primary.id ? reopenVerifiedRecurrence({ finding, issue, snapshot: input.snapshot, serviceContextDigest: input.serviceContextDigest }) : finding)
         }
-      } else findings = findings.map((finding) => finding.id === primary.id ? { ...primary, path: issue.candidate.changeLocation.path } : finding)
+      } else {
+        const binding = externalBinding(issue, input.serviceContextDigest ?? null)
+        findings = findings.map((finding) => {
+          if (finding.id !== primary.id) return finding
+          if (binding !== undefined) return { ...primary, path: issue.candidate.changeLocation.path, externalBinding: binding }
+          const { externalBinding: _oldBinding, ...withoutBinding } = primary
+          return { ...withoutBinding, path: issue.candidate.changeLocation.path }
+        })
+      }
       continue
     }
     const key = JSON.stringify([issue.candidate.changeLocation.side, issue.candidate.changeLocation.path, issue.candidate.changeLocation.startLine, issue.candidate.changeLocation.endLine, issue.candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()])
@@ -506,42 +522,54 @@ export function buildStateProposal(input: {
   prior: StateCore | null
   feedbackDigest: Sha256
   reviewFingerprint: Sha256
-  result: UsableReviewResult
+  result: UsableReviewResult | PublicationReviewResult
+  serviceContextDigest?: Sha256 | null
 }): StateProposal {
+  const report = toPublicationReviewResult(input.result)
+  const serviceContextDigest = input.serviceContextDigest ?? null
   const prior = input.prior ?? initializeState({ identity: input.identity, receipt: input.inputReceipt, execution: input.execution })
-  const initial = applyFeedback({ state: prior, events: input.result.followUp.feedback.events })
+  const initial = applyFeedback({ state: prior, events: report.followUp.feedback.events })
   const dueFindingIds = initial.findings.filter(({ tracking }) => tracking.state === "open").map(({ id }) => id)
-  const rechecks = completeRechecks(initial.findings.filter(({ tracking }) => tracking.state === "open"), input.result.followUp.rechecks, input.result.snapshot)
+  const rechecks = completeRechecks(initial.findings.filter(({ tracking }) => tracking.state === "open"), report.followUp.rechecks, report.snapshot)
   let findings = initial.findings.map((finding): Finding => {
     const result = rechecks.find(({ findingId }) => findingId === finding.id)
-    return result ? applyRecheck({ finding, result, closedAt: input.execution.startedAt }) : finding
+    return result ? applyRecheck({ finding, result, closedAt: input.execution.startedAt, serviceContextDigest }) : finding
   })
-  const matched = matchVerifiedFindings({ state: { ...initial, findings }, issues: input.result.followUp.verifiedCandidates.length ? input.result.followUp.verifiedCandidates : input.result.issues, snapshot: input.result.snapshot })
-  if (input.result.followUp.verifiedCandidates.length > 0) {
-    if (canonicalJson(input.result.issues) !== canonicalJson(matched.newIssues)) throw new Error("publication selection differs from independently verified matches")
-    if (canonicalJson(input.result.coverage.unpublishedCandidateIds) !== canonicalJson(matched.unpublished)) throw new Error("unpublished candidates differ from the deterministic selection")
+  const matched = matchVerifiedFindings({ state: { ...initial, findings }, issues: report.followUp.verifiedCandidates.length ? report.followUp.verifiedCandidates : report.issues, snapshot: report.snapshot, serviceContextDigest })
+  if (report.followUp.verifiedCandidates.length > 0) {
+    if (canonicalJson(report.issues) !== canonicalJson(matched.newIssues)) throw new Error("publication selection differs from independently verified matches")
+    if (canonicalJson(report.coverage.unpublishedCandidateIds) !== canonicalJson(matched.unpublished)) throw new Error("unpublished candidates differ from the deterministic selection")
   }
   const { pendingMatches } = matched
   findings = matched.findings
   const allocation = allocateFindingIds({ generation: initial.generation, nextFindingNumber: initial.nextFindingNumber, findings: matched.newIssues })
-  findings.push(...allocation.allocated.map(({ id, issue }) => createFinding({ id, generation: initial.generation, issue, snapshot: input.result.snapshot })))
+  findings.push(...allocation.allocated.map(({ id, issue }) => createFinding({ id, generation: initial.generation, issue, snapshot: report.snapshot, serviceContextDigest })))
   const draft = stateCoreSchema.parse({ ...initial, findings: compactClosedFindings(findings, input.execution.startedAt), nextFindingNumber: allocation.nextFindingNumber })
-  if (input.result.followUp.findings.length && canonicalJson(input.result.followUp.findings) !== canonicalJson(draft.findings)) throw new Error("reported finding state differs from the reducer")
+  if (report.followUp.findings.length && canonicalJson(report.followUp.findings) !== canonicalJson(draft.findings)) throw new Error("reported finding state differs from the reducer")
   const fields = { identity: input.identity, inputReceipt: input.inputReceipt, prior: input.prior,
-    draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: input.result.snapshot,
-    scope: input.result.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(input.result), dueFindingIds, pendingMatches }
-  const complete = input.result.status === "complete" && input.result.coverage.incompletePaths.length === 0 &&
-    input.result.coverage.unverifiedCandidateIds.length === 0 && input.result.coverage.unpublishedCandidateIds.length === 0 &&
-    input.result.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0 && matched.unpublished.length === 0
+    draft, feedbackDigest: input.feedbackDigest, execution: input.execution, snapshot: report.snapshot,
+    scope: report.scope, reviewFingerprint: input.reviewFingerprint, resultDigest: hashJson(report), dueFindingIds, pendingMatches }
+  const complete = report.status === "complete" && report.coverage.incompletePaths.length === 0 &&
+    report.coverage.unverifiedCandidateIds.length === 0 && report.coverage.unpublishedCandidateIds.length === 0 &&
+    report.stageErrors.length === 0 && rechecks.every(({ code }) => code.kind !== "unknown") && pendingMatches.length === 0 && matched.unpublished.length === 0
   return stateProposalSchema.parse(complete
-    ? { ...fields, kind: "promotable", candidateCheckpoint: { snapshot: input.result.snapshot, reviewFingerprint: input.reviewFingerprint } }
+    ? { ...fields, kind: "promotable", candidateCheckpoint: { snapshot: report.snapshot, reviewFingerprint: input.reviewFingerprint } }
     : { ...fields, kind: "blocked" })
 }
 
-export function applyRecheck(input: { finding: Finding; result: ValidatedRecheck; closedAt: string }): Finding {
+export function applyRecheck(input: { finding: Finding; result: ValidatedRecheck; closedAt: string; serviceContextDigest?: Sha256 | null }): Finding {
   const result = validatedRecheckSchema.parse(input.result)
   const finding = input.finding
   if (finding.id !== result.findingId || finding.trackingRevision !== result.trackingRevision || finding.tracking.state !== "open") throw new Error("recheck must name an open requested finding and its exact tracking revision")
+  const changedBinding = !isCurrentExternalBinding(finding, input.serviceContextDigest ?? null)
+  if (changedBinding && result.code.kind !== "unknown") {
+    const { reference } = result.code.evidence
+    if (result.code.kind !== "addressed" || result.independentLocalProof === undefined || !("excerpt" in reference) ||
+      !provesIndependentLocalRemoval(finding, reference, reference.excerpt + "\n")) {
+      throw new Error("a stale external binding cannot support a conclusive recheck")
+    }
+  }
+  if (!changedBinding && result.independentLocalProof !== undefined) throw new Error("unexpected independent local proof receipt")
   const evidence = result.code.kind === "unknown" ? null : result.code.evidence
   if (evidence !== null && (canonicalJson(evidence.snapshot) !== canonicalJson(result.snapshot) || evidence.reference.side !== "head")) throw new Error("conclusive rechecks require current-head evidence")
   if (result.code.kind === "unknown" && canonicalJson(result.code.attemptedSnapshot) !== canonicalJson(result.snapshot)) throw new Error("unknown recheck snapshot differs from the request")

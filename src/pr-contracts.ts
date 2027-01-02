@@ -2,11 +2,11 @@ import { z } from "zod"
 import {
   completeResultCoversAllWork, validSkipState, coverageSchema, deriveReviewStatus, discoveryOutputSchema, deriveKeepPublication,
   reviewResultObjectSchema, snapshotSchema, terminalResultPublishesNoIssues,
-  verificationOutputSchema, type DiscoveryOutput, type PublishedIssue,
+  verificationOutputSchema, publicationIssueSchema, toPublicationIssue, MAX_PUBLISHED_ISSUES, type DiscoveryOutput, type PublishedIssue,
 } from "./contracts"
 import { attemptSchema, commentIdSchema, instantSchema, prNumberSchema, repositoryIdSchema, repositoryNameSchema, runIdSchema } from "./identity"
 import { reviewScopeSchema } from "./scope"
-import { followUpSchema, emptyFollowUp } from "./rechecks"
+import { followUpSchema, publicationFollowUpSchema, emptyFollowUp } from "./rechecks"
 
 export const identitySchema = z.strictObject({
   repositoryId: repositoryIdSchema,
@@ -54,7 +54,7 @@ export const failureCodeSchema = z.enum([
   "breaker-open", "input-invalid", "github-auth", "github-forbidden", "github-not-found", "github-rate-limit", "github-unavailable",
   "snapshot-fetch", "config-invalid", "isolation-rejected", "prepare-timeout", "runtime-init", "model-auth", "model-config",
   "model-refusal", "model-format", "citation-invalid", "candidate-set-invalid", "retry-exhausted", "acceptance-unknown",
-  "discovery-timeout", "verification-timeout", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
+  "discovery-timeout", "verification-timeout", "step-budget-exhausted", "run-interrupted", "read-budget", "request-budget", "cleanup-failed", "artifact-write",
   "artifact-missing", "artifact-invalid", "identity-mismatch", "attempt-mismatch", "artifact-provenance",
   "comment-state-invalid", "comment-list-limit", "comment-capacity", "comment-write", "comment-write-unknown", "postcheck-unavailable",
   "writer-context-required", "writer-attempt-inactive", "feedback-unavailable",
@@ -77,39 +77,54 @@ export const typedStageErrorSchema = z.strictObject({
 // failure happens after verification and must ride the accepted partial. The base object carries
 // the shared refinements, and the local schema itself stays unbounded and open.
 const prBoundedCoverageSchema = coverageSchema.refine((coverage) => coverage.includedPaths.length <= 2_000 && coverage.excludedPaths.length <= 2_000 && coverage.incompletePaths.length <= 2_000 && coverage.unverifiedCandidateIds.length <= 8 && coverage.unpublishedCandidateIds.length <= 8 && coverage.notes.length <= 128, "coverage exceeds publication limits")
-export const prReviewResultSchema = reviewResultObjectSchema
-  .extend({
-    followUp: followUpSchema.default(emptyFollowUp),
-    scope: reviewScopeSchema,
-    coverage: prBoundedCoverageSchema,
-    stageErrors: z.array(typedStageErrorSchema),
-  })
-  .refine(completeResultCoversAllWork, {
-    message: "complete results cannot have uncovered work or stage errors",
-  }).refine(validSkipState, { message: "invalid skip state" }).refine(terminalResultPublishesNoIssues, {
-    message: "failed and skipped results cannot publish issues",
-  }).refine((result) => result.followUp.due.length === result.followUp.rechecks.length &&
-    result.followUp.rechecks.every((recheck) => result.followUp.due.includes(recheck.findingId) &&
-      recheck.snapshot.baseSha === result.snapshot.baseSha && recheck.snapshot.headSha === result.snapshot.headSha &&
-      recheck.snapshot.mergeBaseSha === result.snapshot.mergeBaseSha), {
-    message: "every due finding needs exactly one result at the frozen snapshot",
-  }).refine((result) => result.status !== "complete" || result.followUp.rechecks.every(({ code }) => code.kind !== "unknown"), {
-    message: "complete results require conclusive rechecks",
-  })
+const prReviewResultFields = reviewResultObjectSchema.omit({ issues: true }).extend({
+  scope: reviewScopeSchema,
+  coverage: prBoundedCoverageSchema,
+  stageErrors: z.array(typedStageErrorSchema),
+})
+type PrResultForValidation = z.infer<typeof prReviewResultFields> & { issues: readonly unknown[]; followUp: z.infer<typeof publicationFollowUpSchema> | z.infer<typeof followUpSchema> }
+function validatePrReviewResult(result: PrResultForValidation, ctx: z.RefinementCtx): void {
+  const issue = (message: string) => ctx.addIssue({ code: "custom", message })
+  if (!completeResultCoversAllWork(result)) issue("complete results cannot have uncovered work or stage errors")
+  if (!validSkipState(result)) issue("invalid skip state")
+  if (!terminalResultPublishesNoIssues(result)) issue("failed and skipped results cannot publish issues")
+  const { due, rechecks } = result.followUp
+  if (due.length !== rechecks.length || rechecks.some((recheck) => !due.includes(recheck.findingId) ||
+    recheck.snapshot.baseSha !== result.snapshot.baseSha || recheck.snapshot.headSha !== result.snapshot.headSha ||
+    recheck.snapshot.mergeBaseSha !== result.snapshot.mergeBaseSha)) issue("every due finding needs exactly one result at the frozen snapshot")
+  if (result.status === "complete" && rechecks.some(({ code }) => code.kind === "unknown")) issue("complete results require conclusive rechecks")
+}
+export const prReviewResultSchema = prReviewResultFields.extend({
+  issues: reviewResultObjectSchema.shape.issues,
+  followUp: followUpSchema.default(emptyFollowUp),
+}).superRefine(validatePrReviewResult)
 export type PrReviewResult = z.infer<typeof prReviewResultSchema>
 
-const usableReviewResultSchema = z.intersection(
-  prReviewResultSchema,
-  z.object({ status: z.enum(["complete", "partial"]) }),
-)
+const usableStatusSchema = z.object({ status: z.enum(["complete", "partial"]) })
+const usableReviewResultSchema = z.intersection(prReviewResultSchema, usableStatusSchema)
 export type UsableReviewResult = z.infer<typeof usableReviewResultSchema>
 
-const reportFields = { result: usableReviewResultSchema }
+const publicationReviewResultSchema = z.intersection(prReviewResultFields.extend({
+  issues: z.array(publicationIssueSchema).max(MAX_PUBLISHED_ISSUES),
+  followUp: publicationFollowUpSchema.default(emptyFollowUp),
+}).superRefine(validatePrReviewResult), usableStatusSchema)
+export type PublicationReviewResult = z.infer<typeof publicationReviewResultSchema>
+
+export function toPublicationReviewResult(result: UsableReviewResult | PublicationReviewResult): PublicationReviewResult {
+  return { ...result, issues: result.issues.map(toPublicationIssue), followUp: {
+    ...result.followUp, verifiedCandidates: result.followUp.verifiedCandidates.map(toPublicationIssue),
+  } }
+}
+
+const failedOutcomeSchema = z.strictObject({ kind: z.literal("failed"), failure: failureSchema, snapshot: snapshotSchema.nullable() })
+const skippedOutcomeSchema = z.strictObject({ kind: z.literal("skipped"), reason: skipReasonSchema, snapshot: snapshotSchema.nullable() })
 export const prOutcomeSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("reviewed"), ...reportFields }),
-  z.strictObject({ kind: z.literal("failed"), failure: failureSchema, snapshot: snapshotSchema.nullable() }),
-  z.strictObject({ kind: z.literal("skipped"), reason: skipReasonSchema, snapshot: snapshotSchema.nullable() }),
+  z.strictObject({ kind: z.literal("reviewed"), result: usableReviewResultSchema }), failedOutcomeSchema, skippedOutcomeSchema,
 ])
+export const publicationPrOutcomeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("reviewed"), result: publicationReviewResultSchema }), failedOutcomeSchema, skippedOutcomeSchema,
+])
+export type PublicationPrOutcome = z.infer<typeof publicationPrOutcomeSchema>
 
 export const jobResultSchema = z.enum(["success", "failure", "cancelled", "skipped"])
 
@@ -139,7 +154,7 @@ export const phaseCheckpointSchema = z.discriminatedUnion("kind", [
 export type PhaseCheckpoint = z.infer<typeof phaseCheckpointSchema>
 
 export const recoverableFailureCodes = new Set<Failure["code"]>([
-  "breaker-open", "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout",
+  "breaker-open", "retry-exhausted", "acceptance-unknown", "discovery-timeout", "verification-timeout", "step-budget-exhausted",
   "run-interrupted", "read-budget", "request-budget", "cleanup-failed",
 ])
 

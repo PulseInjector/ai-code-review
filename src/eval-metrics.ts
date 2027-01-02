@@ -155,7 +155,8 @@ const lossStages = [
   "verification-reject",
   "verification-unknown",
   "display-dedup",
-  "publication-cap"
+  "publication-cap",
+  "suppressed-by-failure"
 ] as const
 function lossFor(a: Attempt, rootId: string): string | null {
   if (hit(a, rootId)) return null

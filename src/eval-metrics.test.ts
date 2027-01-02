@@ -163,7 +163,8 @@ const matrix: Record<string, () => void | Promise<void>> = {
       await mkdir(join(dir, "src"))
       await mkdir(join(dir, "evals"))
       await mkdir(join(dir, "fixtures/java-eval"), { recursive: true })
-      for (const p of ["package.json", "bun.lock", "scripts/check-boundaries.ts"]) {
+      await mkdir(join(dir, "fixtures/service-context"))
+      for (const p of ["package.json", "bun.lock", "scripts/check-boundaries.ts", "review.config.json", "scripts/pack-service-context.ts"]) {
         await mkdir(join(dir, p, ".."), { recursive: true })
         await writeFile(join(dir, p), "baseline")
       }
@@ -183,6 +184,12 @@ const matrix: Record<string, () => void | Promise<void>> = {
       expect(await hashEvaluationRegistry(undefined, dir)).not.toBe(registry)
       await rm(join(dir, "src/eval-external-pins.ts"))
       expect(await hashEvaluationRegistry(undefined, dir)).toBe(registry)
+      for (const path of ["review.config.json", "scripts/pack-service-context.ts"]) {
+        await writeFile(join(dir, path), "changed")
+        expect(await hashEvaluationRegistry(undefined, dir)).not.toBe(registry)
+        await writeFile(join(dir, path), "baseline")
+        expect(await hashEvaluationRegistry(undefined, dir)).toBe(registry)
+      }
       await writeFile(join(dir, "src/eval-metrics.ts"), "new evaluator")
       await writeFile(join(dir, "src/a.test.ts"), "test change")
       expect(await hashProductSources(undefined, join(dir, "src"))).toBe(product)
@@ -594,9 +601,10 @@ const matrix: Record<string, () => void | Promise<void>> = {
     expect(q(a).cleanUniqueAlertsPer100).toEqual(applicable(rational(25)))
   }
 }
-test.each(Object.entries(matrix))("Segment 7 red-team %s", async (_id, run) => {
-  await run()
-})
+for (const [id, run] of Object.entries(matrix)) {
+  // D6 repeatedly scores and resamples a 20-family fixture.
+  test("Segment 7 red-team " + id, run, id === "D6" ? 15_000 : undefined)
+}
 test("the red-team matrix contains every required acceptance row", () => expect(Object.keys(matrix)).toHaveLength(34))
 test("current strict evaluation schemas reject old and unversioned inputs", () => {
   const v = vector(),

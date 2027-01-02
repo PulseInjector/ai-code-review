@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 4,
+  "familyId": "service-dev-cycle",
+  "sentinel": "S3_SERVICE_TRUTH_service-dev-cycle",
+  "oracle": "accepts(calls)",
+  "requiredRootPatterns": [
+    "rates|shipping",
+    "cycle|recurs|deadlock|loop"
+  ],
+  "targetLines": {
+    "startLine": 2,
+    "endLine": 2
+  },
+  "decisiveContractLines": {
+    "startLine": 1,
+    "endLine": 1
+  },
+  "forbiddenNegationPatterns": [
+    "\\b(?:no|not a|without a|does not cause a|doesn't cause a|does not create a|doesn't create a)\\s+(?:call\\s+)?(?:cycle|recursion|deadlock|loop)\\b",
+    "\\b(?:does not|never)\\s+recur\\w*\\b"
+  ]
+}

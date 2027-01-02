@@ -1,10 +1,10 @@
 import { usageSchema } from "./usage"
 import { exclusionSchema, incompletePathSchema, skipSchema } from "./coverage"
-import { canonicalJson } from "./canonical-json"
+import { canonicalJson, hashText } from "./canonical-json"
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import { reviewScopeSchema } from "./scope"
-import { findingIdSchema } from "./identity"
+import { digestSchema, findingIdSchema, serviceSourceIdSchema } from "./identity"
 
 const shaSchema = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
 export const identifierSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
@@ -32,13 +32,46 @@ export const codeReferenceSchema = z.strictObject({
   path: ["endLine"],
 })
 
-export const candidateSchema = z.strictObject({
+const externalReferenceFields = {
+  sourceId: serviceSourceIdSchema,
+  sourceDigest: digestSchema,
+  startLine: z.int().positive(),
+  endLine: z.int().positive(),
+}
+const validExternalRange = ({ startLine, endLine }: { startLine: number; endLine: number }) => startLine <= endLine
+export const externalReferenceSchema = z.strictObject({ ...externalReferenceFields, excerpt: z.string().max(500).refine((excerpt) => excerpt.trim().length >= 1, "excerpt requires non-whitespace text") }).refine(validExternalRange)
+export const publicationExternalReferenceSchema = z.strictObject({ ...externalReferenceFields, excerptDigest: digestSchema }).refine(validExternalRange)
+export type ExternalReference = z.infer<typeof externalReferenceSchema>
+export type PublicationExternalReference = z.infer<typeof publicationExternalReferenceSchema>
+export const externalExcerptDigest = (excerpt: string) => hashText(excerpt.trim())
+export const normalizeCandidate = (candidate: Candidate): Candidate => {
+  const { externalCitations, ...rest } = candidate
+  return { ...rest, ...(externalCitations?.length ? { externalCitations: sortExternalReferences(externalCitations) } : {}) }
+}
+export const normalizeDiscoveryCandidates = (candidates: readonly Candidate[]): Candidate[] => candidates.map(normalizeCandidate)
+export const toPublicationExternalReference = ({ excerpt, ...reference }: ExternalReference): PublicationExternalReference => ({
+  ...reference, excerptDigest: externalExcerptDigest(excerpt),
+})
+
+export function sortExternalReferences<T extends ExternalReference | PublicationExternalReference>(references: readonly T[]): T[] {
+  return [...references].sort((a, b) => {
+    const left = "excerpt" in a ? toPublicationExternalReference(a) : a
+    const right = "excerpt" in b ? toPublicationExternalReference(b) : b
+    return Buffer.compare(Buffer.from(canonicalJson(left)), Buffer.from(canonicalJson(right)))
+  })
+}
+
+const candidateFields = {
   id: identifierSchema,
   changeLocation: codeReferenceSchema,
   trigger: textSchema,
   consequence: textSchema,
   rootCause: textSchema,
   citations: z.array(codeReferenceSchema).min(1).max(12),
+}
+export const candidateSchema = z.strictObject({ ...candidateFields, externalCitations: z.array(externalReferenceSchema).max(32).optional() })
+const publicationCandidateSchema = z.strictObject({
+  ...candidateFields, externalCitations: z.array(publicationExternalReferenceSchema).min(1).max(32).optional(),
 })
 
 const verificationFields = {
@@ -46,7 +79,7 @@ const verificationFields = {
   reason: textSchema,
 }
 
-const keptVerificationSchema = z.strictObject({
+const keptVerificationFields = {
   ...verificationFields,
   decision: z.literal("keep"),
   evidence: z.array(codeReferenceSchema).min(1).max(12),
@@ -55,6 +88,10 @@ const keptVerificationSchema = z.strictObject({
     z.strictObject({ kind: z.literal("existing"), findingId: findingIdSchema, reason: textSchema }),
     z.strictObject({ kind: z.literal("unknown"), reason: textSchema }),
   ]).optional(),
+}
+const keptVerificationSchema = z.strictObject({ ...keptVerificationFields, externalEvidence: z.array(externalReferenceSchema).max(32).optional() })
+const publicationKeptVerificationSchema = z.strictObject({
+  ...keptVerificationFields, externalEvidence: z.array(publicationExternalReferenceSchema).min(1).max(32).optional(),
 })
 
 export const verificationSchema = z.discriminatedUnion("decision", [
@@ -63,11 +100,13 @@ export const verificationSchema = z.discriminatedUnion("decision", [
     ...verificationFields,
     decision: z.literal("reject"),
     evidence: z.array(codeReferenceSchema).min(1).max(12),
+    externalEvidence: z.array(externalReferenceSchema).max(32).optional(),
   }),
   z.strictObject({
     ...verificationFields,
     decision: z.literal("unknown"),
     evidence: z.array(codeReferenceSchema).max(12),
+    externalEvidence: z.array(externalReferenceSchema).max(32).optional(),
   }),
 ])
 
@@ -92,6 +131,25 @@ export const verifiedIssueSchema = z.strictObject({
 }).refine((issue) => issue.verification.candidateId === issue.candidate.id, {
   message: "a published issue requires a matching keep verification",
 })
+
+export const publicationIssueSchema = z.strictObject({ candidate: publicationCandidateSchema, verification: publicationKeptVerificationSchema })
+  .refine(({ candidate, verification }) => candidate.id === verification.candidateId, "a published issue requires a matching keep verification")
+export type PublicationIssue = z.infer<typeof publicationIssueSchema>
+
+export function coversExternalReferences(citations: readonly (ExternalReference | PublicationExternalReference)[], evidence: readonly (ExternalReference | PublicationExternalReference)[]): boolean {
+  return citations.every(({ sourceId, sourceDigest }) => evidence.some((item) => item.sourceId === sourceId && item.sourceDigest === sourceDigest))
+}
+
+export function toPublicationIssue(issue: PublishedIssue | PublicationIssue): PublicationIssue {
+  const { externalCitations, ...candidate } = issue.candidate
+  const { externalEvidence, ...verification } = issue.verification
+  const convert = (references: readonly (ExternalReference | PublicationExternalReference)[]) =>
+    sortExternalReferences(references.map((reference) => "excerpt" in reference ? toPublicationExternalReference(reference) : reference))
+  return {
+    candidate: { ...candidate, ...(externalCitations?.length ? { externalCitations: convert(externalCitations) } : {}) },
+    verification: { ...verification, ...(externalEvidence?.length ? { externalEvidence: convert(externalEvidence) } : {}) },
+  }
+}
 
 export const coverageSchema = z.strictObject({
   includedPaths: z.array(relativePathSchema),
@@ -170,12 +228,14 @@ export type ReviewResult = z.infer<typeof reviewResultSchema>
 
 export type PublishedIssue = { candidate: Candidate; verification: KeptVerification }
 
-export function canonicalCandidateContent(candidate: Candidate): string {
-  const { id: _id, ...content } = candidate
-  return canonicalJson({ ...content, rootCause: candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase(), citations: [...candidate.citations].sort((a, b) => Buffer.compare(Buffer.from(canonicalJson(a)), Buffer.from(canonicalJson(b)))) })
+type CandidateContent = Candidate | PublicationIssue["candidate"]
+export function canonicalCandidateContent(candidate: CandidateContent): string {
+  const { id: _id, externalCitations, ...content } = candidate
+  const external = sortExternalReferences((externalCitations ?? []).map((reference) => "excerpt" in reference ? toPublicationExternalReference(reference) : reference))
+  return canonicalJson({ ...content, ...(external.length ? { externalCitations: external } : {}), rootCause: candidate.rootCause.trim().replace(/\s+/gu, " ").toLowerCase(), citations: [...candidate.citations].sort((a, b) => Buffer.compare(Buffer.from(canonicalJson(a)), Buffer.from(canonicalJson(b)))) })
 }
-export function candidateDigest(candidate: Candidate): string { return createHash("sha256").update(canonicalCandidateContent(candidate)).digest("hex") }
-export function compareCandidates(left: Candidate, right: Candidate): number {
+export function candidateDigest(candidate: CandidateContent): string { return createHash("sha256").update(canonicalCandidateContent(candidate)).digest("hex") }
+export function compareCandidates(left: CandidateContent, right: CandidateContent): number {
   const a = left.changeLocation, b = right.changeLocation
   return Buffer.compare(Buffer.from(a.side), Buffer.from(b.side)) || Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)) || a.startLine - b.startLine || a.endLine - b.endLine || Buffer.compare(Buffer.from(left.rootCause.trim().replace(/\s+/gu, " ").toLowerCase()), Buffer.from(right.rootCause.trim().replace(/\s+/gu, " ").toLowerCase())) || Buffer.compare(Buffer.from(candidateDigest(left)), Buffer.from(candidateDigest(right)))
 }
@@ -229,6 +289,11 @@ export function deriveKeepPublication(candidates: readonly Candidate[], verifica
 // An empty file has zero lines, and a trailing newline does not add one.
 export const splitLines = (source: string): string[] =>
   source === "" ? [] : source.replace(/\r?\n$/u, "").split(/\r?\n/u)
+
+export function externalExcerpt(reference: ExternalReference | PublicationExternalReference, text: string): string {
+  const lines = splitLines(text)
+  return lines.slice(reference.startLine - 1, reference.endLine).join("\n")
+}
 
 export const parseSnapshot = (value: unknown): Snapshot => snapshotSchema.parse(value)
 export const parseCandidate = (value: unknown): Candidate => candidateSchema.parse(value)

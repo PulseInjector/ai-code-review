@@ -306,7 +306,7 @@ test.each(["fork", "closed", "draft"] as const)("PR planning skips %s before fet
   for (let index = 0; index < 2; index++) expect(await dispatchCommand(command, { env: {}, planDependencies: { github, budget: createBudget(systemClock, 600_000) }, stdout: (line) => outputs.push(line) })).toBe(0)
   expect(prepares).toBe(0)
   expect(outputs[0]).toBe(outputs[1])
-  expect(JSON.parse(outputs[0]!)).toEqual({ snapshot: null, changedPaths: [], includedPaths: [], excludedPaths: [], incompletePaths: [], diagnostics: [], patchBudget: { limitBytes: 0, admittedBytes: 0 }, contextBudget: { limitBytes: 0, maxChangedFiles: 0, admittedBytes: 0 }, models: { kind: "unconfigured", missing: ["REVIEW_MODEL_BASE_URL", "REVIEW_MODEL_ID"] }, skip: { reason } })
+  expect(JSON.parse(outputs[0]!)).toEqual({ serviceContextDigest: null, serviceContextSourceCount: 0, snapshot: null, changedPaths: [], includedPaths: [], excludedPaths: [], incompletePaths: [], diagnostics: [], patchBudget: { limitBytes: 0, admittedBytes: 0 }, contextBudget: { limitBytes: 0, maxChangedFiles: 0, admittedBytes: 0 }, models: { kind: "unconfigured", missing: ["REVIEW_MODEL_BASE_URL", "REVIEW_MODEL_ID"] }, skip: { reason } })
 })
 
 test("specialist verification failure preserves merge artifacts and raw occurrences in history", async () => {

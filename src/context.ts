@@ -1,5 +1,7 @@
+import { readBaseServiceContext, serviceContextCatalog, serviceSourcePath, type ServiceContext, type ServiceContextCatalog } from "./service-context"
+import { changedIdentifiers, createEvidenceIndex, supportsLexicalEvidence } from "./evidence-index"
 import { readGitBlobs, decodeTextBlob, hardenedGitEnvironment, gitHardening, gitBatchFraming } from "./git-blobs"
-import { createCoverageClassifier, parseMigrationRoots, type CoveragePolicy, type ExcludedPath, type IncompletePath, type PathAdmission } from "./coverage"
+import { createCoverageClassifier, isServiceContextPath, parseMigrationRoots, type CoveragePolicy, type ExcludedPath, type IncompletePath, type PathAdmission } from "./coverage"
 import { renameSync } from "node:fs"
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { basename, dirname, join, resolve, sep } from "node:path"
@@ -63,6 +65,8 @@ export type ContextManifest = {
   files: FileEntry[]
   changes: ChangeEntry[]
   coverage: { includedPaths: string[]; excludedPaths: ExcludedPath[]; incompletePaths: IncompletePath[] }
+  serviceContextDigest: ReturnType<typeof sha256Schema.parse> | null
+  serviceContext?: ServiceContextCatalog
   policyDiagnostics: string[]
   instructions?: { sourceSha: string; path: string; text: string }
 }
@@ -192,16 +196,28 @@ export async function loadReviewLimits(): Promise<ReviewLimits> {
 export type ScopePreparationOptions = {
   checkpoint: CompleteCheckpoint | null
   rebuildReceiptPresent: boolean
-  fingerprint: Omit<ReviewFingerprintInput, "baseRulesDigest">
+  fingerprint: Omit<ReviewFingerprintInput, "baseRulesDigest" | "serviceContextDigest">
   requiredPaths: string[]
 }
-export type PrepareContextOptions = { discoveryFromSha?: string; gitEnvironment?: Record<string, string>; signal?: AbortSignal; scope?: ScopePreparationOptions }
+export type PrepareContextOptions = {
+  discoveryFromSha?: string
+  gitEnvironment?: Record<string, string>
+  signal?: AbortSignal
+  scope?: ScopePreparationOptions
+  includeSupportingFiles?: boolean
+}
 
 // Analysis reads fixed Git objects and base attributes, but never creates an output
 // directory. Material is bounded by the same snapshot and patch budgets as export.
-export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedLimits?: ReviewLimits, deadline = Date.now() + 600_000, options?: PrepareContextOptions): Promise<{ manifest: ContextManifest; materialFiles: ReadonlyMap<string, string> }> {
+export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedLimits?: ReviewLimits, deadline = Date.now() + 600_000, options?: PrepareContextOptions): Promise<{
+  manifest: ContextManifest
+  materialFiles: ReadonlyMap<string, string>
+  serviceContext: ServiceContext | null
+  reservedServiceContextPaths: ReadonlySet<string>
+}> {
   const limits = reviewLimitsSchema.parse(requestedLimits ?? await loadReviewLimits())
   const gitEnv = options?.gitEnvironment
+  const includeSupportingFiles = options?.includeSupportingFiles !== false
   const repo = await realpath(input.repo)
   if (!(await stat(repo)).isDirectory()) throw new Error("repo must be a directory")
   const baseSha = resolveCommit(repo, input.base, deadline, gitEnv)
@@ -218,10 +234,12 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
     ? decodeTextBlob(rulesBlobs.get(reviewFile.oid)!)
     : undefined
   const baseRulesDigest = baseRules === undefined ? null : sha256Schema.parse(createHash("sha256").update(baseRules).digest("hex"))
+  const serviceContext = await readBaseServiceContext({ repo, baseSha, deadline, env: gitEnv, signal: options?.signal })
+  const serviceContextDigest = serviceContext?.bundleDigest ?? null
   let scope: ReviewScope | null = null
   let fingerprintInput: ReviewFingerprintInput | null = null
   if (options?.scope !== undefined) {
-    fingerprintInput = { ...options.scope.fingerprint, baseRulesDigest }
+    fingerprintInput = { ...options.scope.fingerprint, baseRulesDigest, serviceContextDigest }
     const fingerprint = createReviewFingerprint(fingerprintInput)
     const checkpointHead = options.scope.checkpoint?.snapshot.headSha
     let historyAvailable = false
@@ -245,6 +263,16 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
   const changed = changes(repo, discoveryFrom, headSha, deadline, gitEnv)
   const fullChanges = discoveryFrom === mergeBaseSha ? changed : changes(repo, mergeBaseSha, headSha, deadline, gitEnv)
   const checkpointChanges = discoveryFrom === mergeBaseSha ? [] : changes(repo, mergeBaseSha, discoveryFrom, deadline, gitEnv)
+  const renamePeers = new Map<string, Set<string>>()
+  for (const { status, oldPath, newPath } of [...changed, ...fullChanges, ...checkpointChanges]) {
+    if (!/^[RC]/u.test(status) || oldPath === undefined || newPath === undefined) continue
+    for (const [path, peer] of [[oldPath, newPath], [newPath, oldPath]] as const) {
+      if (!renamePeers.has(path)) renamePeers.set(path, new Set())
+      renamePeers.get(path)!.add(peer)
+    }
+  }
+  const reservedServiceContextPaths = new Set([...renamePeers.keys()].filter(isServiceContextPath))
+  for (const path of reservedServiceContextPaths) for (const peer of renamePeers.get(path) ?? []) reservedServiceContextPaths.add(peer)
   const fullByHead = new Map(fullChanges.filter(({ newPath }) => newPath !== undefined).map((change) => [change.newPath!, change]))
   const checkpointOrigins = new Map(checkpointChanges.filter(({ status, oldPath, newPath }) => status.startsWith("R") && oldPath && newPath).map((change) => [change.newPath!, change.oldPath!]))
   const fullDeletedPathFor = (change: GitChange): string | null => {
@@ -261,16 +289,26 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
     const bytes = (await readGitBlobs({ repo, objects: [baseConfiguration], maxBytes: 65_536, deadline, env: gitEnv, signal: options?.signal })).get(baseConfiguration.oid)!
     migrationRoots = parseMigrationRoots(decodeTextBlob(bytes))
   }
-  const policy: CoveragePolicy = { baseSha, paths: allPaths, attributes, migrationRoots }
+  const policy: CoveragePolicy = { baseSha, paths: allPaths, attributes, migrationRoots, reservedServiceContextPaths }
   const classifier = createCoverageClassifier(policy)
   const admissions = new Map<string, PathAdmission>()
   const admission = (path: string) => admissions.get(path) ?? classifier(path)
-  const candidateOrder = [...changed.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => path !== undefined)), ...options?.scope?.requiredPaths ?? [], ...allPaths.sort(comparePath)]
+  const changedPaths = new Set(changed.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => path !== undefined)))
+  const candidateOrder = new Set(changedPaths)
+  if (includeSupportingFiles) {
+    for (const path of options?.scope?.requiredPaths ?? []) candidateOrder.add(path)
+    for (const path of allPaths.sort(comparePath)) candidateOrder.add(path)
+  } else {
+    for (const change of changed) {
+      const path = fullDeletedPathFor(change)
+      if (path !== null) candidateOrder.add(path)
+    }
+  }
   const queued = new Map<string, TreeFile>()
   // Read ahead in bounded windows. Advancing a window discards its cache rather
   // than treating bytes inspected for admission as persisted snapshot bytes.
   const readCap = 2 * limits.maxSnapshotBytes
-  for (const path of candidateOrder) {
+  for (const path of includeSupportingFiles ? candidateOrder : changedPaths) {
     const decision = admission(path)
     if (decision.kind === "incomplete" || decision.kind === "excluded" && (decision.exclusion.source === "security" || !/\.(?:ya?ml|json)$/u.test(path))) continue
     for (const source of [baseTree, headTree, patchBaseTree]) {
@@ -302,7 +340,7 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
     await operation
     return content === undefined ? undefined : decodeTextBlob(content)
   }
-  for (const path of new Set(candidateOrder)) {
+  for (const path of candidateOrder) {
     let decision = classifier(path)
     if (decision.kind === "excluded" && decision.exclusion.source !== "security" && /\.(?:ya?ml|json)$/u.test(path) && !decision.forceRules.length) {
       for (const source of [headTree, patchBaseTree, baseTree]) {
@@ -373,7 +411,6 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
   }
 
   const manifestChanges: ChangeEntry[] = []
-  const changedPaths = new Set(changed.flatMap(({ oldPath, newPath }) => [oldPath, newPath].filter((path): path is string => !!path)))
   for (const [index, change] of changed.entries()) {
     const entry: ChangeEntry = { ...change, sourceSha: discoveryFrom, included: false,
       oldOid: patchBaseTree.get(change.oldPath ?? change.newPath ?? "")?.oid ?? null,
@@ -432,36 +469,88 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
     }
   }
 
-  const directories = new Set([...changedPaths].map((path) => dirname(path)))
-  const renames = new Map(changed.filter((change) => change.oldPath !== undefined && change.newPath !== undefined)
-    .map(({ oldPath, newPath }) => [oldPath!, newPath!]))
-  const requiredPaths = (options?.scope?.requiredPaths ?? []).map((path) => renames.get(path) ?? path)
-  const missingRequiredPaths = requiredPaths.filter((path) => !headTree.has(path))
-  for (const path of missingRequiredPaths) omit(path, "missing-required")
-  const requiredSet = new Set(requiredPaths.filter((path) => headTree.has(path)))
-  const supportingPaths = [...new Set([...baseTree.keys(), ...headTree.keys()])]
-    .filter((path) => requiredSet.has(path) || !changedPaths.has(path))
-    .sort((a, b) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)) ||
-      Number(directories.has(dirname(b))) - Number(directories.has(dirname(a))) || comparePath(a, b))
-  for (const path of supportingPaths) {
-    const sides = requiredSet.has(path) ? (["head"] as const) : (["merge-base", "head"] as const)
-    const assessed = await Promise.all(sides
-      .filter((side) => fileEntries.has(`${side}\0${path}`))
-      .map(async (side) => ({ side, path, ...await assess(side, path) })))
-    const reason = assessed.find((item) => item.reason)?.reason
-    if (reason) {
-      for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = reason
-      if (reason === "snapshot-limit" || requiredSet.has(path)) omit(path, reason === "excluded-path" ? "security-policy" : reason)
-      continue
+  if (includeSupportingFiles) {
+    const directories = new Set([...changedPaths].map(dirname))
+    const moduleFor = (path: string) => {
+      const parts = path.split("/").slice(0, -1)
+      const source = parts.indexOf("src")
+      return parts.slice(0, source < 0 ? 1 : source + 1).join("/")
     }
-    const additional = assessed.filter(({ side, path }) => !written.has(`${side}/${path}`))
-      .reduce((total, item) => total + Buffer.byteLength(item.content!), 0)
-    if (snapshotBytes + additional > limits.maxSnapshotBytes) {
-      for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = "snapshot-limit"
-      omit(path, "snapshot-limit")
-      continue
+    const modules = new Set([...changedPaths].map(moduleFor).filter(Boolean))
+    const renames = new Map(changed.filter((change) => change.oldPath !== undefined && change.newPath !== undefined)
+      .map(({ oldPath, newPath }) => [oldPath!, newPath!]))
+    const requiredPaths = (options?.scope?.requiredPaths ?? []).map((path) => renames.get(path) ?? path)
+    const missingRequiredPaths = requiredPaths.filter((path) => !headTree.has(path))
+    for (const path of missingRequiredPaths) omit(path, "missing-required")
+    const requiredSet = new Set(requiredPaths.filter((path) => headTree.has(path)))
+    const supportingPaths = [...new Set([...baseTree.keys(), ...headTree.keys()])]
+      .filter((path) => requiredSet.has(path) || !changedPaths.has(path))
+    const checkPreparation = () => {
+      options?.signal?.throwIfAborted()
+      if (Date.now() >= deadline) throw new Error("review exceeded the run deadline during preparation")
     }
-    for (const item of assessed) addFile(item.side, path, item.content!)
+    const names = new Set<string>()
+    for (const change of manifestChanges) {
+      if (!change.included) continue
+      const base = change.fullDeletedPath ?? change.oldPath ?? change.newPath
+      for (const [side, path, ranges] of [["head", change.newPath, change.addedLines], ["merge-base", base, change.fullDeletedLines]] as const) {
+        if (!path) continue
+        const content = materialFiles.get(side + "/" + path)
+        if (content !== undefined) for (const name of changedIdentifiers(path, content, ranges, checkPreparation)) names.add(name)
+      }
+    }
+    const compareSupportPath = (a: string, b: string) =>
+      Number(requiredSet.has(b)) - Number(requiredSet.has(a)) || Number(directories.has(dirname(b))) - Number(directories.has(dirname(a))) ||
+      Number(modules.has(moduleFor(b))) - Number(modules.has(moduleFor(a))) || comparePath(a, b)
+    supportingPaths.sort(compareSupportPath)
+    const evidenceRank = new Set<string>()
+    if (names.size) {
+      const evidence = createEvidenceIndex(names)
+      const probe = new Map<string, { file: TreeFile; paths: string[] }>()
+      let probeBytes = 0
+      const probeLimit = Math.min(readCap, 64 * 1024 * 1024)
+      for (const path of supportingPaths) {
+        checkPreparation()
+        if (!supportsLexicalEvidence(path) || effectiveReason(path)) continue
+        const file = headTree.get(path) ?? baseTree.get(path)
+        if (!file || !["100644", "100755"].includes(file.mode) || file.bytes > limits.maxSnapshotBytes) continue
+        if (probeBytes + file.bytes > probeLimit) continue
+        probeBytes += file.bytes
+        const prior = probe.get(file.oid)
+        if (prior) prior.paths.push(path)
+        else probe.set(file.oid, { file, paths: [path] })
+      }
+      const inspected = await readGitBlobs({ repo, objects: [...probe.values()].map(({ file }) => file), maxBytes: probeLimit, deadline, env: gitEnv, signal: options?.signal })
+      for (const [oid, { paths }] of probe) {
+        checkPreparation()
+        const content = decodeTextBlob(inspected.get(oid)!)
+        if (content !== undefined) for (const path of paths) evidence.addSource(headTree.has(path) ? "head" : "merge-base", path, content, checkPreparation)
+      }
+      for (const { path } of evidence.find(names)) evidenceRank.add(path)
+    }
+    supportingPaths.sort((a, b) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)) ||
+      Number(evidenceRank.has(b)) - Number(evidenceRank.has(a)) || compareSupportPath(a, b))
+    for (const path of supportingPaths) {
+      checkPreparation()
+      const sides = requiredSet.has(path) ? (["head"] as const) : (["merge-base", "head"] as const)
+      const assessed = await Promise.all(sides
+        .filter((side) => fileEntries.has(`${side}\0${path}`))
+        .map(async (side) => ({ side, path, ...await assess(side, path) })))
+      const reason = assessed.find((item) => item.reason)?.reason
+      if (reason) {
+        for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = reason
+        if (reason === "snapshot-limit" || requiredSet.has(path)) omit(path, reason === "excluded-path" ? "security-policy" : reason)
+        continue
+      }
+      const additional = assessed.filter(({ side, path }) => !written.has(`${side}/${path}`))
+        .reduce((total, item) => total + Buffer.byteLength(item.content!), 0)
+      if (snapshotBytes + additional > limits.maxSnapshotBytes) {
+        for (const item of assessed) fileEntries.get(`${item.side}\0${path}`)!.reason = "snapshot-limit"
+        omit(path, "snapshot-limit")
+        continue
+      }
+      for (const item of assessed) addFile(item.side, path, item.content!)
+    }
   }
 
   let instructions: ContextManifest["instructions"]
@@ -478,12 +567,17 @@ export async function analyzeContext(input: Omit<ReviewInput, "out">, requestedL
     files,
     changes: manifestChanges,
     coverage: { includedPaths: [...included].sort(comparePath), excludedPaths: [...excluded.values()].sort((a, b) => comparePath(a.path, b.path)), incompletePaths: [...incomplete.values()].sort((a, b) => comparePath(a.path, b.path)) },
+    serviceContextDigest,
+    ...(serviceContext === null ? {} : { serviceContext: serviceContextCatalog(serviceContext) }),
     policyDiagnostics,
     ...(instructions ? { instructions } : {}),
   }
   options?.signal?.throwIfAborted()
   if (Date.now() >= deadline) throw new Error("review exceeded the run deadline during preparation")
-  return { manifest, materialFiles }
+  if (serviceContext !== null) {
+    for (const source of serviceContext.sources) materialFiles.set(serviceSourcePath(source.sourceId), source.text)
+  }
+  return { manifest, materialFiles, serviceContext, reservedServiceContextPaths }
 }
 
 export async function prepareContext(input: ReviewInput, requestedLimits?: ReviewLimits, deadline = Date.now() + 600_000, options?: PrepareContextOptions): Promise<ContextManifest> {
@@ -499,7 +593,8 @@ export async function prepareContext(input: ReviewInput, requestedLimits?: Revie
     const material = join(staging, "material")
     for (const directory of ["merge-base", "head", "patches"]) await mkdir(join(material, directory), { recursive: true })
     for (const [relative, content] of materialFiles) {
-      const target = join(material, relative)
+      const target = resolve(material, relative)
+      if (!target.startsWith(material + sep)) throw new Error("material path escapes the prepared root")
       await mkdir(dirname(target), { recursive: true })
       await writeFile(target, content, { flag: "wx", mode: 0o444 })
       await chmod(target, 0o444)

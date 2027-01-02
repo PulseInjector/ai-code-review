@@ -215,11 +215,57 @@ test.each(["swr-bench", "aacr-bench-v2"] as const)("%s runner uses the shared en
     await reportEvaluation({ batchId: outcome.batchId, out: join(root, "replayed"), location })
     expect(await canonicalFiles(join(root, "replayed"))).toEqual(canonical)
     expect(canonical["judgements.jsonl"]).toBe("")
+    expect(JSON.parse(canonical["external-diagnostics.json"]!).execution).toMatchObject({ scheduled: 1, strictCompletionRate: 1,
+      discoverySubmissionState: { empty: 1, nonempty: 0, failed: 0 }, repoFileCount: { count: 1 }, simulatedPublicationAdmitted: 1 })
     expect(canonical["summary.md"]).toContain("Displayed-card locator agreement (strict):")
     const data = await readEvaluation(outcome.batchId, location)
     expect(data.batch.evidenceClass).toBe("automated-locator-proxy")
     expect(JSON.parse(metrics).endToEnd.cleanQuietRate).toEqual({ kind: "not-applicable", reason: "no-clean-cases" })
     expect(JSON.parse(metrics).endToEnd.recheckBalancedAccuracy).toEqual({ kind: "not-applicable", reason: "task-absent" })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test.each(["failed", "salvaged"] as const)("external sealing retains batch keeps when execution is %s", async scenario => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "eval-external-batches-"))
+  try {
+    await makeImport(root, "swr-bench")
+    const imported = await importExternalSnapshot({ source: "swr-bench", input: join(root, "descriptor.json"), out: join(root, "snapshot") })
+    const env = proxyEnv(root)
+    const anchor = { side: "head" as const, path: "src/a.py", startLine: 1, endLine: 1, excerpt: "new" }
+    const candidates = Array.from({ length: 7 }, (_, index) => ({ id: "C-" + (index + 1), changeLocation: anchor, citations: [anchor],
+      rootCause: "Cause " + Math.min(index, 5), trigger: "Trigger", consequence: "Consequence " + index }))
+    const keeps = (batch: typeof candidates) => batch.map(({ id }) => ({ candidateId: id, decision: "keep", reason: "Verified", evidence: [anchor] }))
+    const outcome = await runExternalEvaluation({ snapshot: imported.manifestPath, configPath: "evals/configs/external-proxy.json", out: join(root, "run") }, {
+      env, review: (input, options) => runReview(input, { ...options, runWorker: async worker => {
+        const complete = (name: string, value: unknown) => ({ name, status: "complete" as const, text: JSON.stringify(value), usage: emptyUsage() })
+        return {
+          status: scenario === "failed" ? "failed" : "timeout", code: scenario === "failed" ? "model-refusal" : "verification-timeout", error: "scripted terminal failure",
+          sessions: [complete("discover", { candidates }), complete("verify-0", { verifications: keeps(candidates.slice(0, 4)) }),
+            scenario === "salvaged" ? complete("verify-1", { verifications: keeps(candidates.slice(4)) }) :
+              { name: "verify-1", status: "failed", code: "model-refusal", error: "scripted second batch failure", usage: emptyUsage() }],
+          usage: emptyUsage(), readBudget: emptyReadBudget(), cleanup: { hostClosed: true, forced: false }, checkpointSequence: 1,
+          submissions: [], requests: { records: [], capped: false }, phaseDeadlines: worker.phaseDeadlines!,
+        }
+      } }),
+    })
+    const location = await resolveStoreLocation({ env, forbiddenCheckouts: [] })
+    const { observations } = await readEvaluation(outcome.batchId, location)
+    expect(outcome).toMatchObject({ status: "partial", scheduled: 1, completed: 1 })
+    const observation = observations[0]!
+    const partition = [...partitionExternalOccurrences(observation).values()]
+    if (scenario === "failed") {
+      expect(observation).toMatchObject({ status: "failed", failureCode: "model-refusal", displayedIds: [], cappedIds: [], duplicateIds: [] })
+      expect(partition.filter(stage => stage === "suppressed-by-failure")).toHaveLength(4)
+      expect(partition.filter(stage => stage === "verification-unknown")).toHaveLength(3)
+    } else {
+      expect(observation).toMatchObject({ status: "partial", failureCode: "verification-timeout" })
+      expect(observation.displayedIds).toHaveLength(5)
+      expect(observation.duplicateIds).toHaveLength(1)
+      expect(observation.cappedIds).toHaveLength(1)
+      expect(partition).toHaveLength(7)
+    }
+    await reportEvaluation({ batchId: outcome.batchId, out: join(root, "replayed"), location })
+    expect(await canonicalFiles(join(root, "replayed"))).toEqual(await canonicalFiles(join(root, "run")))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -351,6 +397,7 @@ test("candidate partition rejects contradictory membership, unknown references, 
   expect(() => partitionExternalOccurrences({ ...valid, verifications: [{ candidateId: candidate.id, decision: "reject", reason: "rejected", evidence: [candidate.changeLocation] }] })).toThrow()
   expect(() => partitionExternalOccurrences({ ...valid, candidateCap: [candidate] })).toThrow()
   expect(() => partitionExternalOccurrences({ ...valid, displayedIds: [] })).toThrow()
+  expect(partitionExternalOccurrences({ ...valid, status: "budget-truncated", displayedIds: [] }).get(candidate.id)).toBe("suppressed-by-failure")
   expect(partitionExternalOccurrences({ ...observation, status: "failed", displayedIds: [], verifications: [] }).get(candidate.id)).toBe("verification-unknown")
 })
 

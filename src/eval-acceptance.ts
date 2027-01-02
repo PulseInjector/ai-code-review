@@ -40,6 +40,22 @@ async function directoryFor(location: StoreLocation, truthDigest: string) {
   return directory
 }
 function isExists(error: unknown) { return error instanceof Error && "code" in error && error.code === "EEXIST" }
+export async function hasAcceptanceReservation(location: StoreLocation, identity: string): Promise<boolean> {
+  const path = join(location.root, "acceptance-reservations", digestSchema.parse(identity), "reservation.json")
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || (info.mode & 0o077) !== 0) throw new Error("invalid reservation file")
+      const reservation = acceptanceReservationSchema.parse(JSON.parse(await file.readFile("utf8")))
+      if (reservation.truthDigest !== identity) throw new Error("acceptance reservation binding mismatch")
+      return true
+    } finally { await file.close() }
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false
+    throw error
+  }
+}
 export async function reserveAcceptance(input: {
   location: StoreLocation; truthDigest: string; configDigest: string; registryDigest: string; slots: number; previouslyObserved: boolean
 }) {

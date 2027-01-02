@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-dev-consumer",
+  "split": "development",
+  "category": "consumer",
+  "service": "dispatch",
+  "sibling": "warehouse",
+  "symbol": "serializeParcel",
+  "targetPath": "src/dispatch.js",
+  "base": "export function serializeParcel(value, api) {\n  return {id: value.id, zone: value.zone}\n}\n",
+  "defect": "export function serializeParcel(value, api) {\n  return {id: value.id}\n}\n",
+  "normal": "export function serializeParcel(value, api) {\n  return {zone: value.zone, id: value.id}\n}\n",
+  "fix": "export function serializeParcel(value, api) {\n  return {id: value.id, zone: value.zone}\n}\n",
+  "contract": "export const accepts = row => typeof row.zone === \"string\"\n"
+}

@@ -19,6 +19,7 @@ export function contextPlan(manifest: ContextManifest, models: ReturnType<typeof
   const order = <T>(values: T[]) => values.sort((a, b) => compare(canonicalJson(a), canonicalJson(b)))
   const { limits } = manifest
   return {
+    serviceContextDigest: manifest.serviceContextDigest, serviceContextSourceCount: manifest.serviceContext?.sources.length ?? 0,
     snapshot: manifest.snapshot, changedPaths: order(manifest.changes.map(({ oldPath, newPath, status, included, admission, patchDigest, patchStats }) => ({
       oldPath: oldPath ?? null, newPath: newPath ?? null, status, included, admission: order(admission.map((decision, index) => ({ ...decision, path: [...new Set([oldPath, newPath].filter((path) => path !== undefined))][index], forceRules: [...decision.forceRules].sort(compare), noiseRules: [...decision.noiseRules].sort(compare) }))), patchDigest, patchBytes: patchStats?.bytes ?? 0,
     }))),
@@ -40,6 +41,7 @@ export async function planPullRequest(command: { repository: string; pr: number;
   const models = planRouting(env)
   const captured = await deps.github.capturePullRequest({ repository: command.repository, pr: command.pr, budget: deps.budget })
   if (captured.eligibility.kind === "skip") return {
+    serviceContextDigest: null, serviceContextSourceCount: 0,
     snapshot: null, changedPaths: [], includedPaths: [], excludedPaths: [], incompletePaths: [], diagnostics: [],
     patchBudget: { limitBytes: 0, admittedBytes: 0 },
     contextBudget: { limitBytes: 0, maxChangedFiles: 0, admittedBytes: 0 },

@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { canonicalizeCandidates } from "./contracts"
 import { historySessionsSchema } from "./history-wire"
 import type { ReviewInput } from "./context"
@@ -64,6 +65,10 @@ const HELP = [LOCAL_HELP,
   "       bun run eval -- preflight --suite dev|acceptance --config <path> --out <new-directory> [--family <id> | --case <id>]",
   "       bun run eval -- import --source swr-bench|aacr-bench-v2 --input <descriptor.json> [--repos <pairs.json>] --out <new-directory>",
   "       bun run eval -- external --snapshot <manifest.json> --config <path> --out <new-directory> [--case <sha256> | --limit <1..N>]",
+  "       bun run eval -- freeze-service-context --split development|holdout --config <path> --out <paired.json>",
+  "       bun run eval -- service-context --manifest <paired.json> --out <new-directory>",
+  "       bun run eval -- service-context --manifest <paired.json> --log <runs.jsonl> [--adjudications <file.json>] [--out <report.json>]",
+  "       bun run eval -- validate-corpus --swr <manifest.json> --aacr <manifest.json>",
   "       bun run eval -- pending --batch <uuid>",
   "       bun run eval -- adjudicate|report|compare <options>"].join("\n")
 
@@ -292,7 +297,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
         const journal = await openJournal({ location, scope: { kind: "review" }, deadlineEpochMs: Date.now() + RUNTIME_TIMEOUT_MS + 30_000, secrets: [env.REVIEW_MODEL_API_KEY ?? "", env.GITHUB_TOKEN ?? ""] })
         const repository = { path: resolve(command.input.repo) }
         try {
-          await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: "segment-3-budget-v1" } })
+          await journal.append({ kind: "run-started", runId, at: new Date().toISOString(), repository, versions: { budgetPolicyVersion: BUDGET_POLICY_VERSION } })
           const run = await (deps.localReview ?? runReview)(input, { runId, model: () => loadModelConfiguration(env) })
           let history: { kind: "committed"; runId: string; recordDigest: string } | { kind: "failed"; runId: string; code: string }
           try {
@@ -303,7 +308,7 @@ export async function dispatchCommand(argv: readonly string[], deps: CommandDepe
             const identified = canonicalizeCandidates(rawCandidates, run.context.snapshot)
             const candidateOccurrences = identified.occurrences.map((occurrence, index) => ({ ...occurrence, candidate: identified.candidates[index]! }))
             const runtime = run.discovery?.runtime ?? run.failure?.runtime
-            const runtimeEvidence = runtime ? { readBudget: runtime.readBudget, acceptedOutputs: runtime.acceptedOutputs ?? [], acceptedOutputsCapped: runtime.acceptedOutputsCapped ?? false, breakerPolicy: runtime.breakerPolicy ?? null, breakerEvents: runtime.breakerEvents ?? [], breakerEventsCapped: runtime.breakerEventsCapped ?? false } : null
+            const runtimeEvidence = runtime ? { readBudget: runtime.readBudget, acceptedOutputs: runtime.acceptedOutputs ?? [], acceptedOutputsCapped: runtime.acceptedOutputsCapped ?? false, breakerPolicy: runtime.breakerPolicy ?? null, breakerEvents: runtime.breakerEvents ?? [], breakerEventsCapped: runtime.breakerEventsCapped ?? false, traces: runtime.traces ?? [] } : null
             const appended = await journal.append({ kind: "run-finished", evidence: { runId, at: new Date().toISOString(), repository, result: run.artifacts.result, resultDigest: hashJson(run.artifacts.result),
               candidates: run.discovery?.candidates ?? run.failure?.candidates ?? [], verifications: run.discovery?.verifications ?? run.failure?.verifications ?? [], configuration, timing, sessions, candidateOccurrences, runtimeEvidence,
               terminalFailure: ["discovery-timeout", "verification-timeout", "read-budget", "request-budget", "prepare-timeout"].includes(run.failure?.failure.code ?? "") ? "budget-truncated" : run.artifacts.result.status === "failed" ? "run-failed" : "none" } })

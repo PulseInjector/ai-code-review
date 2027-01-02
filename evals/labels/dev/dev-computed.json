@@ -1,5 +1,6 @@
 {
-  "schemaVersion": 2,
+  "schemaVersion": 3,
+  "familyKind": "java-single-repo",
   "familyId": "dev-computed",
   "suite": "dev",
   "sentinel": "S4_TRUTH_CONTROLLER_ONLY_dev-computed",

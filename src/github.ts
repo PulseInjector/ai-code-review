@@ -1,3 +1,6 @@
+import { ServiceContextError, type ServiceContext } from "./service-context"
+import { isServiceContextPath } from "./coverage"
+import { checkCitationSourceBytes, citedSourceFileBytes, citedSourceTotalBytes, uniqueCitationSources } from "./phase-validation"
 import { readGitBlobs, decodeTextBlob } from "./git-blobs"
 import { hashJson, hashText } from "./canonical-json"
 import { createHash, randomUUID } from "node:crypto"
@@ -37,7 +40,6 @@ const BOT_USER_ID = PRODUCT_BOT_POLICY.id
 const BOT_TYPE = PRODUCT_BOT_POLICY.type
 const ASKPASS_TOKEN_VARIABLE = "REVIEW_GIT_ASKPASS_TOKEN"
 const FIXED_CONFIG_BYTE_LIMIT = 16 * 1024
-const FIXED_LINES_FILE_BYTE_LIMIT = 8 * 1024 * 1024
 const strictDecoder = new TextDecoder("utf-8", { fatal: true })
 const lenientDecoder = new TextDecoder()
 const sha256 = (value: Uint8Array | string): Sha256 => createHash("sha256").update(value).digest("hex") as Sha256
@@ -176,7 +178,7 @@ export type CommentObservation = { comments?: FeedbackComment[] } & (
 export type ArtifactReceipt = { id: string; name: string; workflowRunId: string; bytes: number; expired: boolean; digest: Sha256 | null }
 export type SourceLineRequest = { sha: GitSha; path: string; startLine: number; endLine: number }
 export type FixedSource = { side: "merge-base" | "head"; path: string; text: string }
-export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; deletedAnchors: { path: string; sourceSha: string; intervals: { startLine: number; endLine: number }[] }[]; sources: FixedSource[] }
+export type FixedSnapshotEvidence = { mergeBaseSha: GitSha; baseRulesDigest: Sha256 | null; serviceContextDigest: Sha256 | null; serviceSources: ReadonlyMap<string, ServiceContext["sources"][number]>; configuration: { path: string; bytes: Uint8Array } | null; changedHeadPaths: string[]; deletedAnchors: { path: string; sourceSha: string; intervals: { startLine: number; endLine: number }[] }[]; sources: FixedSource[] }
 
 export interface GitHubReader {
   capturePullRequest(input: { repository: string; pr: number; budget: ExecutionBudget; stage?: Stage }): Promise<PullRequestCapture>
@@ -629,36 +631,53 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         const configPath = configurationPath === undefined ? undefined : parseInput(relativePathSchema, configurationPath, "frozen configuration path")
         const configEntry = configPath === undefined ? null : literalTreeEntry({ directory, env, budget, stage, sha: base, path: configPath, label: "frozen configuration", failureCode: "snapshot-fetch" })
         if (configPath !== undefined && (!configEntry || configEntry.type !== "blob" || !["100644", "100755"].includes(configEntry.mode) || configEntry.bytes > FIXED_CONFIG_BYTE_LIMIT)) throw new GitHubError("the frozen configuration is absent, non-regular, or exceeds its byte limit", "artifact-provenance")
-        const requested = sources.map((source) => {
-          const path = parseInput(relativePathSchema, source.path, "citation source path"), sha = source.side === "head" ? head : parseInput(gitShaSchema, mergeBase, "computed merge base")
-          const entry = literalTreeEntry({ directory, env, budget, stage, sha, path, label: "citation source", failureCode: "snapshot-fetch" })
-          if (!entry || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError(`${path} is not a regular fixed source file`, "citation-invalid")
-          if (entry.bytes > FIXED_LINES_FILE_BYTE_LIMIT) throw new GitHubError("citation source exceeds per-file read cap", "citation-invalid")
-          return { ...source, path, entry }
-        })
-        const objects = [...requested.map(({ entry }) => entry), ...(configEntry ? [configEntry] : []), ...(rulesEntry?.mode === "100644" && rulesEntry.bytes <= 16_384 ? [rulesEntry] : [])]
-        if ([...new Map(requested.map(({ side, path, entry }) => [`${side === "head" ? head : mergeBase}\0${path}`, entry.bytes])).values()].reduce((sum, bytes) => sum + bytes, 0) > 16 * 1024 * 1024) throw new GitHubError("citation sources exceed aggregate read cap", "citation-invalid")
-        const blobs = await fixedBlobs({ directory, env, budget, stage, objects, maxBytes: 16 * 1024 * 1024 })
-        const rulesBytes = rulesEntry ? blobs.get(rulesEntry.oid) : undefined
+        const ruleAllowance = 16_384
+        const admittedRules = rulesEntry?.mode === "100644" && rulesEntry.bytes <= ruleAllowance ? rulesEntry : null
+        const [configurationBlobs, ruleBlobs] = await Promise.all([
+          configEntry ? fixedBlobs({ directory, env, budget, stage, objects: [configEntry], maxBytes: FIXED_CONFIG_BYTE_LIMIT }) : null,
+          admittedRules ? fixedBlobs({ directory, env, budget, stage, objects: [admittedRules], maxBytes: ruleAllowance }) : null,
+        ])
+        const rulesBytes = admittedRules ? ruleBlobs?.get(admittedRules.oid) : undefined
         const rules = rulesBytes ? decodeTextBlob(rulesBytes) : undefined
         const baseRulesDigest = rules === undefined ? null : hashText(rules)
-        const configuration = configEntry && configPath ? { path: configPath, bytes: blobs.get(configEntry.oid)! } : null
+        const configuration = configEntry && configPath ? { path: configPath, bytes: configurationBlobs!.get(configEntry.oid)! } : null
+        const blobEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
+        const limits = configuration === null ? undefined : parseReviewConfiguration(JSON.parse(strictDecoder.decode(configuration.bytes)))
+        const { manifest: prepared, serviceContext, reservedServiceContextPaths } = await analyzeContext({ repo: directory, base, head }, limits,
+          Date.now() + Math.min(budget.stageRemainingMs(stage), budget.remainingMs()), {
+            gitEnvironment: blobEnv, includeSupportingFiles: false, ...(from ? { discoveryFromSha: from } : {}),
+          }).catch((error: unknown) => {
+            if (error instanceof ServiceContextError) throw new GitHubError(error.message, "artifact-provenance")
+            throw error
+          })
+
+        const sourceSnapshot = { headSha: head, mergeBaseSha: mergeBase }
+        const requested = uniqueCitationSources(sources, sourceSnapshot).map((source) => {
+          const path = parseInput(relativePathSchema, source.path, "citation source path"), sha = source.side === "head" ? head : parseInput(gitShaSchema, mergeBase, "computed merge base")
+          if (isServiceContextPath(path) || reservedServiceContextPaths.has(path)) throw new GitHubError("the service context is not a local citation source", "citation-invalid")
+          const entry = literalTreeEntry({ directory, env, budget, stage, sha, path, label: "citation source", failureCode: "snapshot-fetch" })
+          if (!entry || entry.type !== "blob" || !["100644", "100755"].includes(entry.mode)) throw new GitHubError(path + " is not a regular fixed source file", "citation-invalid")
+          return { ...source, path, entry }
+        })
+        try { checkCitationSourceBytes(requested.map(({ side, path, entry }) => ({ side, path, bytes: entry.bytes })), sourceSnapshot) }
+        catch (error) { throw new GitHubError((error as Error).message, "citation-invalid") }
+        const blobs = await fixedBlobs({ directory, env, budget, stage, objects: requested.map(({ entry }) => entry), maxBytes: citedSourceTotalBytes })
         const textCache = new Map<string, string>()
-        const sourceFiles: FixedSource[] = requested.map(({ side, path, entry }) => {
+        const entriesBySource = new Map(requested.map(({ side, path, entry }) => [JSON.stringify([side === "head" ? head : mergeBase, path]), entry]))
+        const sourceFiles: FixedSource[] = sources.map(({ side, path }) => {
+          const entry = entriesBySource.get(JSON.stringify([side === "head" ? head : mergeBase, path]))!
           const text = textCache.get(entry.oid) ?? decodeTextBlob(blobs.get(entry.oid)!)
           if (text === undefined) throw new GitHubError(`${path} is not valid UTF-8 text`, "citation-invalid")
           textCache.set(entry.oid, text)
           return { side, path, text }
         })
-        const blobEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key !== ASKPASS_TOKEN_VARIABLE && key !== "GIT_ASKPASS"))
-        const limits = configuration === null ? undefined : parseReviewConfiguration(JSON.parse(strictDecoder.decode(configuration.bytes)))
-        const { manifest: prepared } = await analyzeContext({ repo: directory, base, head }, limits,
-          Date.now() + Math.min(budget.stageRemainingMs(stage), budget.remainingMs()), { gitEnvironment: blobEnv, ...(from ? { discoveryFromSha: from } : {}) })
         const paths = prepared.changes.flatMap(({ included, newPath }) => included && newPath ? [newPath] : [])
         const deletedAnchors = prepared.changes.filter(({ included }) => included).map((change) => ({ path: change.fullDeletedPath ?? change.oldPath ?? change.newPath ?? "", sourceSha: mergeBase, intervals: change.fullDeletedLines })).filter(({ path }) => path !== "")
         return {
           mergeBaseSha: parseInput(gitShaSchema, mergeBase, "computed merge base"),
           baseRulesDigest,
+          serviceContextDigest: prepared.serviceContextDigest,
+          serviceSources: new Map(serviceContext?.sources.map((source) => [source.sourceId, source])),
           configuration,
           deletedAnchors,
           changedHeadPaths: paths.map((path) => parseInput(relativePathSchema, path, "changed head path")),
@@ -784,8 +803,8 @@ export function createGitHubReader(env: NodeJS.ProcessEnv, deps: GitHubReaderDep
         if (entry.mode !== "100644" && entry.mode !== "100755") {
           throw new GitHubError(`${relative} is not a regular file at the fixed commit`, "citation-invalid")
         }
-        if (entry.bytes > FIXED_LINES_FILE_BYTE_LIMIT) throw new GitHubError(`${relative} exceeds the per-file read cap`, "citation-invalid")
-        const blob = (await fixedBlobs({ directory, env, budget, stage, objects: [entry], maxBytes: FIXED_LINES_FILE_BYTE_LIMIT })).get(entry.oid)!
+        if (entry.bytes > citedSourceFileBytes) throw new GitHubError(`${relative} exceeds the per-file read cap`, "citation-invalid")
+        const blob = (await fixedBlobs({ directory, env, budget, stage, objects: [entry], maxBytes: citedSourceFileBytes })).get(entry.oid)!
         let text: string
         try {
           text = strictDecoder.decode(blob)

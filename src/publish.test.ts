@@ -1,3 +1,4 @@
+import { loadReviewLimits } from "./context"
 import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { scopeFixture, fingerprintFixture } from "./fixtures/review-scope"
@@ -9,12 +10,13 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createBudget, systemClock } from "./budget"
-import { canonicalJson, commentStateSchema, compareExecutions, markerLine, parseStateBlock, renderCommentBody, runUrl, scanProductComments, type CommentState } from "./comment"
+import { canonicalJson, commentStateSchema, compareExecutions, encodeStateBlock, markerLine, parseStateBlock, renderCommentBody, runUrl, scanProductComments, type CommentState,
+  COMMENT_BYTE_LIMIT, COMMENT_CODE_POINT_LIMIT, ENCODED_STATE_BYTE_LIMIT, STATE_BYTE_LIMIT, VISIBLE_BYTE_LIMIT } from "./comment"
 import { dispatchCommand, parseCommand } from "./cli"
 import { createGitHubPublisher, GitHubError, type FetchLike, type CommentObservation, type GitHubPublisher, type ProductComment, type PullRequestCapture, type WorkflowObservation } from "./github"
 import { writePrHandoff, type AdmittedRun, type Admission, type ExpectedPublication } from "./handoff"
 import { commentIdSchema, digestSchema, gitShaSchema, type GitSha } from "./identity"
-import { actionsExecutionSchema, identitySchema, prOutcomeSchema, type ActionsExecution, type PrOutcome } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, prOutcomeSchema, toPublicationReviewResult, type ActionsExecution, type PrOutcome } from "./pr-contracts"
 import { hashProductSources, hashPromptTemplates, readProductIdentity } from "./product-identity"
 import { decidePublish as decidePublication, publishReview, type PublishDependencies } from "./publish"
 
@@ -39,9 +41,9 @@ function reviewed(ex: ActionsExecution = execution(), status: "complete" | "part
     versions: { program: digest, sdk: "2.2.7", config: digest, discoverPrompt: digest, verifyPrompt: digest }, durationMs: 25 } })
 }
 function runFor(ex = execution(), outcome = reviewed(ex)): AdmittedRun {
-  return { identity, execution: ex, captured: { baseSha: base, headSha: head, mergeBaseSha: mergeBase }, outcome, proposal: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex,
+  return { identity, execution: ex, captured: { baseSha: base, headSha: head, mergeBaseSha: mergeBase }, outcome: outcome.kind === "reviewed" ? { ...outcome, result: toPublicationReviewResult(outcome.result) } : outcome, proposal: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex,
     inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: outcome.result }) : null,
-    resultDigest: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex, inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: outcome.result }).resultDigest : digest, artifactDigest: digest, completedAt: ex.startedAt }
+    resultDigest: outcome.kind === "reviewed" ? buildStateProposal({ identity, execution: ex, inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]), reviewFingerprint: digest, result: outcome.result }).resultDigest : digest, artifactDigest: digest, serviceContextDigest: null, completedAt: ex.startedAt }
 }
 function capture(overrides: Partial<PullRequestCapture> = {}): PullRequestCapture {
   return { identity, baseSha: base, headSha: head, observedAt: time, eligibility: { kind: "review" }, ...overrides }
@@ -70,6 +72,35 @@ function comment(state: CommentState, id = "501"): ProductComment {
 function observation(state: CommentState, id = "501", duplicateIds: string[] = []): Extract<CommentObservation, { kind: "valid" }> {
   return { kind: "valid", canonical: comment(state, id), state, duplicateIds, feedbackDigest: hashJson([]), humanMarkerIds: [] }
 }
+
+test("publication bounds visible service labels and preserves compact binding within the comment capacities", () => {
+  const run = runFor()
+  const outcome = reviewed(run.execution)
+  if (outcome.kind !== "reviewed") throw new Error("expected a reviewed fixture")
+  const local = { side: "head" as const, path: "src/Example.java", startLine: 1, endLine: 1, excerpt: "class Example {}" }
+  const sources = Array.from({ length: 32 }, (_, index) => ({ sourceId: "s".repeat(62) + String(index).padStart(2, "0"),
+    sourceDigest: digest, startLine: 1, endLine: 1, excerpt: "Private upstream contract" }))
+  outcome.result.issues = [{ candidate: { id: "C-1", changeLocation: local, trigger: "request", consequence: "incorrect response", rootCause: "contract mismatch", citations: [local], externalCitations: sources },
+    verification: { candidateId: "C-1", decision: "keep", reason: "雪".repeat(320), evidence: [local], externalEvidence: sources } }]
+  run.outcome = { kind: "reviewed", result: toPublicationReviewResult(outcome.result) }
+  run.serviceContextDigest = digest
+  run.proposal = buildStateProposal({ identity, execution: run.execution, inputReceipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]),
+    reviewFingerprint: digest, result: run.outcome.result, serviceContextDigest: digest })
+  run.resultDigest = run.proposal.resultDigest
+  const decision = decidePublish(pureInput(run))
+  if (decision.kind !== "write") throw new Error("expected a published comment: " + canonicalJson(decision))
+  const block = encodeStateBlock(decision.state)
+  expect(Buffer.byteLength(canonicalJson(decision.state))).toBeLessThanOrEqual(STATE_BYTE_LIMIT)
+  expect(Buffer.byteLength(block.split("\n")[1]!)).toBeLessThanOrEqual(ENCODED_STATE_BYTE_LIMIT)
+  expect(Buffer.byteLength(decision.body.replace(block, ""))).toBeLessThanOrEqual(VISIBLE_BYTE_LIMIT)
+  expect(Array.from(decision.body).length).toBeLessThanOrEqual(COMMENT_CODE_POINT_LIMIT)
+  expect(Buffer.byteLength(decision.body)).toBeLessThanOrEqual(COMMENT_BYTE_LIMIT)
+  const issue = decision.state.lastReport?.issues[0]
+  expect(issue?.verification).toContain(sources[0]!.sourceId)
+  expect(issue?.verification).not.toContain(sources[2]!.sourceId)
+  expect(decision.body).not.toContain(sources[0]!.excerpt)
+  expect(parseStateBlock(decision.body, identity).findings[0]?.externalBinding).toEqual({ bundleDigest: digest, integrationPath: "src/Example.java", sourceIds: sources.map(({ sourceId }) => sourceId) })
+})
 
 test("review and publication entry times may differ without changing workflow provenance", () => {
   const input = pureInput()
@@ -234,7 +265,8 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   const programHash = await hashProductSources()
   const prompts = await hashPromptTemplates()
   const configDigest = hashText(await readFile(new URL("../review.config.json", import.meta.url), "utf8"))
-  const fingerprintInput = fingerprintFixture({ productSourceDigest: programHash, discoverPromptDigest: prompts.discoverPrompt, verifyPromptDigest: prompts.verifyPrompt, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1" } }) })
+  const limits = await loadReviewLimits()
+  const fingerprintInput = fingerprintFixture({ limits, productSourceDigest: programHash, discoverPromptDigest: prompts.discoverPrompt, verifyPromptDigest: prompts.verifyPrompt, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1" } }) })
   const raw = reviewed(ex, outcomeKind === "partial" || outcomeKind === "partial-timeout" ? "partial" : "complete")
   if (raw.kind !== "reviewed") throw new Error("fixture needs a usable result")
   if (outcomeKind === "partial-timeout") raw.result.stageErrors.push({ code: "verification-timeout", stage: "verification", message: "verification exceeded its deadline" })
@@ -252,7 +284,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
   let packageDirectory = join(directory, "missing")
   if (outcomeKind !== "missing") {
     const written = await writePrHandoff({ out: directory, identity, execution: ex, captured: { ...snapshot, observedAt: time }, outcome,
-      backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "fake" } }),
+      backup: { kind: "absent" }, backupBody: null, fingerprintInput, effectiveLimits: limits, stateInput: { receipt: { kind: "absent" }, prior: null, feedbackDigest: hashJson([]) }, configSource: { kind: "product-default", digest: configDigest }, routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "fake", REVIEW_MODEL_BASE_URL: "https://example.invalid/v1", REVIEW_MODEL_ID: "fake" } }),
       artifactName: null, replayArtifactName: null, completedAt, replayDirectory: null, productCommit })
     if (written.handoffDirectory === null) throw new Error(`handoff fixture failed: ${canonicalJson(written)}`)
     packageDirectory = written.handoffDirectory
@@ -272,7 +304,7 @@ async function fixture(outcomeKind: "complete" | "partial" | "partial-timeout" |
     },
     async readWorkflow() { control.workflowCalls += 1; return control.workflow },
     async prepareFixedRepository() { throw new Error("publish must not prepare a review") },
-    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, baseRulesDigest: null, configuration: null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
+    async readFixedSnapshot() { return { mergeBaseSha: mergeBase, baseRulesDigest: null, serviceContextDigest: null, serviceSources: new Map(), configuration: null, deletedAnchors: [], snapshot: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }, changedHeadPaths: ["src/Example.java"], sources: [{ side: "head", path: "src/Example.java", text: "return null;\n" }] } },
     async readFixedLines() { throw new Error("zero issues need no citation lines") },
     async readArtifactReceipt() { return control.missing ? null : { id: "1", name: `ai-code-review-handoff-${ex.workflowRunId}-${ex.attempt}`, workflowRunId: ex.workflowRunId, bytes: 1, expired: false, digest: null } },
     async readProductComment() {

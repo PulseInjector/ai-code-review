@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-consumer",
+  "split": "holdout",
+  "category": "consumer",
+  "service": "catalog",
+  "sibling": "invoicing",
+  "symbol": "formatPrice",
+  "targetPath": "src/catalog.js",
+  "base": "export function formatPrice(value, api) {\n  return {sku: value.sku, currency: value.currency ?? \"USD\"}\n}\n",
+  "defect": "export function formatPrice(value, api) {\n  return {sku: value.sku, currency: value.currency}\n}\n",
+  "normal": "export function formatPrice(value, api) {\n  return {currency: value.currency ?? \"USD\", sku: value.sku}\n}\n",
+  "fix": "export function formatPrice(value, api) {\n  return {sku: value.sku, currency: value.currency ?? \"USD\"}\n}\n",
+  "contract": "export const accepts = row => typeof row.currency === \"string\" && row.currency.length === 3\n"
+}

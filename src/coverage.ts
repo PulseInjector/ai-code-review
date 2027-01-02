@@ -10,9 +10,13 @@ export const incompletePathSchema = z.strictObject({
 export const skipSchema = z.strictObject({ reason: z.enum(["no-changes", "all-paths-excluded"]) })
 export type ExcludedPath = z.infer<typeof exclusionSchema>
 export type IncompletePath = z.infer<typeof incompletePathSchema>
+export const serviceContextPath = ".review/service-context.json"
+export const isServiceContextPath = (path: string) => below(path.toLowerCase(), serviceContextPath)
+
 export type CoveragePolicy = {
   baseSha: string
   paths: readonly string[]
+  reservedServiceContextPaths?: ReadonlySet<string>
   migrationRoots?: readonly string[]
   attributes?: ReadonlyMap<string, readonly ("linguist-generated" | "linguist-vendored")[]>
 }
@@ -38,6 +42,9 @@ export function createCoverageClassifier(policy: CoveragePolicy): (path: string,
   return (path, content) => {
     const forceRules: string[] = [], noiseRules: string[] = [], name = nameOf(path), lower = name.toLowerCase()
     if (!normalized(path)) return { kind: "incomplete", forceRules, noiseRules, incomplete: { path, reason: "unsafe-path" } }
+    if (isServiceContextPath(path) || policy.reservedServiceContextPaths?.has(path)) return {
+      kind: "excluded", forceRules, noiseRules, exclusion: { path, reason: "security-policy", ruleId: "security.service-context", source: "security", sourceSha: null },
+    }
     if (/(?:^|\/)(?:migrations?|db\/migrate)(?:\/|$)/iu.test(path) || /\.sql$/iu.test(path) || policy.migrationRoots?.some((root) => below(path, root))) forceRules.push("force.migration-sql")
     if (path.startsWith(".github/workflows/")) forceRules.push("force.workflow")
     if (name === "CODEOWNERS") forceRules.push("force.ownership")

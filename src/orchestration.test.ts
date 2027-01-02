@@ -7,14 +7,14 @@ const context = (paths = ["A.java"], lines = 10, status: ContextManifest["status
   snapshot, scope: null, fingerprintInput: null, status,
   limits: { maxChangedFiles: 50, maxPatchBytes: 262144, maxSnapshotBytes: 8388608 }, files: [],
   changes: paths.map((newPath) => ({ status: "M", oldOid: null, newOid: null, patchDigest: null, deletedLines: [], addedLines: [], fullDeletedPath: null, fullDeletedLines: [], admission: [], sourceSha: snapshot.baseSha, newPath, included: true, patchStats: { bytes: 100, changedLines: lines } })),
-  policyDiagnostics: [], coverage: { includedPaths: paths, excludedPaths: [], incompletePaths: [] },
+  serviceContextDigest: null, policyDiagnostics: [], coverage: { includedPaths: paths, excludedPaths: [], incompletePaths: [] },
 })
 const tiered: DiscoveryPolicy = { kind: "tiered-specialists", classifierVersion: "scope-v1" }
 const forced: DiscoveryPolicy = { kind: "forced-specialists" }
 
 test("deterministic tiering keeps every concern on small diffs and never skips docs", () => {
-  expect(planDiscovery({ context: context(["README.md"]), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "trivial", maxSteps: 6 })
-  expect(planDiscovery({ context: context(["A.java", "B.java"], 30), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "lite", maxSteps: 12 })
+  expect(planDiscovery({ context: context(["README.md"]), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "trivial", maxSteps: 8 })
+  expect(planDiscovery({ context: context(["A.java", "B.java"], 30), policy: tiered })).toMatchObject({ kind: "monolithic", tier: "lite", maxSteps: 16 })
   for (const input of [context(["A.java"], 61), context(["A.java", "B.java", "C.java"]), context(["A.java"], 1, "partial")]) {
     expect(planDiscovery({ context: input, policy: tiered })).toMatchObject({ kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id) })
   }

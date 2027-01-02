@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-cycle",
+  "split": "holdout",
+  "category": "cycle",
+  "service": "billing",
+  "sibling": "entitlements",
+  "symbol": "issueInvoice",
+  "targetPath": "src/billing.js",
+  "base": "export function issueInvoice(value, api) {\n  return api.scheduleRefresh(value)\n}\n",
+  "defect": "export function issueInvoice(value, api) {\n  return api.refresh(value)\n}\n",
+  "normal": "export function issueInvoice(value, api) {\n  return {ticket: api.scheduleRefresh(value)}\n}\n",
+  "fix": "export function issueInvoice(value, api) {\n  return api.scheduleRefresh(value)\n}\n",
+  "contract": "export const refresh = (billing, account) => billing.issueInvoice(account)\nexport const accepts = calls => !calls.includes(\"refresh\")\n"
+}

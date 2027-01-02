@@ -3,12 +3,16 @@ import { validateChangeAnchor } from "./phase-validation"
 import { gitShaSchema } from "./identity"
 import { completeCheckpointSchema } from "./state"
 import { fingerprintFixture } from "./fixtures/review-scope"
-import { expect, test } from "bun:test"
-import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { serviceContextFixture } from "./fixtures/service-context"
+import { serviceContextPath } from "./coverage"
+import { contextPlan } from "./planning"
+import { expect, spyOn, test } from "bun:test"
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { parseReviewInput } from "./cli"
 import { analyzeContext, prepareContext, type ReviewLimits } from "./context"
+import * as gitBlobs from "./git-blobs"
 
 function git(repo: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", repo, ...args], {
@@ -34,6 +38,85 @@ function commit(repo: string, message: string): string {
   git(repo, "commit", "--quiet", "-m", message)
   return git(repo, "rev-parse", "HEAD")
 }
+
+test("service material is pinned to base and a new base bundle resets the checkpoint", async () => {
+  const { root, repo } = await repository()
+  try {
+    const bundlePath = join(repo, serviceContextPath)
+    await mkdir(join(repo, ".review"))
+    await writeFile(join(repo, "Code.java"), "class Code {}\n")
+    const ancestor = commit(repo, "common ancestor")
+    const pinned = serviceContextFixture()
+    await writeFile(bundlePath, JSON.stringify(pinned))
+    const base = commit(repo, "pin reviewed contract")
+
+    git(repo, "switch", "--quiet", "-c", "topic", ancestor)
+    await mkdir(join(repo, ".review"), { recursive: true })
+    await writeFile(bundlePath, JSON.stringify(serviceContextFixture({ orders: "A competing head contract.\n" })))
+    await writeFile(join(repo, "Code.java"), "class Code { int a; }\n")
+    const firstHead = commit(repo, "change code and propose different contract")
+    const options = { checkpoint: null, rebuildReceiptPresent: false, fingerprint: fingerprintFixture(), requiredPaths: [] }
+    const out = join(root, "run")
+    const first = await prepareContext({ repo, base, head: firstHead, out }, undefined, undefined, { scope: options })
+    expect(first.snapshot.mergeBaseSha).toBe(ancestor)
+    expect(first.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(first.coverage.includedPaths).toEqual(["Code.java"])
+    expect(first.changes.find(({ newPath }) => newPath === serviceContextPath)?.included).toBe(false)
+    const material = join(out, "material/contracts/orders.txt")
+    expect(await readFile(material, "utf8")).toBe(pinned.sources[0]!.text)
+    expect((await stat(material)).mode & 0o777).toBe(0o444)
+    const plan = contextPlan(first, { kind: "unconfigured", missing: [] })
+    expect(plan).toMatchObject({ serviceContextDigest: pinned.bundleDigest, serviceContextSourceCount: 1 })
+    expect(JSON.stringify(plan)).not.toContain(pinned.sources[0]!.text.trim())
+
+    const checkpoint = contextCheckpoint(first)
+    git(repo, "mv", serviceContextPath, "proposed-contract.txt")
+    await writeFile(join(repo, "Code.java"), "class Code { int a, b; }\n")
+    const head = commit(repo, "rename the untrusted bundle during incremental review")
+    const scope = { ...options, checkpoint }
+    const incremental = await analyzeContext({ repo, base, head }, undefined, undefined, { scope })
+    expect(incremental.manifest.scope?.kind).toBe("incremental")
+    expect(incremental.manifest.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(incremental.manifest.coverage.includedPaths).toEqual(["Code.java"])
+    expect(incremental.reservedServiceContextPaths.has("proposed-contract.txt")).toBe(true)
+
+    git(repo, "switch", "--quiet", "main")
+    const updated = serviceContextFixture({ orders: "Upstream rejects missing orders.\n" })
+    await writeFile(bundlePath, JSON.stringify(updated))
+    const updatedBase = commit(repo, "approve the new contract on base")
+    const full = await analyzeContext({ repo, base: updatedBase, head }, undefined, undefined, { scope })
+    expect(full.manifest.scope).toMatchObject({ kind: "full", fallbackReason: "config-changed" })
+    expect(full.manifest.serviceContextDigest).toBe(updated.bundleDigest)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("a missing base bundle is optional and invalid base entries fail preparation", async () => {
+  const { root, repo } = await repository()
+  try {
+    await writeFile(join(repo, "Code.java"), "class Code {}\n")
+    const absent = commit(repo, "no bundle")
+    const bundlePath = join(repo, serviceContextPath)
+    await mkdir(join(repo, ".review"))
+    await symlink("../Code.java", bundlePath)
+    const link = commit(repo, "non-regular bundle")
+    await rm(bundlePath)
+    await mkdir(bundlePath)
+    await writeFile(join(bundlePath, "entry.txt"), "not a bundle")
+    const directory = commit(repo, "bundle path is a directory")
+    await rm(bundlePath, { recursive: true })
+    git(repo, "rm", "-r", "--cached", serviceContextPath)
+    git(repo, "update-index", "--add", "--cacheinfo", "160000," + absent + "," + serviceContextPath)
+    git(repo, "commit", "--quiet", "-m", "bundle path is a gitlink")
+    const gitlink = git(repo, "rev-parse", "HEAD")
+    git(repo, "rm", "--cached", serviceContextPath)
+    await writeFile(bundlePath, JSON.stringify({ ...serviceContextFixture(), bundleDigest: "f".repeat(64) }))
+    const malformed = commit(repo, "incorrect bundle digest")
+    expect((await analyzeContext({ repo, base: absent, head: malformed })).manifest.serviceContextDigest).toBeNull()
+    for (const base of [link, directory, gitlink, malformed]) {
+      await expect(analyzeContext({ repo, base, head: malformed })).rejects.toThrow("invalid .review/service-context.json at baseSha")
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
 
 test("prepares fixed Git snapshots with rename, deletion, and excluded inputs", async () => {
   const { root, repo } = await repository()
@@ -140,6 +223,59 @@ test("oversized supporting files remain visible in partial coverage", async () =
     expect(manifest.coverage.incompletePaths.map(({ path }) => path)).toEqual(["caller.txt"])
     expect(manifest.files.filter(({ path }) => path === "caller.txt").every(({ reason }) => reason === "snapshot-limit")).toBe(true)
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("change-only analysis keeps incremental rename anchors and content-based admission", async () => {
+  const { root, repo } = await repository()
+  const blobReads = spyOn(gitBlobs, "readGitBlobs")
+  try {
+    await mkdir(join(repo, "vendor"))
+    await writeFile(join(repo, "vendor/original.yaml"), "apiVersion: v1\nkind: Service\nspec: {}\n")
+    await writeFile(join(repo, "vendor/changed.json"), '{"apiVersion":"v1","kind":"Service","spec":{}}\n')
+    await writeFile(join(repo, "vendor/plain.json"), "{}\n")
+    await writeFile(join(repo, "changed.ts"), "export const value = 1;\n")
+    const supportingPaths = ["support.ts", "oversized.ts", "vendor/stable.yaml", "vendor/stable.json"]
+    await writeFile(join(repo, "support.ts"), "console.log(value);\n" + " ".repeat(800))
+    await writeFile(join(repo, "oversized.ts"), "x".repeat(1_025))
+    await writeFile(join(repo, "vendor/stable.yaml"), "kind: Service\napiVersion: v1\n")
+    await writeFile(join(repo, "vendor/stable.json"), '{"kind":"Service","apiVersion":"v1"}\n')
+    const base = commit(repo, "base")
+    git(repo, "mv", "vendor/original.yaml", "vendor/renamed.yaml")
+    const discoveryFromSha = commit(repo, "checkpoint rename")
+    git(repo, "rm", "vendor/renamed.yaml")
+    await writeFile(join(repo, "vendor/changed.json"), '{"apiVersion":"v1","kind":"Service","spec":{"ports":[]}}\n')
+    await writeFile(join(repo, "vendor/plain.json"), '{"x":1}\n')
+    await writeFile(join(repo, "changed.ts"), "export const value = 2;\n")
+    const head = commit(repo, "head")
+    const limits = { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 1_024 }
+    const full = await analyzeContext({ repo, base, head }, limits, undefined, { discoveryFromSha })
+    const requestedOids = () => blobReads.mock.calls.flatMap(([{ objects }]) => objects.map(({ oid }) => oid))
+    const supportingOids = supportingPaths.map((path) => git(repo, "rev-parse", base + ":" + path))
+    expect(requestedOids()).toEqual(expect.arrayContaining([supportingOids[0], supportingOids[2], supportingOids[3]]))
+    blobReads.mockClear()
+    const changesOnly = await analyzeContext({ repo, base, head }, limits, undefined, { discoveryFromSha, includeSupportingFiles: false })
+
+    expect(changesOnly.manifest.changes).toEqual(full.manifest.changes)
+    expect(changesOnly.manifest.changes.find(({ newPath }) => newPath === "vendor/changed.json")).toMatchObject({
+      included: true, admission: [{ kind: "admitted", forceRules: ["force.kubernetes"], noiseRules: ["noise.vendored"] }],
+    })
+    expect(changesOnly.manifest.changes.find(({ oldPath }) => oldPath === "vendor/renamed.yaml")).toMatchObject({
+      included: true, fullDeletedPath: "vendor/original.yaml", fullDeletedLines: [{ startLine: 1, endLine: 3 }],
+    })
+    expect(changesOnly.manifest.changes.find(({ newPath }) => newPath === "vendor/plain.json")?.reason).toBe("excluded-path")
+    expect(full.manifest.coverage.incompletePaths).toContainEqual({ path: "support.ts", reason: "snapshot-limit" })
+    expect(full.materialFiles.has("head/vendor/stable.yaml")).toBe(true)
+    expect(changesOnly.manifest.status).toBe("complete")
+    const changesOnlyOids = requestedOids()
+    for (const [index, path] of supportingPaths.entries()) {
+      expect(changesOnlyOids).not.toContain(supportingOids[index]!)
+      expect(changesOnly.materialFiles.has("head/" + path)).toBe(false)
+      expect(changesOnly.materialFiles.has("merge-base/" + path)).toBe(false)
+    }
+  } finally {
+    blobReads.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test("preparation refuses Git work after the shared deadline", async () => {
@@ -398,3 +534,54 @@ for (const action of ["delete", "modify", "rename-again"] as const) {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 }
+
+test("32 MiB admits the exact 2,000-file snapshot while 8 MiB reports omitted support", async () => {
+  const { root, repo } = await repository()
+  const limits = { maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 8_388_608 }
+  try {
+    await mkdir(join(repo, "src"))
+    for (let start = 0; start < 2_000; start += 100) {
+      await Promise.all(Array.from({ length: 100 }, (_, offset) => {
+        const id = String(start + offset).padStart(4, "0")
+        return writeFile(join(repo, "src", id + ".txt"), (id + "\n").padEnd(3_071, "a") + "\n")
+      }))
+    }
+    const base = commit(repo, "base")
+    await writeFile(join(repo, "src/1999.txt"), "changed\n".padEnd(3_071, "b") + "\n")
+    const input = { repo, base, head: commit(repo, "same size change") }
+    const full = (await analyzeContext(input)).manifest
+    const partial = (await analyzeContext(input, limits)).manifest
+    const snapshotBytes = (manifest: typeof full) => manifest.files.filter(({ included }) => included).reduce((sum, file) => sum + file.bytes, 0)
+    expect(full.limits.maxSnapshotBytes).toBe(33_554_432)
+    expect(full.status).toBe("complete")
+    expect(full.coverage.incompletePaths).toEqual([])
+    expect(snapshotBytes(full)).toBe(12_288_000)
+    expect(partial.status).toBe("partial")
+    expect(partial.coverage.incompletePaths).toHaveLength(635)
+    expect(partial.coverage.incompletePaths.every(({ reason }) => reason === "snapshot-limit")).toBe(true)
+    expect(snapshotBytes(partial)).toBe(8_386_560)
+    for (const manifest of [full, partial]) expect(manifest.changes[0]).toMatchObject({ newPath: "src/1999.txt", included: true })
+  } finally { await rm(root, { recursive: true, force: true }) }
+}, 30_000)
+
+test("tight snapshots favor supporting code that calls a changed symbol", async () => {
+  const { root, repo } = await repository()
+  try {
+    await mkdir(join(repo, "src"))
+    await mkdir(join(repo, "integration"))
+    const changedPath = "src/core.ts", supportPath = "integration/entry.ts"
+    const original = "export function computeInvoice() { return 1; }\n"
+    const supporting = "export const total = computeInvoice();\n"
+    await writeFile(join(repo, changedPath), original)
+    await writeFile(join(repo, supportPath), supporting)
+    await writeFile(join(repo, "src/aaa.ts"), "export const irrelevant = true;\n")
+    const base = commit(repo, "base")
+    await writeFile(join(repo, changedPath), original.replace("return 1", "return 2"))
+    const head = commit(repo, "change")
+    const { manifest } = await analyzeContext({ repo, base, head }, {
+      maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: 2 * (original.length + supporting.length),
+    })
+    expect(manifest.coverage.includedPaths).toEqual([supportPath, changedPath])
+    expect(manifest.coverage.incompletePaths).toContainEqual({ path: "src/aaa.ts", reason: "snapshot-limit" })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

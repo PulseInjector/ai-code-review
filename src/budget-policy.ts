@@ -1,5 +1,13 @@
 import { z } from "zod"
 
+export const BUDGET_POLICY_VERSION = "segment-9-budget-v1"
+export const sessionStepPolicy = Object.freeze({
+  discovery: Object.freeze({ maxSteps: 16, checkpointRound: 3, submitOnlyAfterRound: 11, closingTurns: 1 }),
+  verification: Object.freeze({ maxSteps: 12, checkpointRound: 3, submitOnlyAfterRound: 7, closingTurns: 1 }),
+  trivialDiscovery: Object.freeze({ maxSteps: 8, checkpointRound: 2, submitOnlyAfterRound: 4, closingTurns: 1 }),
+})
+export type SessionStepPolicy = typeof sessionStepPolicy[keyof typeof sessionStepPolicy]
+
 export const REVIEW_TIMEOUT_MS = 600_000
 export const PUBLISH_TIMEOUT_MS = 120_000
 export const budgetProfileSchema = z.enum(["new-only", "mixed", "old-only"])

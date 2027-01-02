@@ -137,6 +137,21 @@ test("a bounded paginated read does not leave a review partial", async () => {
   expect(run.artifacts.result.coverage.notes.join(" ")).not.toContain("Uncovered tool request")
 })
 
+test.each([
+  { tool: "grep", truncationKind: "search-limit", pending: false },
+  { tool: "glob", truncationKind: "search-limit", pending: false },
+  { tool: "grep", truncationKind: "read-budget", pending: true },
+  { tool: "read", truncationKind: "line-limit", pending: true },
+] as const)("tool coverage reflects $tool $truncationKind", async ({ tool, truncationKind, pending }) => {
+  const runtime = completed([], [])
+  runtime.readBudget.truncated = true
+  runtime.readBudget.records.push({ sessionID: "s", callID: "truncated", tool, truncationKind, pending,
+    firstLine: null, lastLine: null, path: "head/src", limit: 100, status: "completed", returnedBytes: 100, truncated: true })
+  const run = await runReview(input(tool + "-" + truncationKind), { model: () => configuration, runWorker: async () => runtime })
+  expect(run.artifacts.result.status).toBe(pending ? "partial" : "complete")
+  expect(run.artifacts.result.coverage.incompletePaths).toEqual(pending ? [{ path: "runtime/tool-pages", reason: "runtime-limit" }] : [])
+})
+
 test("publication cap and exact duplicates preserve all candidate records", async () => {
   const candidates = Array.from({ length: 7 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `Distinct root cause ${index}` }))
   const verifications = candidates.map(({ id }) => ({ ...keep, candidateId: id }))

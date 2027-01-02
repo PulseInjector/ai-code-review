@@ -1,7 +1,7 @@
 import { knownUsage } from "./fixtures/usage"
 import { resolveModelRouting } from "./model-routing"
 import { findingIdSchema } from "./identity"
-import { actionsExecutionSchema, identitySchema } from "./pr-contracts"
+import { actionsExecutionSchema, identitySchema, recoverableFailureCodes, toPublicationReviewResult } from "./pr-contracts"
 import { commentIdSchema } from "./identity"
 import { canonicalJson, parseStateBlock } from "./comment"
 import { hashProductSources, readProductCommit } from "./product-identity"
@@ -18,7 +18,7 @@ import { createBudget, systemClock, type Clock } from "./budget"
 import { createGitHubReader, readExecutionContext, type FetchLike, type FixedRepository, type GitHubReader, type GitObservation } from "./github"
 import { createJavaReviewRepository, type JavaReviewCommits } from "./fixtures/java-review"
 import { dispatchCommand, parseCommand } from "./cli"
-import { boundCoverageForPublication, runPrReview } from "./pr-review"
+import { boundCoverageForPublication, requiredFindingPaths, runPrReview } from "./pr-review"
 import { backupReceiptSchema, reviewResultFileSchema, runManifestFileSchema } from "./handoff"
 import { runReview } from "./review"
 import type { Candidate, Verification } from "./contracts"
@@ -26,6 +26,7 @@ import type { Failure } from "./pr-contracts"
 import type { Sha256 } from "./identity"
 import { emptyReadBudget, type RuntimeResult } from "./runtime/contracts"
 import type { ProgressEvent } from "./progress"
+import type { Finding } from "./finding"
 
 const REPOSITORY = "PulseInjector/java-review"
 const REPO_URL = "https://api.github.com/repos/PulseInjector/java-review"
@@ -55,6 +56,13 @@ function manualClock(): Clock {
   }
 }
 const freshBudget = () => createBudget(manualClock(), 300_000)
+
+test("required snapshot paths exclude closed findings and retain open integration anchors once", () => {
+  const closed = { path: "deleted/Closed.java", tracking: { state: "closed" }, externalBinding: { integrationPath: "deleted/Closed.java" } } as Finding
+  const open = { path: "src/Evidence.java", tracking: { state: "open" }, externalBinding: { integrationPath: "src/Integration.java" } } as Finding
+  expect(requiredFindingPaths([closed, open, open])).toEqual(["src/Evidence.java", "src/Integration.java"])
+  expect(requiredFindingPaths([closed])).toEqual([])
+})
 
 const failingFetch: FetchLike = async (input) => {
   throw new Error(`the local path must not call GitHub: ${String(input)}`)
@@ -1767,7 +1775,7 @@ test("early preparation failures scrub active GitHub tokens and URL userinfo bef
     })
     expect(result.outcome).toMatchObject({ kind: "failed", failure: { message: "[redacted] [redacted] https://[redacted]@example.invalid" } })
     const handoff = await readHandoff(out)
-    expect(handoff.result.outcome).toEqual(result.outcome)
+    expect(handoff.result.outcome).toEqual(result.outcome.kind === "reviewed" ? { ...result.outcome, result: toPublicationReviewResult(result.outcome.result) } : result.outcome)
     expect(JSON.stringify(handoff)).not.toContain(token)
   } finally {
     if (previousToken === undefined) delete process.env.GITHUB_TOKEN
@@ -1788,7 +1796,7 @@ test("handoff assembly failures scrub the already loaded model key", async () =>
   })
   expect(result.outcome.kind).toBe("failed")
   const handoff = await readHandoff(out)
-  expect(handoff.result.outcome).toEqual(result.outcome)
+  expect(handoff.result.outcome).toEqual(result.outcome.kind === "reviewed" ? { ...result.outcome, result: toPublicationReviewResult(result.outcome.result) } : result.outcome)
   expect(JSON.stringify(handoff)).not.toContain(configuration.apiKey)
   expect(JSON.stringify(handoff)).not.toContain("ghp_")
 })
@@ -1830,7 +1838,7 @@ async function partialPublicationJourney(label: string, runWorker: NonNullable<P
   }
   const review = await runPrReview({ repository: REPOSITORY, pr: 17, config: "review.config.json", out }, { github, execution, progress: () => {}, model: () => configuration, modelIdentity: testModelIdentity, budget: createBudget(systemClock, 600_000), runWorker })
   const handoff = await readHandoff(out)
-  expect(handoff.result.outcome).toEqual(review.outcome)
+  expect(handoff.result.outcome).toEqual(review.outcome.kind === "reviewed" ? { ...review.outcome, result: toPublicationReviewResult(review.outcome.result) } : review.outcome)
   expect(handoff.result.proposal?.kind).toBe("blocked")
   const publication = await publishReview({ kind: "publish", repository: REPOSITORY, pr: 17, packageDirectory: join(out, "handoff"), reviewJobResult: review.exitCode ? "failure" : "success" }, { github, execution, progress: () => {}, budget: createBudget(systemClock, 120_000), productCommit: await readProductCommit(), programHash: await hashProductSources() })
   expect(publication.publication.kind).toBe("published")
@@ -1864,7 +1872,7 @@ test.each(["verify", "discovery-complete-verification", "discovery-incomplete-ve
   expect(publication.exitCode).toBe(1)
 })
 
-test.each(["verification-timeout", "breaker-open"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
+test.each(["verification-timeout", "breaker-open", "step-budget-exhausted"] as const)("a recoverable second batch %s publishes prior verified keeps as partial", async (code) => {
   const candidates = Array.from({ length: 5 }, (_, index) => ({ ...candidate, id: `C-${index + 1}`, rootCause: `cause ${index}` }))
   const { review, publication } = await partialPublicationJourney(`multi-batch-${code}`, async () => ({ ...completed(candidates, []), status: "timeout", code, error: "second batch stopped",
     sessions: [completed(candidates, []).sessions[0]!, { name: "verify", status: "complete", text: JSON.stringify({ verifications: candidates.slice(0, 4).map(({ id }) => ({ ...keep, candidateId: id })) }), usage: knownUsage(7, 3) }, { name: "verify-1", status: "timeout", code, error: "second batch stopped", usage: { kind: "unknown", reason: "deadline" } }] }))
@@ -1874,13 +1882,29 @@ test.each(["verification-timeout", "breaker-open"] as const)("a recoverable seco
   expect(publication.exitCode).toBe(review.exitCode)
 })
 
-test("review and publish agree on every recoverable partial exit code", async () => {
-  const { recoverableFailureCodes } = await import("./pr-contracts")
-  for (const code of recoverableFailureCodes) {
-    const { review, publication } = await partialPublicationJourney(`exit-${code}`, async () => failedSessionRuntime({ code, discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
-    expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
-    const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
-    expect(review.exitCode).toBe(expected)
-    expect(publication.exitCode).toBe(expected)
+test.each([...recoverableFailureCodes])("review and publish agree on the exit code for a %s partial", async (code) => {
+  const { review, publication } = await partialPublicationJourney("exit-" + code, async () => failedSessionRuntime({ code,
+    discoveryText: JSON.stringify({ candidates: [candidate] }), verificationText: null, cleanup: { hostClosed: true, forced: false } }))
+  expect(review.outcome).toMatchObject({ kind: "reviewed", result: { status: "partial", stageErrors: [{ code }] } })
+  const expected = code === "read-budget" || code === "request-budget" ? 0 : 1
+  expect(review.exitCode).toBe(expected)
+  expect(publication.exitCode).toBe(expected)
+})
+
+test("publication coverage accepts exact capacities and records each one-entry overflow", () => {
+  const paths = Array.from({ length: 2_000 }, (_, index) => "path-" + index)
+  const exact = {
+    includedPaths: paths, incompletePaths: paths.map((path) => ({ path, reason: "unfinished" as const })),
+    excludedPaths: paths.map((path) => ({ path, reason: "noise" as const, ruleId: "noise.fixture", source: "registry" as const, sourceSha: null })),
+    unverifiedCandidateIds: Array.from({ length: 8 }, (_, index) => "C-" + index),
+    unpublishedCandidateIds: Array.from({ length: 8 }, (_, index) => "U-" + index),
+    notes: Array.from({ length: 128 }, (_, index) => "note " + index),
+  } satisfies Parameters<typeof boundCoverageForPublication>[0]
+  expect(boundCoverageForPublication(exact)).toEqual({ coverage: exact, truncated: false })
+  for (const key of Object.keys(exact) as (keyof typeof exact)[]) {
+    const result = boundCoverageForPublication({ ...exact, [key]: [...exact[key], exact[key][0]] })
+    expect(result.truncated).toBe(true)
+    expect(result.coverage[key]).toHaveLength(exact[key].length)
+    expect(result.coverage.incompletePaths).toContainEqual({ path: "publication/" + key + "/" + (key === "incompletePaths" ? 2 : 1) + "-entries-in-replay", reason: "runtime-limit" })
   }
 })

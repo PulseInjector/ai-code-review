@@ -82,7 +82,7 @@ const areaTests: Record<Area, string[]> = {
   github: ["src/action.test.ts", "src/action-entry.test.ts", "src/cli.test.ts", "src/pr-review.test.ts", "src/handoff.test.ts", "src/github.test.ts", "src/publish.test.ts", "src/churn-guard.test.ts", "src/feedback.test.ts", "scripts/workflows.test.ts", "src/state.test.ts", "src/comment.test.ts"],
   java: ["src/fixtures/java-review.test.ts", "src/fixtures/java-lifecycle.test.ts", "src/fixtures/java-eval.test.ts"],
   history: ["src/redact.test.ts", "src/local-store.test.ts"],
-  eval: ["scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval-external.test.ts", "src/eval-locator.test.ts", "src/eval.test.ts"],
+  eval: ["scripts/check-boundaries.test.ts", "src/review-engine.test.ts", "src/eval-metrics.test.ts", "src/eval-external.test.ts", "src/eval-locator.test.ts", "src/eval-trace.test.ts", "src/eval-service-context.test.ts", "src/fixtures/service-context-eval.test.ts", "src/eval.test.ts"],
   orchestration: ["src/orchestration.test.ts", "src/discovery.test.ts", "src/runtime/specialists.test.ts"],
 }
 

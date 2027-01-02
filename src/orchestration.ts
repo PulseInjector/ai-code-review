@@ -1,3 +1,4 @@
+import { sessionStepPolicy } from "./budget-policy"
 import { z } from "zod"
 import { hashJson } from "./canonical-json"
 import { compareCandidates, canonicalCandidateContent, canonicalizeCandidates, candidateSchema, snapshotSchema, type Candidate, type Snapshot } from "./contracts"
@@ -19,8 +20,8 @@ export type DiscoveryPolicy = z.infer<typeof discoveryPolicySchema>
 const tierSchema = z.enum(["trivial", "lite", "full"])
 export const plannedDiscoverySchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("none"), reason: z.enum(["no-changes", "all-omitted"]) }),
-  z.strictObject({ kind: z.literal("monolithic"), tier: tierSchema, maxSteps: z.union([z.literal(6), z.literal(12)]), reasons: z.array(z.string()) }),
-  z.strictObject({ kind: z.literal("specialists"), tier: tierSchema, roles: z.array(specialistSchema).length(SPECIALISTS.length), maxStepsPerRole: z.literal(12), reasons: z.array(z.string()) })
+  z.strictObject({ kind: z.literal("monolithic"), tier: tierSchema, maxSteps: z.union([z.literal(sessionStepPolicy.trivialDiscovery.maxSteps), z.literal(sessionStepPolicy.discovery.maxSteps)]), reasons: z.array(z.string()) }),
+  z.strictObject({ kind: z.literal("specialists"), tier: tierSchema, roles: z.array(specialistSchema).length(SPECIALISTS.length), maxStepsPerRole: z.literal(sessionStepPolicy.discovery.maxSteps), reasons: z.array(z.string()) })
     .refine(({ roles }) => roles.every((role, index) => role === SPECIALISTS[index]?.id), "specialists must match the canonical registry"),
 ])
 export type PlannedDiscovery = z.infer<typeof plannedDiscoverySchema>
@@ -50,9 +51,9 @@ export function planDiscovery({ context, policy }: { context: ContextManifest; p
     : code.length <= 2 && changedLines <= 60 && statsComplete && !moved ? "lite" : "full"
   const reasons = [context.status === "partial" ? "partial-context" : moved ? "rename-or-delete" : `${code.length} code files, ${statsComplete ? changedLines : "unknown"} changed lines`]
   if (policy.kind === "forced-specialists" || policy.kind === "tiered-specialists" && tier === "full") {
-    return { kind: "specialists", tier, roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 12, reasons }
+    return { kind: "specialists", tier, roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: sessionStepPolicy.discovery.maxSteps, reasons }
   }
-  return { kind: "monolithic", tier, maxSteps: policy.kind === "tiered-specialists" && tier === "trivial" ? 6 : 12, reasons }
+  return { kind: "monolithic", tier, maxSteps: policy.kind === "tiered-specialists" && tier === "trivial" ? sessionStepPolicy.trivialDiscovery.maxSteps : sessionStepPolicy.discovery.maxSteps, reasons }
 }
 
 export function mergeDiscovery({ snapshot, planned, observations }: { snapshot: Snapshot; planned: PlannedDiscovery; observations: readonly SpecialistObservation[] }): DiscoveryMerge {

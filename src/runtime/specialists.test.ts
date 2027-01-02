@@ -9,7 +9,7 @@ import { runIsolatedWorker } from "./worker-process"
 import { resultToolResponse } from "./test-provider"
 import { runtimeResultSchema, type RuntimeResult } from "./contracts"
 const snapshot = { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBaseSha: "a".repeat(40) }
-const plan: PlannedDiscovery = { kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 12, reasons: ["test"] }
+const plan: PlannedDiscovery = { kind: "specialists", tier: "full", roles: SPECIALISTS.map(({ id }) => id), maxStepsPerRole: 16, reasons: ["test"] }
 const reference = { side: "head", path: "A.java", startLine: 1, endLine: 1, excerpt: "broken();" } as const
 const done = () => new Response(`data: ${JSON.stringify({ id: "finish", object: "chat.completion.chunk", created: 0, model: "primary", choices: [{ index: 0, delta: { content: "Done" }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "finish", object: "chat.completion.chunk", created: 0, model: "primary", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
 
@@ -109,24 +109,33 @@ test("concurrent reads share the 512 KiB ceiling and stop every role on exhausti
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 40_000)
 
-test("trivial review uses a six-step session without skipping model work", async () => {
+for (const cooperative of [false, true]) test(cooperative ? "an eight-step session can correct a rejected submission on turn six" : "trivial review uses an eight-step session without skipping model work", async () => {
   const root = await mkdtemp(join(tmpdir(), "trivial-discovery-")), material = join(root, "material")
   await mkdir(join(material, "head"), { recursive: true }); await writeFile(join(material, "head/README.md"), "docs\n")
   let requests = 0
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     requests++
+    const body = await request.text()
+    if (cooperative && requests === 5) return resultToolResponse("review_submit_discovery", '{"candidates":[{}]}')
+    if (cooperative && requests === 6) return resultToolResponse("review_submit_discovery", '{"candidates":[]}')
+    if (cooperative && requests === 7) {
+      expect(body).not.toContain("MAXIMUM STEPS REACHED")
+      return done()
+    }
     return resultToolResponse("read", JSON.stringify({ path: "head/README.md", offset: 1, limit: 1 }))
   } })
   try {
     const result = await runIsolatedWorker({ runDirectory: root, materialDirectory: material,
       routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "scripted", REVIEW_MODEL_BASE_URL: `http://127.0.0.1:${server.port}/v1`, REVIEW_MODEL_ID: "primary" } }),
       apiKey: "trivial-test-key", timeoutMs: 20_000, cleanupGraceMs: 1_000,
-      discovery: { plan: { kind: "monolithic", tier: "trivial", maxSteps: 6, reasons: ["docs"] }, snapshot, jobs: [] },
+      discovery: { plan: { kind: "monolithic", tier: "trivial", maxSteps: 8, reasons: ["docs"] }, snapshot, jobs: [] },
       prompts: [{ name: "discover", text: "Review the docs." }],
     })
-    expect(requests).toBeGreaterThan(0)
-    expect(requests).toBeLessThanOrEqual(6)
-    expect(result.sessions[0]?.name).toBe("discover")
+    expect(requests).toBe(7)
+    if (cooperative) {
+      expect(result.status).toBe("complete")
+      expect(result.sessions[0]?.outputSubmissions?.records.map(({ status }) => status)).toEqual(["rejected", "accepted"])
+    } else expect(result.sessions[0]).toMatchObject({ name: "discover", code: "step-budget-exhausted" })
   } finally { await server.stop(true); await rm(root, { recursive: true, force: true }) }
 }, 30_000)
 

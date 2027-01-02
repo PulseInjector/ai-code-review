@@ -1,8 +1,9 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { z } from "zod"
 import { discoveryPolicySchema } from "./orchestration"
 import { modelRoutingSchema, priceTableSchema } from "./model-routing"
 import { hashJson } from "./canonical-json"
-import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema } from "./history-wire"
+import { historyCandidateSchema, historyVerificationSchema, historyUsageSchema, runtimeTraceSchema } from "./history-wire"
 import { digestSchema, instantSchema } from "./identity"
 import { findingSchema } from "./finding"
 
@@ -130,7 +131,7 @@ export const slotSchema = z.strictObject({
 })
 export const frozenBatchSchema = z
   .strictObject({
-    schemaVersion: z.literal(4),
+    schemaVersion: z.literal(6),
     batchId: z.uuidv4(),
     at: instantSchema,
     suite: z.string().min(1),
@@ -154,7 +155,7 @@ export const frozenBatchSchema = z
       registeredVariants: variantsSchema,
       registeredConfigs: z.array(digestSchema).min(1),
       exposureReceipt: digestSchema.nullable(),
-      budgetPolicy: z.literal("segment-3-budget-v1"),
+      budgetPolicy: z.literal(BUDGET_POLICY_VERSION),
       acceptance: z.enum(["not-applicable", "first-observation", "previously-observed"])
     })
   })
@@ -168,7 +169,7 @@ export const frozenBatchSchema = z
     "invalid frozen schedule or config digest"
   )
 export const observationBodySchema = z.strictObject({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(4),
   batchId: z.uuidv4(),
   observationId: digestSchema,
   at: instantSchema,
@@ -188,6 +189,18 @@ export const observationBodySchema = z.strictObject({
   usage: historyUsageSchema,
   physicalUsage: historyUsageSchema,
   evidence: z.json(),
+  traces: z.array(runtimeTraceSchema).max(256),
+  diagnostics: z.strictObject({
+    repoFileCount: z.int().nonnegative().nullable(), admittedSnapshotBytes: z.int().nonnegative().nullable(),
+    omittedPathsByReason: z.record(z.string(), z.int().nonnegative()), inlinePatchShare: z.number().min(0).max(1).nullable(),
+    sessions: z.array(z.strictObject({
+      phase: z.enum(["discover", "verify", "recheck"]), promptBytes: z.int().nonnegative().nullable(), toolRounds: z.int().nonnegative().nullable(),
+      checkpointTriggered: z.boolean(), submitOnlyTriggered: z.boolean(), firstSubmissionRound: z.int().positive().nullable(),
+      submissionRejections: z.int().nonnegative().nullable(), phaseDurationMs: z.int().nonnegative().nullable(),
+    })).max(24),
+    duplicateCallsBlocked: z.int().nonnegative().nullable(), logicalCalls: z.int().nonnegative().nullable(), wireAttempts: z.int().nonnegative().nullable(),
+    discoverySubmissionState: z.enum(["nonempty", "empty", "failed"]), simulatedPublicationAdmitted: z.boolean(),
+  }),
   rechecks: z.array(
     z.strictObject({
       taskId: digestSchema,
@@ -248,6 +261,7 @@ export const occurrenceSchema = z.strictObject({
     "verification-unknown",
     "display-dedup",
     "publication-cap",
+    "suppressed-by-failure",
     "displayed"
   ]),
   disposition: dispositionSchema,

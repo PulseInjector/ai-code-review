@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION, sessionStepPolicy } from "./budget-policy"
 import { emptyUsage } from "./usage"
 import type { DiscoveryPolicy, PlannedDiscovery, DiscoveryMerge } from "./orchestration"
 import { createHash, randomUUID } from "node:crypto"
@@ -39,6 +40,7 @@ export type ReviewRun = {
     merge?: DiscoveryVerificationResult["merge"]
   }
   runDirectory: string
+  inlinePatchShare?: number | null
 }
 
 export type VerifiedReviewHooks = {
@@ -63,7 +65,7 @@ export type DiscoveryEvidence = {
   context: ContextManifest; candidates: Candidate[]; discoveryDigest: ReturnType<typeof hashJson>; durationMs: number; readBytes: number; usage: Usage
   merge?: DiscoveryMerge
   runtime: RuntimeResult | null; versions: { program: string; sdk: string; discovery: string; verification: string }
-  phaseDeadlines: PhaseDeadlines; runDirectory: string
+  phaseDeadlines: PhaseDeadlines; runDirectory: string; inlinePatchShare?: number | null
 }
 export type EngineRequest = { input: ReviewInput; options?: SharedEngineOptions } & (
   { purpose: "verified-review"; hooks?: VerifiedReviewHooks } |
@@ -118,6 +120,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   let candidates: Candidate[] = []
   let failureData: ReviewRun["failure"] | undefined
   let discoveryMerge: DiscoveryMerge | undefined
+  let inlinePatchShare: number | null = null
   let plannedDiscovery: PlannedDiscovery | null = null
   let promptVersions: DiscoveryVerificationResult["versions"] | undefined
   let error: { stage: "preparation" | "discovery" | "verification"; message: string } | undefined
@@ -127,11 +130,15 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
     error = { stage: "preparation", message: "the prepare-init stage exceeded its deadline before model work could start" }
   } else {
     try {
-      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal, options.findings, options.discovery), phaseDeadlines.prepareInitEpochMs)
+      const includedChanges = request.purpose !== "eval-recheck-observation" && context.changes.some(({ included }) => included)
+      const prepared = await withinDeadline((signal) => buildDiscoveryPrompts(context, resolve(runDirectory, "material"), signal, options.findings, options.discovery, {
+        discover: includedChanges, verify: includedChanges && request.purpose !== "eval-discovery-observation", recheck: due.length > 0,
+      }), phaseDeadlines.prepareInitEpochMs)
       if (prepared.kind === "timed-out") throw new BudgetExhaustedError("prompt preparation exceeded its deadline", "prepare-init")
       const prompts = prepared.value
       promptVersions = prompts.versions
       plannedDiscovery = prompts.discovery.plan
+      inlinePatchShare = prompts.inlinePatchShare
       if (!await writeFilesBefore([[join(runDirectory, "prompts.json"), `${JSON.stringify({ discover: prompts.discover, verify: prompts.verify, discovery: prompts.discovery }, null, 2)}\n`]], phaseDeadlines.prepareInitEpochMs)) {
         throw new BudgetExhaustedError("prompt preparation exceeded its deadline", "prepare-init")
       }
@@ -159,12 +166,12 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
               if (checked.merge.incompleteRoles.length || checked.merge.dispositions.some(({ kind }) => kind === "candidate-cap")) terminal = "partial"
             }
             else if (first?.status === "complete") candidates = await validateDiscoveryText(first.text, prompts.phaseValidation, resolve(runDirectory, "material"))
-            if (runtime.status !== "complete") { failureCode = runtime.code; terminal = ["discovery-timeout", "read-budget", "request-budget"].includes(runtime.code) ? "budget-truncated" : "failed" }
+            if (runtime.status !== "complete") { failureCode = runtime.code; terminal = ["discovery-timeout", "read-budget", "request-budget", "step-budget-exhausted"].includes(runtime.code) ? "budget-truncated" : "failed" }
             else if (!hasDiscovery || !runtime.cleanup.hostClosed || runtime.cleanup.forced) { terminal = "failed"; failureCode = "cleanup-failed" }
             else if (runtime.readBudget.exhausted || runtime.readBudget.records.some(({ pending }) => pending)) terminal = "partial"
           }
         }
-        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? emptyUsage(), runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory }
+        const evidence: DiscoveryEvidence = { context, candidates, ...(discoveryMerge ? { merge: discoveryMerge } : {}), discoveryDigest: hashJson(candidates), durationMs: Date.now() - started, readBytes: runtime?.readBudget.consumedBytes ?? 0, usage: runtime?.usage ?? emptyUsage(), runtime: runtime ?? null, versions: { program: programVersion, sdk: pkgJson.dependencies["@opencode/sdk"], discovery: prompts.versions.discoverPrompt, verification: prompts.versions.verifyPrompt }, phaseDeadlines, runDirectory, inlinePatchShare: prompts.inlinePatchShare }
         const outcome: CandidateObservation = { kind: "candidate-observation", evidence, terminal, failureCode }
         if (!await writeFilesBefore([[join(runDirectory, "observation.json"), `${JSON.stringify(outcome, null, 2)}\n`], [join(runDirectory, "candidates.json"), `${JSON.stringify(candidates, null, 2)}\n`]], phaseDeadlines.finalEpochMs)) throw new BudgetExhaustedError("observation evidence exceeded the final deadline", "cleanup")
         return outcome
@@ -207,8 +214,8 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
   })
   const runConfig = {
     limits: context.limits, routing: configuration?.routing ?? null, orchestration: options.discovery ?? { kind: "monolithic" }, discovery: plannedDiscovery,
-    budgetMs: deadline - started, readLimits: defaultReadLimits, maxStepsPerSession: 12, maxCandidates: 8, maxPublishedIssues: 5,
-    budgetPolicyVersion: "segment-3-budget-v1", profile, phaseDeadlines,
+    budgetMs: deadline - started, readLimits: defaultReadLimits, sessionStepPolicy, maxCandidates: 8, maxPublishedIssues: 5,
+    budgetPolicyVersion: BUDGET_POLICY_VERSION, profile, phaseDeadlines,
   }
   const artifacts = createRunArtifacts({
       context,
@@ -224,7 +231,7 @@ export async function executeReview(request: EngineRequest): Promise<VerifiedOut
       sdkVersion: pkgJson.dependencies["@opencode/sdk"],
       configHash: createHash("sha256").update(JSON.stringify(runConfig)).digest("hex"),
     })
-  const run: ReviewRun = { context, due, artifacts, discovery, failure: failureData, runDirectory }
+  const run: ReviewRun = { context, due, artifacts, discovery, failure: failureData, runDirectory, inlinePatchShare }
   const finalizeReplay = options.finalizeReplay
   let result: ReviewResult | PrReviewResult = artifacts.result
   if (finalizeReplay) {

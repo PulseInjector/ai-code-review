@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 3,
+  "familyId": "service-holdout-provider",
+  "split": "holdout",
+  "category": "provider",
+  "service": "inventory",
+  "sibling": "ledger",
+  "symbol": "listStock",
+  "targetPath": "src/inventory.js",
+  "base": "export function listStock(value, api) {\n  return api.list({cursor: value, pageSize: 25})\n}\n",
+  "defect": "export function listStock(value, api) {\n  return api.list({cursor: value, pageSize: 100})\n}\n",
+  "normal": "export function listStock(value, api) {\n  return api.list({pageSize: 40, cursor: value})\n}\n",
+  "fix": "export function listStock(value, api) {\n  return api.list({cursor: value, pageSize: 25})\n}\n",
+  "contract": "export const accepts = request => Number.isInteger(request.pageSize) && request.pageSize > 0 && request.pageSize <= 50\n"
+}

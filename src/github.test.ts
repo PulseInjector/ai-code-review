@@ -1,7 +1,9 @@
 import { validateChangeAnchor } from "./phase-validation"
 import { hashJson } from "./canonical-json"
 import { initializeState } from "./state"
-import { expect, test } from "bun:test"
+import { serviceContextPath } from "./coverage"
+import { serviceContextFixture } from "./fixtures/service-context"
+import { expect, spyOn, test } from "bun:test"
 import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { createHash } from "node:crypto"
@@ -10,6 +12,7 @@ import { dirname, join } from "node:path"
 import { BudgetExhaustedError, createBudget, type Clock, type ExecutionBudget } from "./budget"
 import { commentStateSchema, parseStateBlock, renderCommentBody, runUrl } from "./comment"
 import { productReviewConfigPath, reviewLimitsSchema } from "./context"
+import * as gitBlobs from "./git-blobs"
 import { commentIdSchema, digestSchema, gitShaSchema } from "./identity"
 import { actionsExecutionSchema, identitySchema, type ActionsExecution, type Failure, type PullRequestIdentity } from "./pr-contracts"
 import {
@@ -916,6 +919,45 @@ test("readFixedSnapshot recomputes the merge base and changed head paths from fi
   }
 })
 
+test("readFixedSnapshot preserves exact anchors without reading supporting blobs", async () => {
+  const snapshotLimit = 256 * 1024
+  const supportingFiles = {
+    "src/caller.ts": "console.log(value);\n" + " ".repeat(192 * 1024),
+    "src/oversized.ts": "x".repeat(snapshotLimit + 1),
+    "vendor/stable.yaml": "apiVersion: v1\nkind: Service\n# " + "x".repeat(96 * 1024),
+  }
+  const fixture = await repositoryFixture({
+    files: { ...supportingFiles,
+      "src/changed.ts": "export const value = 1;\n",
+      "src/removed.ts": "const removed = 0;\nconsole.log(removed);\n",
+      "review.config.json": JSON.stringify({ maxChangedFiles: 50, maxPatchBytes: 262_144, maxSnapshotBytes: snapshotLimit }),
+    },
+    headFiles: { "src/changed.ts": "export const value = 2;\n", "src/removed.ts": null },
+  })
+  const blobReads = spyOn(gitBlobs, "readGitBlobs")
+  try {
+    const baseSha = gitShaSchema.parse(fixture.baseSha)
+    const evidence = await reader({ origin: fixture.origin }).readFixedSnapshot({
+      identity, baseSha, headSha: gitShaSchema.parse(fixture.headSha), configurationPath: "review.config.json", budget: budget(),
+      sources: [{ side: "head", path: "src/changed.ts" }],
+    })
+    expect(evidence.changedHeadPaths).toEqual(["src/changed.ts"])
+    expect(evidence.deletedAnchors).toEqual([
+      { path: "src/changed.ts", sourceSha: baseSha, intervals: [{ startLine: 1, endLine: 1 }] },
+      { path: "src/removed.ts", sourceSha: baseSha, intervals: [{ startLine: 1, endLine: 2 }] },
+    ])
+    expect(evidence.sources).toEqual([{ side: "head", path: "src/changed.ts", text: "export const value = 2;\n" }])
+    const requestedOids = blobReads.mock.calls.flatMap(([{ objects }]) => objects.map(({ oid }) => oid))
+    expect(requestedOids).toContain(git(fixture.origin, "rev-parse", baseSha + ":src/removed.ts"))
+    for (const path of Object.keys(supportingFiles)) {
+      expect(requestedOids).not.toContain(git(fixture.origin, "rev-parse", baseSha + ":" + path))
+    }
+  } finally {
+    blobReads.mockRestore()
+    await fixture.dispose()
+  }
+})
+
 test("fixed snapshot evidence validates ancestry, base rules, and admitted paths under frozen limits", async () => {
   const fixture = await repositoryFixture({
     files: { "src/A.java": "class A {}\n", "REVIEW.md": "Base rules.\n", "review.config.json": "{\"maxChangedFiles\":1,\"maxPatchBytes\":256,\"maxSnapshotBytes\":4096}\n" },
@@ -937,6 +979,46 @@ test("fixed snapshot evidence validates ancestry, base rules, and admitted paths
       identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
       discoveryFromSha: gitShaSchema.parse("f".repeat(40)), budget: budget(),
     }), "snapshot-fetch")
+  } finally { await fixture.dispose() }
+})
+
+test("fixed snapshot reads keep rules, configuration, and the base bundle outside the citation allowance", async () => {
+  const fileBytes = 8 * 1024 * 1024
+  const pinned = serviceContextFixture()
+  const headBundle = serviceContextFixture({ orders: "Head service context is untrusted.\n" })
+  const fixture = await repositoryFixture({ files: {
+    "src/one.txt": "a".repeat(fileBytes), "src/two.txt": "b".repeat(fileBytes),
+    "src/extra.txt": "c", "src/oversized.txt": "x".repeat(fileBytes + 1), "REVIEW.md": "base rules\n",
+    "review.config.json": '{"maxChangedFiles":50,"maxPatchBytes":262144,"maxSnapshotBytes":33554432}\n',
+    [serviceContextPath]: JSON.stringify(pinned),
+  }, headFiles: { "src/extra.txt": "d", [serviceContextPath]: JSON.stringify(headBundle) } })
+  try {
+    const adapter = reader({ origin: fixture.origin })
+    const base = { identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha), configurationPath: "review.config.json" }
+    const one = { path: "src/one.txt", side: "head" } as const
+    const two = { path: "src/two.txt", side: "merge-base" } as const
+    const result = await adapter.readFixedSnapshot({ ...base, sources: [one, two, one], budget: budget() })
+    expect(result.sources.map(({ text }) => text.length)).toEqual([fileBytes, fileBytes, fileBytes])
+    expect(result.configuration?.path).toBe("review.config.json")
+    expect(result.baseRulesDigest).not.toBeNull()
+    expect(result.serviceContextDigest).toBe(pinned.bundleDigest)
+    expect(result.serviceSources.get("orders")).toEqual(pinned.sources[0]!)
+    expect(result.changedHeadPaths).not.toContain(serviceContextPath)
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [{ side: "head", path: serviceContextPath }], budget: budget() }), "citation-invalid")
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [one, two, { ...one, path: "src/extra.txt" }], budget: budget() }), "citation-invalid")
+    await expectGitHubError(adapter.readFixedSnapshot({ ...base, sources: [{ ...one, path: "src/oversized.txt" }], budget: budget() }), "citation-invalid")
+  } finally { await fixture.dispose() }
+}, 30_000)
+
+test("publisher refuses to read a renamed bundle as a local citation source", async () => {
+  const bytes = JSON.stringify(serviceContextFixture())
+  const fixture = await repositoryFixture({ files: { [serviceContextPath]: bytes, "src.txt": "old\n" },
+    headFiles: { [serviceContextPath]: null, "renamed.txt": bytes, "src.txt": "new\n" } })
+  try {
+    await expectGitHubError(reader({ origin: fixture.origin }).readFixedSnapshot({
+      identity, baseSha: gitShaSchema.parse(fixture.baseSha), headSha: gitShaSchema.parse(fixture.headSha),
+      sources: [{ side: "head", path: "renamed.txt" }], budget: budget(),
+    }), "citation-invalid")
   } finally { await fixture.dispose() }
 })
 
@@ -1106,7 +1188,7 @@ test("fixed citation reads fetch once and charge repeated references only once",
 })
 
 function publishedFailureBody(): string {
-  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 4, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
+  return renderCommentBody(commentStateSchema.parse({ ...initializeState({ identity, receipt: { kind: "absent" }, execution: actionsExecution }), schemaVersion: 5, consecutiveUnconvergedAutoRuns: 0, identity, lastReport: null,
     lastAttempt: { status: "failed", execution: { ...actionsExecution, runUrl: runUrl(identity, actionsExecution) },
       freshness: { kind: "not-reviewed" }, snapshot: null, resultDigest: null, artifactDigest: null,
       failure: { code: "artifact-missing", stage: "publish", message: "No validated review artifact exists." } },

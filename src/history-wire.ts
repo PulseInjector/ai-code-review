@@ -62,6 +62,12 @@ const codeReferenceSchema = z.strictObject({
   path: ["endLine"],
 })
 
+const historyExternalReferenceSchema = z.strictObject({
+  sourceId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/u), sourceDigest: digestSchema,
+  startLine: z.int().positive(), endLine: z.int().positive(), excerpt: z.string().min(1).max(500),
+}).refine(({ startLine, endLine }) => startLine <= endLine, "invalid external line range")
+const externalReferences = z.array(historyExternalReferenceSchema).max(32).optional()
+
 export const historyCandidateSchema = z.strictObject({
   id: identifierSchema,
   changeLocation: codeReferenceSchema,
@@ -69,11 +75,13 @@ export const historyCandidateSchema = z.strictObject({
   consequence: textSchema,
   rootCause: textSchema,
   citations: z.array(codeReferenceSchema).min(1).max(12),
+  externalCitations: externalReferences,
 })
 
 const verificationFields = {
   candidateId: identifierSchema,
   reason: textSchema,
+  externalEvidence: externalReferences,
 }
 
 const keptVerificationSchema = z.strictObject({
@@ -152,9 +160,14 @@ export const historyReviewResultSchema = reviewResultObjectSchema
 export const historyUsageSchema = resultUsageSchema
 
 const outputSubmissionTraceSchema = z.strictObject({ records: z.array(z.strictObject({ callID: z.string().max(256), tool: z.string().max(256), status: z.enum(["accepted", "rejected", "incomplete"]), rawText: z.string().max(8 * 1024), error: z.string().max(2_000).optional(), truncated: z.boolean() })).max(24), omitted: z.int().nonnegative() })
+export const reviewSessionTraceSchema = z.strictObject({
+  promptBytes: z.int().positive(), toolRounds: z.int().nonnegative(), checkpointTriggered: z.boolean(), submitOnlyTriggered: z.boolean(),
+  firstSubmissionRound: z.int().positive().nullable(), submissionRejections: z.int().nonnegative(),
+  narrowingReason: z.enum(["none", "step-budget", "time-pressure"]),
+})
 const sessionFields = {
   name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: historyUsageSchema,
-  durationMs: z.int().nonnegative().optional(), outputSubmissions: outputSubmissionTraceSchema.optional(),
+  reviewTrace: reviewSessionTraceSchema.optional(), durationMs: z.int().nonnegative().optional(), outputSubmissions: outputSubmissionTraceSchema.optional(),
   steps: z.strictObject({ count: z.int().nonnegative().nullable(), source: z.enum(["assistant-messages", "unavailable"]) }).optional(),
   salvage: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("none") }), z.strictObject({ kind: z.literal("accepted"), sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, candidateIds: z.array(z.string()), callIds: z.array(z.string()), textDigest: digestSchema })]).optional(),
 }
@@ -164,9 +177,20 @@ export const historySessionsSchema = z.array(z.discriminatedUnion("status", [
 ]))
 const historyReadRecordSchema = z.strictObject({
   sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]), path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
-  firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(), status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
+  repeated: z.literal(true).optional(), firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(), status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
   truncated: z.boolean(), pending: z.boolean(), truncationKind: z.enum(["pagination", "line-limit", "search-limit", "read-budget"]).optional(), nextOffset: z.int().positive().optional(),
 })
+export const runtimeTraceSchema = z.strictObject({
+  sessionId: z.string().min(1).max(256),
+  requestSequence: z.int().positive(),
+  logicalCall: z.int().positive(),
+  attempt: z.int().min(1).max(3),
+  firstDecodedEventMs: z.int().nonnegative().nullable(),
+  doneMs: z.int().nonnegative().nullable(),
+  streamEofMs: z.int().nonnegative().nullable(),
+  termination: z.enum(["done", "eof", "canceled", "transport-error"]).nullable(),
+})
+export type RuntimeTrace = z.infer<typeof runtimeTraceSchema>
 export const historyRuntimeEvidenceSchema = z.strictObject({
   readBudget: z.strictObject({ consumedBytes: z.int().nonnegative(), truncated: z.boolean(), exhausted: z.boolean(), records: z.array(historyReadRecordSchema) }),
   acceptedOutputs: z.array(z.strictObject({ sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, phase: z.enum(["discover", "verify", "recheck"]), candidateIds: z.array(z.string()), callId: z.string(), text: z.string().max(256 * 1024) })).max(24),
@@ -174,6 +198,7 @@ export const historyRuntimeEvidenceSchema = z.strictObject({
   breakerEventsCapped: z.boolean(),
   breakerPolicy: z.strictObject({ failureThreshold: z.literal(3), failureWindowMs: z.literal(30_000), cooldownMs: z.literal(30_000) }).nullable(),
   breakerEvents: z.array(z.strictObject({ route: z.strictObject({ provider: z.string(), endpoint: z.string(), model: z.string() }), at: z.iso.datetime({ offset: true }), kind: z.enum(["failure", "opened", "denied", "probe", "closed", "probe-released"]), sessionId: z.string(), requestSequence: z.int().positive().nullable(), failureClass: z.enum(["rate-limit", "timeout", "transport", "server-error", "auth", "quota", "invalid-request", "content-filter", "other"]).nullable(), cooldownUntil: z.int().nonnegative().nullable() })).max(256),
+  traces: z.array(runtimeTraceSchema).max(256).optional(),
 })
 export const historyCandidateOccurrenceSchema = z.strictObject({ occurrenceId: identifierSchema, canonicalId: identifierSchema, modelId: identifierSchema, candidate: historyCandidateSchema })
 

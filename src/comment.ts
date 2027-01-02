@@ -72,7 +72,7 @@ export function canRebuildOwnedComment(body: string, identity: PullRequestIdenti
   if (bytes.byteLength > STATE_BYTE_LIMIT || bytes.toString("base64") !== encoded) return false
   try {
     const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
-    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 4 || !("identity" in value)) return false
+    if (typeof value !== "object" || value === null || !("schemaVersion" in value) || value.schemaVersion !== 5 || !("identity" in value)) return false
     return canonicalJson(value.identity) === canonicalJson(identity)
   } catch { return true }
 }

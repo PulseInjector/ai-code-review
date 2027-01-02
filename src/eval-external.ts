@@ -1,6 +1,11 @@
+import { tmpdir } from "node:os"
+import { boundCoverageForPublication } from "./pr-review"
+import { checkCitationSourceBytes } from "./phase-validation"
+import type { ReviewRun } from "./review"
+import { aggregateDiagnostics } from "./eval-trace"
 import { z } from "zod"
 import { constants } from "node:fs"
-import { open, mkdir, readFile, writeFile, rename, rm, lstat, realpath } from "node:fs/promises"
+import { open, mkdir, mkdtemp, readFile, writeFile, rename, rm, lstat, realpath } from "node:fs/promises"
 import { dirname, join, resolve, relative } from "node:path"
 import { gunzipSync } from "node:zlib"
 import { createHash } from "node:crypto"
@@ -568,6 +573,8 @@ export function partitionExternalOccurrences(observation: Observation) {
     if (!ids.has(id) || population.has(id)) throw new Error("contradictory external candidate partition")
     population.set(id, stage)
   }
+  const suppressedByFailure = observation.status === "failed" || observation.status === "budget-truncated" && observation.displayedIds.length === 0
+  if (suppressedByFailure && (observation.displayedIds.length || observation.cappedIds.length || observation.duplicateIds.length)) throw new Error("failed external observation cannot publish keeps")
   for (const [members, stage] of [[observation.displayedIds, "displayed"], [observation.cappedIds, "publication-cap"], [observation.duplicateIds, "display-dedup"]] as const) {
     for (const id of members) {
       if (verification.get(id) !== "keep") throw new Error("publication requires an explicit keep verification")
@@ -580,7 +587,11 @@ export function partitionExternalOccurrences(observation: Observation) {
   }
   for (const candidate of observation.candidates) if (!population.has(candidate.id)) {
     const decision = verification.get(candidate.id)
-    if (decision === "keep") throw new Error("kept external candidate lacks publication disposition")
+    if (decision === "keep") {
+      if (!suppressedByFailure) throw new Error("kept external candidate lacks publication disposition")
+      assign(candidate.id, "suppressed-by-failure")
+      continue
+    }
     if (decision === undefined && observation.status === "complete") throw new Error("complete external candidate lacks verification")
     assign(candidate.id, decision === "reject" ? "verification-reject" : "verification-unknown")
   }
@@ -678,5 +689,55 @@ export function externalDiagnostics(input: { batch: FrozenBatch; observations: r
     }
     return { observationId: observation.observationId, strict: assign(0), tolerant: assign(input.snapshot.tolerantDistance) }
   })
-  return { schemaVersion: 1, binding: externalSnapshotBinding(input.snapshot), mapping: mappingDiagnostics(input.snapshot), pooled: { strict: pooled(false), tolerant: pooled(true) }, assignments }
+  const observed = new Map(input.observations.map(observation => [observation.observationId, observation]))
+  const execution = aggregateDiagnostics(input.batch.schedule.map(slot => observed.get(slot.observationId)))
+  return { schemaVersion: 3, binding: externalSnapshotBinding(input.snapshot), mapping: mappingDiagnostics(input.snapshot), execution, pooled: { strict: pooled(false), tolerant: pooled(true) }, assignments }
+}
+
+export function simulateExternalPublication(run: ReviewRun): boolean {
+  const { result } = run.artifacts
+  if (result.status !== "complete" && result.status !== "partial") return false
+  if (boundCoverageForPublication(result.coverage).truncated) return false
+  const candidates = new Map((run.discovery?.candidates ?? run.failure?.candidates ?? []).map(candidate => [candidate.id, candidate]))
+  const kept = [...result.issues]
+  for (const verification of run.discovery?.verifications ?? run.failure?.verifications ?? []) {
+    if (verification.decision !== "keep") continue
+    const candidate = candidates.get(verification.candidateId)
+    if (!candidate) return false
+    kept.push({ candidate, verification })
+  }
+  if (kept.some(({ candidate, verification }) => candidate.externalCitations?.length || verification.externalEvidence?.length)) return false
+  const files = new Map(run.context.files.filter(file => file.included).map(file => [JSON.stringify([file.side, file.path]), file]))
+  const refs = kept.flatMap(({ candidate, verification }) => [candidate.changeLocation, ...candidate.citations, ...verification.evidence])
+  const sources = refs.map(({ side, path }) => files.get(JSON.stringify([side, path])))
+  if (sources.some(source => source === undefined)) return false
+  try {
+    checkCitationSourceBytes(sources.flatMap(source => source ? [source] : []), result.snapshot)
+    return true
+  } catch { return false }
+}
+
+export async function validateExternalCorpus(paths: { swr: string; aacr: string }) {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "external-corpus-"))
+  try {
+    const verify = async (path: string, source: ExternalSnapshot["source"], expected: number) => {
+      const snapshot = await readExternalSnapshot(path)
+      const pin = DATASET_PINS.find(candidate => candidate.source === source)!
+      const expectedCases = SOURCE_RECEIPTS.filter(receipt => receipt.datasetPinDigest === hashJson(pin)).map(receipt => receipt.caseId).sort()
+      if (snapshot.source !== source || snapshot.provenance.kind !== "official-authenticated" || snapshot.tolerantDistance !== 3 || expectedCases.length !== expected ||
+        canonicalJson(snapshot.cases.map(entry => entry.caseId).sort()) !== canonicalJson(expectedCases)) throw new Error("external corpus differs from the pinned " + source + " membership")
+      const failures = []
+      for (const entry of snapshot.cases) {
+        const directory = join(scratch, entry.caseId)
+        try {
+          if (entry.roots.some(root => root.root.locationState !== "resolved")) throw new Error("unresolved locator")
+          await prepareExternalCase(path, entry, directory)
+        } catch (error) { failures.push({ caseId: entry.caseId, reason: error instanceof Error ? error.message : "invalid material" }) }
+        finally { await rm(directory, { recursive: true, force: true }) }
+      }
+      return { source, digest: snapshot.digest, selectedCaseIds: expectedCases, ready: expected - failures.length, failures }
+    }
+    const swr = await verify(paths.swr, "swr-bench", 8), aacr = await verify(paths.aacr, "aacr-bench-v2", 7)
+    return { ready: swr.failures.length + aacr.failures.length === 0, swr, aacr }
+  } finally { await rm(scratch, { recursive: true, force: true }) }
 }

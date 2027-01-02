@@ -10,12 +10,14 @@ import { emptyReadBudget, workerInputSchema } from "./runtime/contracts"
 import { reviewResultSchema } from "./contracts"
 import { reviewResultFileSchema } from "./handoff"
 import { serializeWorkerInput } from "./runtime/worker-process"
+import { createBudget, systemClock } from "./budget"
 
 test("Arm A runs only discovery with shared review reservations and cannot be a handoff", async () => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "engine-observation-"))
   try {
     const repo = join(scratch, "repo"), commits = await createJavaReviewRepository(repo)
-    const result = await executeReview({ purpose: "eval-discovery-observation", input: { repo, base: commits.baseSha, head: commits.defectSha, out: join(scratch, "observation") }, experiment: { batchId: crypto.randomUUID(), observationId: "a".repeat(64) }, options: { model: () => ({ routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://localhost/v1", REVIEW_MODEL_ID: "test" } }), apiKey: "{{SECRET_pbcgkz3w}}" }), runWorker: async (options) => {
+    const budget = createBudget({ ...systemClock, monotonicMs: () => 0 }, 600_000)
+    const result = await executeReview({ purpose: "eval-discovery-observation", input: { repo, base: commits.baseSha, head: commits.defectSha, out: join(scratch, "observation") }, experiment: { batchId: crypto.randomUUID(), observationId: "a".repeat(64) }, options: { timing: { kind: "shared", budget }, model: () => ({ routing: resolveModelRouting({ env: { REVIEW_MODEL_PROVIDER_ID: "test", REVIEW_MODEL_BASE_URL: "http://localhost/v1", REVIEW_MODEL_ID: "test" } }), apiKey: "{{SECRET_pbcgkz3w}}" }), runWorker: async (options) => {
       expect(options.prompts.map(({ name }) => name)).toEqual(["discover"])
       expect(options.purpose).toBe("eval-discovery-observation")
       const wire = JSON.parse(serializeWorkerInput(options, options.phaseDeadlines!))

@@ -1,3 +1,4 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
 import { claimAcceptance, reserveAcceptance } from "./eval-acceptance"
 import { type DiscoveryPolicy } from "./orchestration"
 import { lookupModelPrice } from "./model-routing"
@@ -14,8 +15,11 @@ import { loadModelConfiguration } from "./runtime/worker-process"
 import { historyUsageSchema } from "./history-wire"
 import { hashProductSources, hashPromptTemplates, hashEvaluationRegistry } from "./product-identity"
 import { redactFloor } from "./redact"
-import { selectDisplayCandidates } from "./contracts"
+import { deriveKeepPublication, selectDisplayCandidates } from "./contracts"
 import { executeReview } from "./review-engine"
+import { aggregateDiagnostics } from "./eval-trace"
+import { type ContextManifest } from "./context"
+import { type RuntimeResult } from "./runtime/contracts"
 import { compareMetrics, computeMetrics, mdePreflight, renderMetricSummary } from "./eval-metrics"
 import {
   evalConfigSchema,
@@ -37,7 +41,7 @@ import {
 } from "./eval-contracts"
 import { acceptanceExposure, observationRechecks, resolveJudgements, sealInternalEvaluation } from "./eval-internal"
 import { readFollowUpTasks } from "./eval-follow-up"
-import { externalReplayBundle, externalSnapshotBinding, externalReplayEvents, loadExternalReplayEvents, externalDiagnostics, externalEvidence, externalMetricsExportSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, type ExternalReplayBundle } from "./eval-external"
+import { externalReplayBundle, externalSnapshotBinding, externalReplayEvents, loadExternalReplayEvents, externalDiagnostics, externalEvidence, externalMetricsExportSchema, importExternalSnapshot, prepareExternalCase, readExternalSnapshot, sealExternalEvaluation, simulateExternalPublication, partitionExternalOccurrences, type ExternalReplayBundle } from "./eval-external"
 const metricsFor = (
   batch: FrozenBatch,
   observations: readonly Observation[],
@@ -194,7 +198,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
   )
   const projectedBatchFrameBytes = validateBatchFrameSize(
     frozenBatchSchema.parse({
-      schemaVersion: 4,
+      schemaVersion: 6,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -218,7 +222,7 @@ export async function preflightEvaluation(input: EvaluationInput, env: NodeJS.Pr
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: input.suite === "acceptance" ? "0".repeat(64) : null,
-        budgetPolicy: "segment-3-budget-v1",
+        budgetPolicy: BUDGET_POLICY_VERSION,
         acceptance: input.suite === "acceptance" ? "first-observation" : "not-applicable"
       }
     })
@@ -360,6 +364,9 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
       ? ["--suite", "--config", "--out", "--family", "--case", "--reservation"]
       : sub === "reserve" ? ["--suite","--config","--slots"]
       : sub === "import" ? ["--source", "--input", "--repos", "--out"]
+      : sub === "validate-corpus" ? ["--swr", "--aacr"]
+      : sub === "service-context" ? ["--manifest", "--log", "--adjudications", "--out"]
+      : sub === "freeze-service-context" ? ["--split", "--config", "--out"]
       : sub === "external" ? ["--snapshot", "--config", "--out", "--case", "--limit"]
       : sub === "pending"
         ? ["--batch", "--blind"]
@@ -387,6 +394,26 @@ export async function executeEvalCommand(args: readonly string[], env: NodeJS.Pr
     const value = values.get(key)
     if (!value) throw new Error(`missing ${key}`)
     return value
+  }
+  if (sub === "validate-corpus") {
+    const { validateExternalCorpus } = await import("./eval-external")
+    const report = await validateExternalCorpus({ swr: required("--swr"), aacr: required("--aacr") })
+    return { ...report, exitCode: report.ready ? 0 : 1 }
+  }
+  if (sub === "freeze-service-context") {
+    const { freezePairedManifest } = await import("./eval-service-context")
+    const manifest = await freezePairedManifest({ split: z.enum(["development", "holdout"]).parse(required("--split")),
+      configPath: required("--config"), out: required("--out") }, env)
+    return { manifestDigest: manifest.digest, scheduled: manifest.schedule.length, exitCode: 0 }
+  }
+  if (sub === "service-context") {
+    const { replayPairedReport, runServiceContextEvaluation } = await import("./eval-service-context")
+    const manifestPath = required("--manifest"), log = values.get("--log"), adjudications = values.get("--adjudications")
+    if (adjudications && !log) throw new Error("--adjudications requires --log")
+    const report = log ? await replayPairedReport(manifestPath, log, adjudications) : await runServiceContextEvaluation({ manifestPath, out: required("--out") }, { env })
+    const out = values.get("--out")
+    if (log && out) await writeFile(resolve(out), canonicalJson(report) + "\n", { flag: "wx", mode: 0o600 })
+    return { ...report, exitCode: report.complete === report.scheduled ? 0 : 1 }
   }
   if (sub === "import") {
     const result = await importExternalSnapshot({ source: required("--source"), input: required("--input"), ...(values.has("--repos") ? { repos: required("--repos") } : {}), out: required("--out") })
@@ -461,6 +488,29 @@ function validateJudgements(input: { batch: FrozenBatch; observations: Observati
   }
   metricsFor(input.batch, input.observations, input.judgements)
 }
+function observationDiagnostics(input: { context?: ContextManifest; runtime?: RuntimeResult | null; inlinePatchShare?: number | null; accepted?: boolean; nonempty?: boolean; simulatedPublicationAdmitted?: boolean } = {}): Observation["diagnostics"] {
+  const { context, runtime } = input
+  const omittedPathsByReason: Record<string, number> = {}
+  for (const { reason } of context?.coverage.incompletePaths ?? []) omittedPathsByReason[reason] = (omittedPathsByReason[reason] ?? 0) + 1
+  const ledger = runtime?.requests.records
+  return {
+    repoFileCount: context?.files.filter(file => file.side === "head").length ?? null,
+    admittedSnapshotBytes: context?.files.reduce((total, file) => total + (file.included ? file.bytes : 0), 0) ?? null,
+    omittedPathsByReason, inlinePatchShare: input.inlinePatchShare ?? null,
+    sessions: (runtime?.sessions ?? []).slice(0, 24).map(session => ({
+      phase: session.name.startsWith("verify") ? "verify" : session.name.startsWith("recheck-") ? "recheck" : "discover",
+      promptBytes: session.reviewTrace?.promptBytes ?? null, toolRounds: session.reviewTrace?.toolRounds ?? null, checkpointTriggered: session.reviewTrace?.checkpointTriggered ?? false,
+      submitOnlyTriggered: session.reviewTrace?.submitOnlyTriggered ?? false, firstSubmissionRound: session.reviewTrace?.firstSubmissionRound ?? null,
+      submissionRejections: session.reviewTrace?.submissionRejections ?? null, phaseDurationMs: session.durationMs ?? null,
+    })),
+    duplicateCallsBlocked: runtime?.readBudget.records.filter(record => record.repeated).length ?? null,
+    logicalCalls: ledger ? new Set(ledger.flatMap(record => record.logicalCall === undefined ? [] : [record.logicalCall])).size : null,
+    wireAttempts: ledger?.length ?? null,
+    discoverySubmissionState: !input.accepted ? "failed" : input.nonempty ? "nonempty" : "empty",
+    simulatedPublicationAdmitted: input.simulatedPublicationAdmitted ?? false,
+  }
+}
+
 export function evaluationViews(data: { batch: FrozenBatch; observations: Observation[]; judgements: Judgement[]; externalSnapshot?: ExternalReplayBundle | null }) {
   if (data.batch.evidenceClass === "automated-locator-proxy") {
     const snapshot = data.externalSnapshot
@@ -479,6 +529,7 @@ export function evaluationViews(data: { batch: FrozenBatch; observations: Observ
     } }
   }
   const metrics = metricsFor(data.batch, data.observations, data.judgements)
+  const observed = new Map(data.observations.map(row => [row.observationId, row]))
   const byArm = Object.fromEntries(
     [...new Set(data.batch.schedule.map(({ arm }) => arm))].map((arm) => [
       arm,
@@ -491,6 +542,7 @@ export function evaluationViews(data: { batch: FrozenBatch; observations: Observ
       "batch.json": data.batch,
       "cases.jsonl": data.observations.map(canonicalJson).join("\n") + (data.observations.length ? "\n" : ""),
       "judgements.jsonl": data.judgements.map(canonicalJson).join("\n") + (data.judgements.length ? "\n" : ""),
+      "diagnostics.json": aggregateDiagnostics(data.batch.schedule.map(slot => observed.get(slot.observationId))),
       "metrics.json": evaluationMetricsExportSchema.parse({ ...metrics, byArm, controlB: compareControlB(data.batch, data.observations, data.judgements) }),
       "summary.md":
         renderMetricSummary(metrics) +
@@ -673,10 +725,10 @@ export async function runExternalEvaluation(
   })
   const schedule = definitions.flatMap(c => Array.from({ length: config.repeats }, (_, index) => ({ observationId: hashJson({ batchId, caseId: c.caseId, repeat: index + 1, arm }), caseId: c.caseId, repeat: index + 1, arm, tasks: ["discovery" as const] })))
   const batch = frozenBatchSchema.parse({
-    schemaVersion: 4, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
+    schemaVersion: 6, evidenceClass: "automated-locator-proxy", adapterVersion: snapshot.source === "swr-bench" ? "swr-bench-v2" : "aacr-bench-v2-v2", matcherVersion: snapshot.matcherVersion,
     batchId, at, suite: `${snapshot.provenance.kind === "local-unverified" ? "external-local" : "external"}:${snapshot.source}`, viewsDirectory: out, truthDigest: hashJson(binding), config, configDigest, prices,
     cases: definitions, schedule,
-    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: "segment-3-budget-v1", acceptance: "not-applicable" }
+    provenance: { gitRevision: git("rev-parse", "HEAD"), dirtyWorktree: git("status", "--porcelain").length > 0, programDigest, promptDigests: { discovery: prompts.discoverPrompt, verification: prompts.verifyPrompt }, routing: connection.routing, registryDigest: hashJson(registry), registeredVariants: registry.variants, registeredConfigs: registry.configs, exposureReceipt: null, budgetPolicy: BUDGET_POLICY_VERSION, acceptance: "not-applicable" }
   })
   await mkdir(out, { mode: 0o700 })
   await mkdir(join(out, "execution"), { mode: 0o700 })
@@ -693,7 +745,8 @@ export async function runExternalEvaluation(
       await journal.append({ kind: "observation-intent", batchId, observationId: slot.observationId, at: new Date().toISOString() })
       let status: Observation["status"] = "failed", failureCode: string | null = "execution-failed"
       let candidates: Observation["candidates"] = [], verifications: Observation["verifications"] = [], displayedIds: string[] = [], duplicateIds: string[] = [], cappedIds: string[] = [], candidateCap: Observation["candidateCap"] = []
-      let usage: Observation["usage"] = { kind: "unknown", reason: "execution did not settle" }, wallMs = 0, sessionWorkMs = 0, evidence: z.infer<typeof z.json> = { externalSnapshot: binding, failure: sourceCase.preparation.kind === "failed" ? sourceCase.preparation.reason : "execution failed before validated evidence" }
+      let usage: Observation["usage"] = { kind: "unknown", reason: "execution did not settle" }, wallMs = 0, sessionWorkMs = 0, traces: NonNullable<Observation["traces"]> = [], evidence: z.infer<typeof z.json> = { externalSnapshot: binding, failure: sourceCase.preparation.kind === "failed" ? sourceCase.preparation.reason : "execution failed before validated evidence" }
+      let diagnostics = observationDiagnostics()
       try {
         const repository = prepared.get(slot.caseId)
         if (!repository) throw new Error("source archive unavailable")
@@ -704,19 +757,29 @@ export async function runExternalEvaluation(
         const merge = run.discovery?.merge ?? run.failure?.merge
         candidateCap = merge?.dispositions.flatMap(d => d.kind === "candidate-cap" ? [d.candidate] : []) ?? []
         displayedIds = result.issues.map(i => i.candidate.id)
-        duplicateIds = run.discovery?.duplicateCandidateIds ?? []
-        cappedIds = run.discovery?.unreportedCandidateIds ?? []
+        if (result.status === "complete" || result.status === "partial") {
+          const publication = deriveKeepPublication(candidates, verifications)
+          duplicateIds = publication.duplicateCandidateIds
+          cappedIds = publication.unpublishedCandidateIds
+        }
         status = result.status; failureCode = run.failure?.failure.code ?? null; usage = result.usage
         wallMs = result.durationMs; sessionWorkMs = run.discovery?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? run.failure?.runtime?.sessions.reduce((n, s) => n + (s.durationMs ?? 0), 0) ?? 0
-        evidence = json({ externalSnapshot: binding, "coverage.json": { incompletePaths: result.coverage.incompletePaths, excludedPaths: result.coverage.excludedPaths }, "versions.json": { program: result.versions.program, discoverPrompt: result.versions.discoverPrompt, verifyPrompt: result.versions.verifyPrompt }, resultDigest: hashJson(result), snapshot: run.context.snapshot, sessions: (run.discovery?.runtime?.sessions ?? run.failure?.runtime?.sessions ?? []).map(session => ({ ...session, modelId: session.modelId ?? "unknown" })) })
+        const runtime = run.discovery?.runtime ?? run.failure?.runtime
+        traces = runtime?.traces ?? []
+        diagnostics = observationDiagnostics({ context: run.context, runtime, inlinePatchShare: run.inlinePatchShare,
+          accepted: Boolean(run.discovery || run.failure && run.failure.checkpoint.kind !== "none"), nonempty: candidates.length + candidateCap.length > 0,
+          simulatedPublicationAdmitted: simulateExternalPublication(run),
+        })
+        evidence = json({ externalSnapshot: binding, "coverage.json": { incompletePaths: result.coverage.incompletePaths, excludedPaths: result.coverage.excludedPaths }, "versions.json": { program: result.versions.program, discoverPrompt: result.versions.discoverPrompt, verifyPrompt: result.versions.verifyPrompt }, resultDigest: hashJson(result), snapshot: run.context.snapshot, sessions: (run.discovery?.runtime?.sessions ?? run.failure?.runtime?.sessions ?? []).map(session => ({ ...session, modelId: session.modelId ?? "unknown" })), traces })
       } catch (error) {
         failureCode = "external-preparation-or-execution-failed"
         evidence = { externalSnapshot: binding, failure: error instanceof Error ? error.message : "external execution failed" }
         wallMs = Date.now() - started
       }
-      const body = observationBodySchema.parse(clean({ schemaVersion: 2, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, rechecks: [] }, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
+      const body = observationBodySchema.parse(clean({ schemaVersion: 4, batchId, observationId: slot.observationId, at: new Date().toISOString(), physicalRunId: runId, status, failureCode, candidates, verifications, displayedIds, duplicateIds, cappedIds, candidateCap, candidateDigest: hashJson(candidates), wallMs, sessionWorkMs, stages: [], usage, physicalUsage: usage, evidence, traces, diagnostics, rechecks: [] }, [connection.apiKey, env.GITHUB_TOKEN ?? ""]))
       body.candidateDigest = hashJson(body.candidates)
       const observation = observationSchema.parse({ ...body, digest: hashJson(body) })
+      partitionExternalOccurrences(observation)
       await journal.append({ kind: "observation-finished", observation: json(observation) })
       observations.push(observation)
       deps.progress?.({ caseId: slot.caseId, repeat: slot.repeat, status })
@@ -845,7 +908,7 @@ export async function runEvaluation(
     const definitions = new Map(expandedSchedule.map(({observationId:_id,repeat:_repeat,arm:_arm,tasks:_tasks,...definition}) => [definition.caseId,definition]))
     const schedule = expandedSchedule.map(({observationId,caseId,repeat,arm,tasks}) => ({observationId,caseId,repeat,arm,tasks}))
     const batch = frozenBatchSchema.parse({
-      schemaVersion: 4,
+      schemaVersion: 6,
       evidenceClass: "human-adjudicated",
       adapterVersion: "internal-v2",
       matcherVersion: "human-dag-v2",
@@ -872,7 +935,7 @@ export async function runEvaluation(
         registeredVariants: registry.variants,
         registeredConfigs: registry.configs,
         exposureReceipt: exposure.exposureReceipt,
-        budgetPolicy: "segment-3-budget-v1",
+        budgetPolicy: BUDGET_POLICY_VERSION,
         acceptance: exposure.acceptance
       }
     })
@@ -924,7 +987,7 @@ export async function runEvaluation(
           const evidence = outcome.evidence,
             selection = selectDisplayCandidates(evidence.candidates)
           body = {
-            schemaVersion: 2,
+            schemaVersion: 4,
             batchId,
             observationId: slot.observationId,
             at: new Date().toISOString(),
@@ -945,6 +1008,9 @@ export async function runEvaluation(
             usage: evidence.usage,
             physicalUsage: evidence.usage,
             evidence: json({...evidence,sessions:evidence.runtime?.sessions ?? [],"versions.json":{program:evidence.versions.program,discoverPrompt:evidence.versions.discovery,verifyPrompt:evidence.versions.verification}}),
+            traces: evidence.runtime?.traces ?? [],
+            diagnostics: observationDiagnostics({ context: evidence.context, runtime: evidence.runtime, inlinePatchShare: evidence.inlinePatchShare,
+              accepted: evidence.runtime?.sessions.some(session => session.name.startsWith("discover") && (session.status === "complete" || session.salvage?.kind === "accepted")), nonempty: evidence.candidates.length > 0 }),
             rechecks: []
           }
         } else {
@@ -965,6 +1031,7 @@ export async function runEvaluation(
             "verification-timeout",
             "read-budget",
             "request-budget",
+            "step-budget-exhausted",
             "prepare-timeout"
           ].includes(run.failure?.failure.code ?? "")
           const replay = Object.fromEntries(
@@ -975,7 +1042,7 @@ export async function runEvaluation(
             )
           )
           body = {
-            schemaVersion: 2,
+            schemaVersion: 4,
             batchId,
             observationId: slot.observationId,
             at: new Date().toISOString(),
@@ -1007,6 +1074,9 @@ export async function runEvaluation(
               submissions: runtime?.submissions ?? [],
               requests: runtime?.requests ?? null
             }),
+            traces: runtime?.traces ?? [],
+            diagnostics: observationDiagnostics({ context: run.context, runtime, inlinePatchShare: run.inlinePatchShare,
+              accepted: Boolean(run.discovery || run.failure && run.failure.checkpoint.kind !== "none"), nonempty: candidates.length > 0 }),
             rechecks: []
           }
           if (config.experiment === "control-a-paired") paired.set(pairKey, body)
@@ -1069,7 +1139,7 @@ export async function runEvaluation(
         }
       } catch (error) {
         body = {
-          schemaVersion: 2,
+          schemaVersion: 4,
           batchId,
           observationId: slot.observationId,
           at: new Date().toISOString(),
@@ -1089,6 +1159,8 @@ export async function runEvaluation(
           usage: { kind: "unknown", reason: "execution failed before settled evidence" },
           physicalUsage: { kind: "unknown", reason: "execution failed before settled evidence" },
           evidence: { failure: error instanceof Error ? error.message : "execution failed" },
+          traces: [],
+          diagnostics: observationDiagnostics(),
           rechecks: observationRechecks(slot, [])
         }
         if (config.experiment === "control-a-paired") paired.set(pairKey, body)

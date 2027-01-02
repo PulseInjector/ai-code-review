@@ -9,6 +9,8 @@
 
 The project uses the pinned OpenCode SDK and its embedded host API. A separately installed OpenCode CLI is not required.
 
+Discovery prompts are limited to 65,536 UTF-8 bytes, including specialist instructions. Numbered patches are inlined up to 40,960 bytes, and oversized patches use read pointers. Verification uses a 24,576-byte base prompt and allows at most 262,144 bytes after candidate substitution. Tool reads default to 200 lines and allow up to 250, and grep and glob each allow up to 100 results. Exact repeats can return pointers to prior complete output and still count toward the read allowance.
+
 The review runtime disables model HTTP redirects, optional title generation,
 and background compaction. A logical model call can make at most three wire
 attempts. Only transient failures can retry. Retries wait 1,000 ms and
@@ -28,6 +30,23 @@ session settles successfully. Response headers never close it. Cancellation of
 the probe's session, request, or body reopens the route with a fresh cooldown.
 Open routes reject sends without consuming a wire attempt. Other CLI processes
 start with independent closed breakers.
+
+Budget policy `segment-9-budget-v1` reserves one closing turn per session.
+
+| Phase | Maximum turns | Evidence checkpoint after round | Submission-only turns |
+| --- | ---: | ---: | ---: |
+| Discovery, including specialist roles | 16 | 3 | 12–15 |
+| Verification and recheck | 12 | 3 | 8–11 |
+| Trivial discovery | 8 | 2 | 5–7 |
+
+When the phase has less than twice the effective send-admission window left,
+the reviewer narrows to the active submission tool early. The session trace
+records the reason for narrowing, the first submission round, and rejected
+submissions, including malformed arguments. Request telemetry records the
+provider's `[DONE]` timestamp and physical stream EOF separately. When the step
+limit ends without a valid submission, the session reports
+`step-budget-exhausted`. Finished verification batches can still contribute to
+a partial result.
 
 Validated structured output is saved at acceptance. A phase timeout can retain
 that output for remaining verification or a partial report. The session remains
@@ -150,9 +169,9 @@ bun run review -- --repo /path/to/repo --base <revision> --head <revision> --out
 
 `--repo` defaults to the current directory, and `--head` defaults to `HEAD`. `--base` is required. Omitted `--out` allocates a new private path under `<history-root>/runs/<YYYYMMDDTHHMMSSZ>-<shortRunId>`. The managed parent uses `0700`, rejects symlinks, and stays outside Git checkouts. An explicit output path keeps the existing new-directory and parent-directory requirements.
 
-The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 8 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
+The output directory must be new, with an existing parent outside the target repository. The command resolves both revisions and their merge base to commit SHAs, writes `manifest.json`, and places text snapshots and numbered per-change patches under `material/`. The JSON result records verified issues, coverage, stage errors, usage, duration, and configuration and prompt hashes. `report.md` summarizes findings with fixed-snapshot code evidence. `manifest.json` records every tracked file, rename and deletion status, included paths, policy exclusions, incomplete paths and reasons, and the preparation status. The limits in `review.config.json` are 50 changed text files, 256 KiB of patches, and 32 MiB of snapshot text. Policy exclusions and exhausted limits have separate records. Exclusions alone permit completion. Unavailable changed material or a size-limited supporting file makes preparation `partial`. Base `review.config.json` can declare a `migrationRoots` array of relative paths; those roots override noise rules. Head edits cannot change these roots.
 
-PR reviews also record the selected discovery range, review fingerprint, fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
+PR reviews also record the selected discovery range, review fingerprint (version 4), fallback conditions, and the source SHA for each patch. The fingerprint covers product source, SDK, provider, the normalized credential-free endpoint, model ID, prompt templates, the base `REVIEW.md` digest, effective limits, and a versioned budget policy. Incremental discovery requires a complete checkpoint with matching base, merge base, and fingerprint. Its head must be available and an ancestor of the frozen head. Otherwise, discovery uses the full merge-base range. Required finding paths are included from the current head within the snapshot limit. A missing required file makes preparation partial.
 
 The source checkout is never used as the material directory. `REVIEW.md`, when present, is read from the fixed base commit as an explicitly sourced instruction in the manifest. Target `AGENTS.md`, runtime configuration directories, secrets, binary files, and symbolic links are not copied into searchable material.
 
@@ -191,6 +210,56 @@ fixed snapshot without incremental checkpoints or due rechecks. Classification,
 including skip or incomplete material, exits `0`; input and transport errors
 exit `1`.
 
+### Pin service context
+
+Commit `.review/service-context.json` to the target base branch to supply
+cross-service contracts and call edges to local and PR reviews. The packer
+works offline. Each source points to a regular file in a local Git repository
+at a full commit SHA. A spec's `repo` paths are relative to the spec file
+when they are not absolute.
+
+```json
+{
+  "schemaVersion": 1,
+  "service": "billing",
+  "sources": [
+    {
+      "sourceId": "orders-api",
+      "service": "orders",
+      "repository": "example/orders",
+      "repo": "../orders",
+      "commitSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "path": "api/orders.yaml"
+    }
+  ],
+  "contracts": [{ "id": "orders-response", "sourceId": "orders-api", "startLine": 1, "endLine": 8 }],
+  "edges": [{ "id": "billing-orders", "from": "billing", "to": "orders", "sourceId": "orders-api", "startLine": 1, "endLine": 8 }]
+}
+```
+
+```sh
+mkdir -p .review
+bun run context:pack --spec service-context-spec.json --out .review/service-context.json
+bun run context:pack --spec service-context-spec.json --check .review/service-context.json
+```
+
+The packer writes canonical bytes for up to 32 sources, 32 KiB per UTF-8
+source, and 128 combined contracts and edges. The complete bundle is limited
+to 256 KiB. Line ranges are inclusive and start at 1. `--check` exits `1`
+if the file differs from freshly packed bytes.
+
+Review preparation uses the selected base commit as the trust root. A malformed
+base bundle stops preparation. A head change to the bundle is excluded from
+review material. A changed base bundle invalidates the earlier checkpoint.
+Planning reports the bundle digest and source count. The worker reads the
+pinned files under `material/contracts/` and cites them alongside local code.
+The publisher verifies the cited line digests against the same base commit.
+Shared handoffs carry citation digests, and shared replay exports omit the
+contract directory and model artifacts that may quote it. Comment state keeps
+the bundle digest and source IDs for retained findings. If that bundle changes
+or disappears, a recheck can close an affected finding only with current local
+evidence that independently proves the integration code was removed.
+
 ### Trace a failed or partial review
 
 Keep the run directory; do not rerun into the same output path. Start with `result.json` and check `status`, `stageErrors`, and `coverage`. Exit code `0` covers `partial` and `skipped` too, so it does not prove a complete review.
@@ -223,7 +292,7 @@ bun run history -- prune
 bun run history -- prune --older-than 90d --max-size 200MB --keep-min 20 --apply
 ```
 
-Telemetry reads current frame version 2 without repair or pruning. JSON is the
+Telemetry reads current frame version 4 without repair or pruning. JSON is the
 default; `--format text` selects text. `--since` accepts an ISO calendar date
 (inclusive midnight UTC) or a timestamp with an explicit offset. The summary
 groups terminal states, exclusion and incomplete reasons, known token subtotals
@@ -236,7 +305,9 @@ completed runs.
 
 `history prune` previews deletions by default. It deletes eligible whole review
 shards only when `--apply` is present, preserving the newest `keep-min` sealed
-shards and recent active writers. Evaluation journals are pinned separately.
+shards and recent active writers. Current evaluation journals live under
+`journals/eval-v4/`. Acceptance exposure reservations retain their existing
+location and digests.
 History survives deletion of a review's output directory. A successful review
 whose history cannot be committed exits `1` and reports `history.kind: failed`.
 
@@ -292,7 +363,8 @@ batch execution. Each event is at most 1 MiB. The bundle contains selected
 case projections, provenance commitments, frozen limits and mapping policy;
 it contains no source archive paths or bytes, raw annotations, or license text.
 Canonical exports are `batch.json`, `cases.jsonl`, `judgements.jsonl`,
-`metrics.json`, and `summary.md`. External exports additionally include
+`metrics.json`, and `summary.md`. Internal reports include `diagnostics.json`.
+External exports also include
 `normalized-cases.jsonl`, `external-snapshot.json`, and
 `external-diagnostics.json`. External `judgements.jsonl` is empty. Execution
 outputs live under `execution/`. Runs read their committed journal and use the
@@ -314,8 +386,8 @@ under identical model routes and budgets. Configurations preregister the primary
 quality endpoint, exact margins, material savings, latency tails, resampling
 seed, and statistical scope. Monolithic remains the product default until the
 evidence passes. Metrics v4 reports the four quality axes, the Claim Ledger,
-and End-to-End and Per-Protocol results. Config version 3, batch version 4,
-observation version 2, price version 2, catalog version 2, and truth version 2
+and End-to-End and Per-Protocol results. Config version 3, batch version 6,
+observation version 4, price version 2, catalog version 3, and truth version 3
 reject earlier formats. Comparison reports use `comparisonSchemaVersion: 1`.
 
 `evals/registry.json` freezes evaluation sources and allowed treatment variants.
@@ -407,10 +479,10 @@ All eight have distinct later SHAs and still fail their Java behavioral oracle.
 Prior IDs depend only on prior-visible fields. The current development truth
 also includes the independently proven overflow defect on `dev-computed:fix`.
 
-Batch version 4 stores case definitions once in `cases`; schedule slots retain
+Batch version 6 stores case definitions once in `cases`. Schedule slots retain
 only observation ID, case ID, repeat, arm, and tasks. Preflight sizes the projected
 frame with 4096 bytes reserved for its envelope before the unchanged 4 MiB
-frame-2 limit. Core contracts carry leakage groups, unresolved root locations,
+frame limit. Core contracts carry leakage groups, unresolved root locations,
 strict and tolerant dispositions, separate mapping coverage, and nullable proxy
 metrics. Proxy End-to-End retains unresolved roots and failed slots;
 Per-Protocol uses completed attempts and resolved locations only. Execution
@@ -418,7 +490,7 @@ coverage and mapping coverage have independent preregistered thresholds.
 
 `metrics.json` is validated by `evaluationMetricsExportSchema`, including arm
 reports and Control B comparisons. Run, adjudication, and replay use one renderer
-for all five exported files. The registry commits config digests and hashes eval
+for the exported files. The registry commits config digests and hashes eval
 source, fixture sources, development labels, configs, catalog, dependencies, and
 lockfile. Tests, dated prices, and acceptance label contents are excluded.
 `freeze-eval-registry.ts` replaces stale variants; `--append` explicitly preserves
@@ -488,8 +560,55 @@ Callers pin the reusable workflow to a full commit SHA. The workflow pins the pr
 
 The workflow is the only comment writer for a repository and a pull request. A caller that runs another publisher outside the workflow breaks that guarantee. The publish command refuses local writes.
 
-A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment; capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. Full findings and traces stay in the run artifacts. The comment carries a bounded summary and schema version 4 state encoded as canonical padded standard base64. Local history uses frame version 2. Current handoff schemas are review-result v4 and run-manifest v4; unsupported versions are rejected.
+A single damaged owned comment can be rebuilt only from its exact captured receipt. Unsupported versions, foreign identities, ambiguous ownership, and unavailable listings reject writes. Rebuilding starts a new finding generation and reports that previous IDs and decisions are unavailable. The publisher enforces 40,000 Unicode code points and 60,000 UTF-8 bytes across the whole comment. Capacity failures preserve the last confirmed body and appear in publication evidence and the Actions summary. Closed evidence details compact after 30 UTC days while retaining identities, closure sources, matching information, and reopen commands. If a create response is lost, the publisher reads the comment list up to three times and never creates a second comment in the same invocation. A later run or a manual rerun updates the original comment. The comment carries a bounded summary and schema version 5 state encoded as canonical padded standard base64. Current handoff schemas are review-result v5 and run-manifest v6. Local history uses frame version 4.
 
 A base branch update does not necessarily trigger the product event. Rerun the caller workflow manually with the pull request number after a base change.
 
 Action preflight failures leave admission undecided, emit a redacted error annotation and step summary, and allow the publish job to report the missing handoff. Legitimately ignored or paused events skip publication. Open findings include a copyable single-line disposition command; closed findings retain their reopen command.
+
+## External and paired evaluation
+
+An authenticated external corpus uses one manifest per upstream dataset. The
+importer checks the complete dataset against its pinned digest. The offline
+corpus check reconstructs the 8 SWR-Bench and 7 AACR-Bench cases from their
+local archives and requires complete locator mapping. The external runner
+defaults to one case and accepts an explicit limit or case ID.
+
+```sh
+bun run eval -- validate-corpus --swr /path/to/swr/manifest.json --aacr /path/to/aacr/manifest.json
+bun run eval -- external --snapshot /path/to/swr/manifest.json --config evals/configs/external-proxy.json --out /path/to/new-run --limit 8
+```
+
+Evaluation diagnostics can be replayed from journal observations. The external
+report includes discovery submissions, strict completion, simulated publication
+admission, and locator metrics. Each scheduled observation contributes to the
+denominator. The simulation applies the citation-source and coverage limits.
+
+Freeze a service-context manifest against a registered configuration and model
+route before running it. Each split schedules 48 physical runs for 12 snapshots.
+The runner alternates arm order and checks that both arms use identical target
+diffs, model routing, prompt templates, and budget policy. Arm B receives a
+fixed sibling bundle. Paired manifests and execution rows use version 2;
+paired reports use version 3 and record `scoringMode` (`regex` or
+`adjudicated`) plus `adjudicationDigest`. The budget digest binds the step
+policy, read limits, and effective snapshot limits. Replay recomputes scores
+from the bounded execution rows and frozen version 4 service truths. Passing
+`--adjudications` binds blinded causal judgements to sealed `(outcomeDigest,
+candidateId)` pairs while still enforcing target defect-line overlap and
+decisive sibling contract-line overlap. A dual-source keep requires one
+displayed finding anchored on the defect lines, with both its citation and
+verification evidence overlapping the decisive sibling contract lines.
+External-corpus diagnostics use version 3.
+
+Holdout exposure follows the fixture lineage across scoring edits and provider
+changes. The runner claims first-observation exposure after a model response.
+Terminal auth or quota failures halt further calls and keep all 48 slots in the
+report. When the first slot fails before any model response, an unreserved
+holdout records zero-response unburned exposure.
+
+```sh
+bun run scripts/freeze-eval-registry.ts
+bun run eval -- freeze-service-context --split holdout --config evals/configs/external-proxy.json --out /path/to/paired.json
+bun run eval -- service-context --manifest /path/to/paired.json --out /path/to/new-paired-run
+bun run eval -- service-context --manifest /path/to/paired.json --log /path/to/new-paired-run/runs.jsonl [--adjudications /path/to/paired-adjudications.json]
+```

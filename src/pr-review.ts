@@ -1,3 +1,5 @@
+import { BUDGET_POLICY_VERSION } from "./budget-policy"
+import { checkCitationSourceBytes, publicationReferences } from "./phase-validation"
 import { modelRoutingSchema, type ModelRouting } from "./model-routing"
 import { redactFloor } from "./redact"
 import { applyFeedback, applyRecheck, buildStateProposal, coreOf, initializeState, matchVerifiedFindings } from "./state"
@@ -27,6 +29,7 @@ import type { ReviewFingerprintInput } from "./scope"
 import { completeRechecks, emptyFollowUp } from "./rechecks"
 import { collectFeedback, emptyFeedback, type FeedbackComment } from "./feedback"
 import { canRebuildOwnedComment } from "./comment"
+import type { Finding } from "./finding"
 
 const BACKUP_BODY_BYTE_LIMIT = 60_000
 const FIXED_REPOSITORY_DISPOSAL_MS = 1_000
@@ -173,6 +176,12 @@ export function boundCoverageForPublication(coverage: ReviewResult["coverage"]):
     includedPaths: coverage.includedPaths.slice(0, caps.includedPaths), excludedPaths: coverage.excludedPaths.slice(0, caps.excludedPaths), incompletePaths,
     unverifiedCandidateIds: coverage.unverifiedCandidateIds.slice(0, caps.unverifiedCandidateIds), unpublishedCandidateIds: coverage.unpublishedCandidateIds.slice(0, caps.unpublishedCandidateIds), notes: coverage.notes.slice(0, caps.notes),
   } }
+}
+
+export function requiredFindingPaths(findings: readonly Finding[]): string[] {
+  return [...new Set(findings.filter(({ tracking }) => tracking.state === "open").flatMap(({ path, externalBinding }) => [
+    path, ...(externalBinding ? [externalBinding.integrationPath] : []),
+  ]))]
 }
 
 function pendingToolPages(run: ReviewRun): number {
@@ -475,10 +484,10 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
       Promise.all([hashProductSources(signal), hashPromptTemplates(signal)]))
     if (modelRecord === null) throw new Error("Review fingerprint requires the configured model identity")
     const fingerprint = {
-      fingerprintVersion: 2 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
+      fingerprintVersion: 4 as const, productSourceDigest: programHash, sdkVersion: "2.2.7" as const, routing: modelRecord, orchestration: { kind: "monolithic" as const }, discoverPromptDigest: promptHashes.discoverPrompt,
       verifyPromptDigest: promptHashes.verifyPrompt, limits: fixed.config,
-      budgetPolicyVersion: "segment-3-budget-v1" as const, effectiveReviewMs: 600_000 as const,
-    }
+      budgetPolicyVersion: BUDGET_POLICY_VERSION, effectiveReviewMs: 600_000,
+    } as const
     // runReview receives the replay subdirectory, never <out> itself, the budget owns its
     // deadline from the first API call through cleanup, and the export children run Git in the
     // credential-free environment.
@@ -491,7 +500,7 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
         findings: workingState?.findings ?? [],
         scope: { checkpoint: backup.stateInput.prior?.lastCompleteSnapshot ?? null,
           rebuildReceiptPresent: backup.stateInput.prior === null ? backup.stateInput.receipt.kind === "captured" : backup.stateInput.prior.rebuildReceipt !== null,
-          requiredPaths: workingState?.findings.map(({ path }) => path) ?? [], fingerprint },
+          requiredPaths: workingState == null ? [] : requiredFindingPaths(workingState.findings), fingerprint },
         progress: reviewProgress,
         model: () => {
           const connection = deps.model()
@@ -527,9 +536,9 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
           const startingState = workingState ?? initializeState({ identity: captured!.identity, receipt: backup.stateInput!.receipt, execution: deps.execution })
           const assessed = { ...startingState, findings: startingState.findings.map((finding) => {
             const result = rechecks.find(({ findingId }) => findingId === finding.id)
-            return result ? applyRecheck({ finding, result, closedAt: deps.execution.startedAt }) : finding
+            return result ? applyRecheck({ finding, result, closedAt: deps.execution.startedAt, serviceContextDigest: preparedRun.context.serviceContextDigest }) : finding
           }) }
-          const matches = matchVerifiedFindings({ state: assessed, issues: verifiedCandidates, snapshot: preparedRun.context.snapshot })
+          const matches = matchVerifiedFindings({ state: assessed, issues: verifiedCandidates, snapshot: preparedRun.context.snapshot, serviceContextDigest: preparedRun.context.serviceContextDigest })
           const pendingMatches = matches.pendingMatches.length
           if (outcome.kind === "reviewed") {
             outcome.result.followUp.verifiedCandidates = verifiedCandidates
@@ -549,11 +558,24 @@ export async function runPrReview(command: PrReviewCommand, deps: PrReviewDepend
                 ...(pendingMatches === 0 ? [] : [`${pendingMatches} verified candidates have unresolved root-cause matches.`]),
               ].slice(0, 128) }).coverage } })
           }
+          if (outcome.kind === "reviewed") {
+            const sizes = new Map(preparedRun.context.files.filter(({ included }) => included)
+              .map(({ side, path, bytes }) => [JSON.stringify([side, path]), bytes]))
+            try {
+              checkCitationSourceBytes(publicationReferences(outcome.result).map(({ side, path }) => {
+                const bytes = sizes.get(JSON.stringify([side, path]))
+                if (bytes === undefined) throw new Error("citation source is absent from prepared material: " + path)
+                return { side, path, bytes }
+              }), preparedRun.context.snapshot)
+            } catch (error) {
+              outcome = { kind: "failed", snapshot: preparedRun.context.snapshot, failure: { code: "citation-invalid", stage: "verification", message: boundedMessage(error) } }
+            }
+          }
           outcome = scrubOutcome(outcome)
           if (outcome.kind === "reviewed" && backup.stateInput) {
             const proposal = buildStateProposal({ identity: captured!.identity, execution: deps.execution,
               inputReceipt: backup.stateInput.receipt, prior: backup.stateInput.prior, feedbackDigest: backup.stateInput.feedbackDigest,
-              reviewFingerprint: outcome.result.scope.reviewFingerprint, result: outcome.result })
+              reviewFingerprint: outcome.result.scope.reviewFingerprint, serviceContextDigest: preparedRun.context.serviceContextDigest, result: outcome.result })
             outcome.result.followUp.findings = proposal.draft.findings
           }
           terminalOutcome = outcome

@@ -47,7 +47,9 @@ export type PrunePlan = { applied: boolean; summary: { review: { shards: number;
 
 const FRAME_CAP = 4 * 1024 * 1024
 const shardName = /^\d{8}T\d{6}Z-\d+-[0-9a-f-]{36}\.jsonl$/u
-const frameSchema = z.strictObject({ version: z.literal(2), writerId: uuid, sequence: z.int().nonnegative(), operationId: uuid, event: eventSchema, redacted: z.boolean(), originalDigest: digestSchema, digest: digestSchema })
+const historyFrameVersion = 4
+const evalJournalDirectory = "eval-v4"
+const frameSchema = z.strictObject({ version: z.literal(historyFrameVersion), writerId: uuid, sequence: z.int().nonnegative(), operationId: uuid, event: eventSchema, redacted: z.boolean(), originalDigest: digestSchema, digest: digestSchema })
 const missing = (error: unknown) => error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT"
 const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === "" || path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) }
 async function statIfPresent(path: string) { try { return await lstat(path) } catch (error) { if (missing(error)) return undefined; throw error } }
@@ -132,8 +134,8 @@ export async function openJournal(input: { location: StoreLocation; scope: Journ
   const { location, scope } = input
   await admit(location.root, location.forbiddenCheckouts)
   const parts = [location.root, join(location.root, "journals")]
-  const directory = scope.kind === "review" ? join(location.root, "journals", "review") : join(location.root, "journals", "eval", uuid.parse(scope.batchId))
-  if (scope.kind === "eval") parts.push(join(location.root, "journals", "eval"))
+  const directory = scope.kind === "review" ? join(location.root, "journals", "review") : join(location.root, "journals", evalJournalDirectory, uuid.parse(scope.batchId))
+  if (scope.kind === "eval") parts.push(join(location.root, "journals", evalJournalDirectory))
   parts.push(directory)
   for (const path of parts) await privateDirectory(path)
   const writerId = randomUUID()
@@ -153,7 +155,7 @@ export async function openJournal(input: { location: StoreLocation; scope: Journ
     const cleaned = scrub(z.json().parse(original), input.secrets)
     const parsed = eventSchema.safeParse(cleaned)
     if (!parsed.success) throw new Error("secret-rejected")
-    const base = { version: 2, writerId, sequence, operationId: randomUUID(), event: parsed.data, redacted: canonicalJson(original) !== canonicalJson(parsed.data), originalDigest: hashJson(original) }
+    const base = { version: historyFrameVersion, writerId, sequence, operationId: randomUUID(), event: parsed.data, redacted: canonicalJson(original) !== canonicalJson(parsed.data), originalDigest: hashJson(original) }
     const digest = hashJson(base)
     const buffer = Buffer.from(`${canonicalJson({ ...base, digest })}\n`)
     if (buffer.byteLength > FRAME_CAP) throw new Error("history frame exceeds 4 MiB")
@@ -220,7 +222,7 @@ async function scanShard(path: string, accept: (event: StoreEvent, integrity: Fr
     const line = () => {
       try {
         const json: unknown = JSON.parse(Buffer.concat(pending, length).toString("utf8"))
-        if (json && typeof json === "object" && "version" in json && json.version !== 2) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); return false }
+        if (json && typeof json === "object" && "version" in json && json.version !== historyFrameVersion) { issues.push({ path, code: "unsupported-version", line: sequence + 1 }); return false }
         const frame = frameSchema.parse(json)
         const { digest, ...base } = frame
         writer ??= frame.writerId
@@ -286,7 +288,7 @@ export async function readHistory(input: { location: StoreLocation; query: Histo
     inventory.sort((a, b) => b.name.slice(0, 16).localeCompare(a.name.slice(0, 16)) || b.created - a.created || b.name.localeCompare(a.name))
     paths.push(...inventory.map(({ name }) => join(directory, name)))
   } else {
-    const directory = join(journalRoot, "eval")
+    const directory = join(journalRoot, evalJournalDirectory)
     const batches = query.kind === "batch" ? [uuid.parse(query.batchId)] : (await names(directory)).filter((name) => uuid.safeParse(name).success)
     await names(directory)
     for (const batch of batches) paths.push(...(await names(join(directory, batch))).filter((name) => shardName.test(name)).map((name) => join(directory, batch, name)))
@@ -342,7 +344,7 @@ export async function pruneReviewHistory(input: { location: StoreLocation; optio
     plan.push({ path: shard.path, bytes: shard.bytes, modifiedAt: new Date(shard.mtime).toISOString(), reason: !isSealed ? "orphan-unsealed" : expired ? "age" : "size", sealed: isSealed })
     bytes -= shard.bytes
   }
-  const evalDirectory = join(location.root, "journals", "eval")
+  const evalDirectory = join(location.root, "journals", evalJournalDirectory)
   const batches = (await names(evalDirectory)).filter((name) => uuid.safeParse(name).success)
   let evalBytes = 0, evalShards = 0
   for (const batch of batches) for (const name of await names(join(evalDirectory, batch))) {

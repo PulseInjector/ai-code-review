@@ -1,3 +1,4 @@
+import { defaultReadLimits } from "./contracts"
 import { readFileSync, renameSync, writeFileSync } from "node:fs"
 import { OpenCode } from "@opencode/sdk"
 import { requestLimits } from "../budget-policy"
@@ -91,7 +92,7 @@ const host = await OpenCode.create({
   fs: { filewatcher: false },
   plugins: [
     createContextLimitsPlugin({
-      limits: { perToolBytes: 32 * 1024, totalBytes: 512 * 1024, maxLines: 100 },
+      limits: defaultReadLimits,
       budget: emptyReadBudget(),
       materialDirectory: config.materialDirectory,
       onChange: () => {},

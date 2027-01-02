@@ -15,7 +15,11 @@ export const familySchema = z.strictObject({
   commits: z.strictObject({ base: gitShaSchema, defect: gitShaSchema, normal: gitShaSchema, fix: gitShaSchema, persist: gitShaSchema }),
   cases: z.array(z.strictObject({ caseId: z.string().regex(/^(?:dev|acc)-[a-z]+:(?:defect|normal|fix)$/u), kind: caseKindSchema, baseSha: gitShaSchema, headSha: gitShaSchema })).length(3),
 }).refine((family) => new Set(family.files).size === family.files.length && new Set(family.cases.map(({ kind }) => kind)).size === 3 && family.cases.every((entry) => entry.caseId === `${family.familyId}:${entry.kind}` && entry.baseSha === family.commits[entry.kind === "fix" ? "defect" : "base"] && entry.headSha === family.commits[entry.kind]) && family.familyId.startsWith(family.suite === "dev" ? "dev-" : "acc-"), "family snapshots must have canonical identities and ranges")
-export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(2), observedTruthDigests: z.array(digestSchema), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), families: z.array(familySchema).min(1) }).refine(({ families }) => {
+export const serviceFamilyIdSchema = z.string().regex(/^service-(?:dev|holdout)-(?:consumer|provider|cycle|loop)$/u)
+export const serviceSplitSchema = z.enum(["development", "holdout"])
+const serviceFamiliesSchema = z.array(z.strictObject({ familyId: serviceFamilyIdSchema, split: serviceSplitSchema })).length(8)
+  .refine(families => new Set(families.map(family => family.familyId)).size === 8 && families.every(family => family.familyId.startsWith(family.split === "development" ? "service-dev-" : "service-holdout-")), "service fixtures must use distinct families in their own split")
+export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(3), familyKind: z.literal("java-single-repo"), observedTruthDigests: z.array(digestSchema), truthDigests: z.strictObject({ dev: digestSchema, acceptance: digestSchema }), serviceFamilies: serviceFamiliesSchema, families: z.array(familySchema).min(1) }).refine(({ families }) => {
   const ids = families.map(({ familyId }) => familyId)
   if (new Set(ids).size !== ids.length) return false
   const groups = new Map<string, string>()
@@ -29,7 +33,7 @@ export const caseCatalogSchema = z.strictObject({ schemaVersion: z.literal(2), o
 export type EvalFamily = z.infer<typeof familySchema>
 
 export const truthSchema = z.strictObject({
-  schemaVersion: z.literal(2), familyId: nameSchema, suite: suiteSchema,
+  schemaVersion: z.literal(3), familyKind: z.literal("java-single-repo"), familyId: nameSchema, suite: suiteSchema,
   sentinel: z.string().startsWith("S4_TRUTH_CONTROLLER_ONLY_"),
   adjudicator: z.strictObject({ name: z.string().min(1), kind: z.literal("agent-maintainer"), date: z.iso.date(), basis: z.string().min(1) }),
   cases: z.array(z.strictObject({

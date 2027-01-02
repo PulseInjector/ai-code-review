@@ -1,3 +1,5 @@
+import { reviewSessionTraceSchema, runtimeTraceSchema } from "../history-wire"
+import { serviceContextCatalogSchema } from "../service-context"
 import { usageSchema, aggregateUsage } from "../usage"
 export { usageSchema } from "../usage"
 import { plannedDiscoverySchema, specialistSchema } from "../orchestration"
@@ -83,7 +85,9 @@ export const emptyRequestLedger = (): RequestLedger => ({ records: [], capped: f
 export const readLimitsSchema = z.strictObject({
   perToolBytes: z.int().min(256).max(32 * 1024).default(32 * 1024),
   totalBytes: z.int().min(256).max(512 * 1024).default(512 * 1024),
-  maxLines: z.int().min(1).max(100).default(100),
+  readLines: z.int().min(1).max(250).default(200),
+  grepMatches: z.int().min(1).max(100).default(100),
+  globMatches: z.int().min(1).max(100).default(100),
 })
 export const promptSchema = z.strictObject({ name: z.string().refine((value) => ["discover", "verify", "smoke"].includes(value), "unsupported worker prompt"), text: z.string().min(1).max(256 * 1024) })
 export const phaseValidationSchema = z.strictObject({
@@ -91,6 +95,7 @@ export const phaseValidationSchema = z.strictObject({
   deletedAnchors: z.array(z.strictObject({ path: z.string().min(1), sourceSha: z.string(), intervals: z.array(z.strictObject({ startLine: z.int().positive(), endLine: z.int().positive() })) })),
   snapshot: snapshotSchema,
   includedFiles: z.array(z.strictObject({ side: z.enum(["merge-base", "head"]), path: z.string().min(1) })),
+  serviceContext: serviceContextCatalogSchema.optional(),
   retainedFindingIds: z.array(z.string()).optional(),
   matchInputComplete: z.boolean().optional(),
 })
@@ -114,7 +119,7 @@ export const workerInputSchema = z.discriminatedUnion("purpose", [
 export const readRecordSchema = z.strictObject({
   sessionID: z.string(), callID: z.string(), tool: z.enum(["read", "grep", "glob"]),
   path: z.string(), pattern: z.string().optional(), offset: z.int().optional(), limit: z.int().positive(),
-  firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(),
+  repeated: z.literal(true).optional(), firstLine: z.int().positive().nullable(), lastLine: z.int().positive().nullable(),
   status: z.enum(["completed", "error", "budget-exhausted"]), returnedBytes: z.int().nonnegative(),
   truncated: z.boolean(), pending: z.boolean(), truncationKind: truncationKindSchema.optional(),
   nextOffset: z.int().positive().optional(),
@@ -135,6 +140,7 @@ export type OutputSubmissionTrace = z.infer<typeof outputSubmissionTraceSchema>
 const phaseCommon = {
   name: z.string(), modelId: z.string().optional(), sessionRole: z.string().optional(), sessionID: z.string().optional(), usage: usageSchema, durationMs: z.int().nonnegative().optional(),
   outputSubmissions: outputSubmissionTraceSchema.optional(),
+  reviewTrace: reviewSessionTraceSchema.optional(),
   steps: z.strictObject({ count: z.int().nonnegative().nullable(), source: z.enum(["assistant-messages", "unavailable"]) }).optional(),
   salvage: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("none") }), z.strictObject({ kind: z.literal("accepted"), sessionId: z.string(), promptDigest: digestSchema, snapshot: snapshotSchema, candidateIds: z.array(z.string()), callIds: z.array(z.string()), textDigest: digestSchema })]).optional(),
 }
@@ -152,13 +158,14 @@ export const phaseResultSchema = z.discriminatedUnion("status", [
 ])
 const runCommon = {
   sessions: z.array(phaseResultSchema), usage: usageSchema, readBudget: readBudgetSchema,
+  traces: z.array(runtimeTraceSchema).max(256).optional(),
   // A close failure is recorded beside the primary terminal outcome instead of replacing it, so
   // an outright model failure keeps its own code and a clean run keeps its settled usage.
   cleanup: z.strictObject({ hostClosed: z.boolean(), forced: z.boolean(), closeFailure: z.string().min(1).max(2_000).optional() }),
   // The progress record is one atomic file, so a monotonically increasing sequence inside each
   // written value lets the parent prove which complete record is the latest.
   checkpointSequence: z.int().nonnegative(),
-  submissions: z.array(z.strictObject({ name: z.string(), sessionId: z.string(), submission: submissionSchema })).max(16),
+  submissions: z.array(z.strictObject({ name: z.string(), sessionId: z.string(), submission: submissionSchema, reviewTrace: reviewSessionTraceSchema.optional() })).max(16),
   requests: requestLedgerSchema,
   // The progress record always echoes the concrete phase deadlines, including the discovery
   // deadline once discovery starts. A fallback result built before the worker reported anything
@@ -211,6 +218,6 @@ export function runtimeFailure(
   return {
     status, error, code, sessions: [], usage: unknownUsage("worker usage was not settled"),
     readBudget: emptyReadBudget(), cleanup: { hostClosed: false, forced },
-    acceptedOutputs: [], acceptedOutputsCapped: false, breakerPolicy: { failureThreshold: 3, failureWindowMs: 30_000, cooldownMs: 30_000 }, breakerEvents: [], breakerEventsCapped: false, checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
+    acceptedOutputs: [], acceptedOutputsCapped: false, breakerPolicy: { failureThreshold: 3, failureWindowMs: 30_000, cooldownMs: 30_000 }, breakerEvents: [], breakerEventsCapped: false, traces: [], checkpointSequence: 0, submissions: [], requests: emptyRequestLedger(), phaseDeadlines: null,
   }
 }

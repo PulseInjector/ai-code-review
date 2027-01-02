@@ -25,7 +25,7 @@ describe("controlled model runtime", () => {
   })
   test("limits UTF-8 output by whole lines and includes a truncation marker", () => {
     const budget = emptyReadBudget()
-    const limits = { perToolBytes: 256, totalBytes: 512, maxLines: 100 }
+    const limits = { perToolBytes: 256, totalBytes: 512, readLines: 200, grepMatches: 50, globMatches: 50 }
     const output = applyReadBudget(`header\n${"界".repeat(100)}\nsecond line\n`, limits, budget)
     expect(Buffer.byteLength(output)).toBeLessThanOrEqual(256)
     expect(output).toContain("Review output truncated")
@@ -35,7 +35,7 @@ describe("controlled model runtime", () => {
   })
   test("reserves the remaining aggregate budget for markers and never exceeds the cap", () => {
     const budget = emptyReadBudget()
-    const limits = { perToolBytes: 256, totalBytes: 512, maxLines: 100 }
+    const limits = { perToolBytes: 256, totalBytes: 512, readLines: 200, grepMatches: 50, globMatches: 50 }
     const outputs = [applyReadBudget("a".repeat(240), limits, budget), applyReadBudget("b".repeat(240), limits, budget), applyReadBudget("界".repeat(100), limits, budget)]
     expect(outputs.reduce((total, text) => total + Buffer.byteLength(text), 0)).toBeLessThanOrEqual(512)
     expect(budget.exhausted).toBe(true)
@@ -63,7 +63,7 @@ describe("controlled model runtime", () => {
     const callbacks = new Map<string, Hook>()
     const budget = emptyReadBudget()
     const plugin = createContextLimitsPlugin({
-      limits: { perToolBytes: 256, totalBytes: 4_096, maxLines: 100 },
+      limits: { perToolBytes: 256, totalBytes: 4_096, readLines: 200, grepMatches: 50, globMatches: 50 },
       budget,
       materialDirectory: process.cwd(),
       onChange: () => {},
@@ -73,7 +73,7 @@ describe("controlled model runtime", () => {
       callbacks.set(name, callback)
       return { dispose: async () => {} }
     }
-    await plugin.setup({ tool: { hook: registerHook } } as never)
+    await plugin.setup({ tool: { hook: registerHook, transform: async () => ({ dispose: async () => {} }) } } as never)
     const after = callbacks.get("execute.after")
     if (after === undefined) throw new Error("context limits did not register the after hook")
     const record = (input: Omit<ToolEvent, "sessionID" | "status">) => {
@@ -101,9 +101,19 @@ describe("controlled model runtime", () => {
     expect(budget.records.at(-1)).toMatchObject({ firstLine: null, lastLine: null })
     expect(budget.records.find(({ callID }) => callID === "line")?.pending).toBe(false)
 
-    record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
+    const search = record({ id: "search", tool: "grep", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: "matching output\n" }], metadata: { truncated: true } } })
-    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: true, firstLine: null, lastLine: null })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "search-limit", truncated: true, pending: false, firstLine: null, lastLine: null })
+    expect(search.result.metadata?.truncated).toBe(true)
+
+    const clippedSearch = record({ id: "clipped-search", tool: "grep", input: { path: ".", limit: 2 },
+      result: { content: [{ type: "text", text: "界".repeat(100) }], metadata: { truncated: true } } })
+    expect(budget.records.at(-1)).toMatchObject({ truncationKind: "read-budget", truncated: true, pending: true })
+    expect(Buffer.byteLength(clippedSearch.result.content[0]!.text)).toBeLessThanOrEqual(256)
+    expect(clippedSearch.result.content[0]!.text).toContain("narrow the search")
+    record({ id: "retry-search", tool: "grep", input: { path: ".", limit: 1 },
+      result: { content: [{ type: "text", text: "matching output\n" }] } })
+    expect(budget.records.find(({ callID }) => callID === "clipped-search")?.pending).toBe(false)
 
     record({ id: "budget", tool: "read", input: { path: ".", limit: 2 },
       result: { content: [{ type: "text", text: `1: ${"x".repeat(500)}\n` }] } })
